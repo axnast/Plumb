@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use plumb_geom::{CurveSamples, Line, Plane};
+use plumb_geom::{CurveSamples, Line, Plane, Surface};
 use plumb_math::{Sign, Tol, Vec3, orient3d};
 use plumb_topo::{Brep, BrepBuilder, EdgeId, FaceId, SurfaceGeom, VertexId, validate};
 
@@ -32,6 +32,8 @@ pub enum BooleanOp {
 struct Polygon {
     vertices: Vec<Vec3>,
     normal: Vec3,
+    /// The input surface this piece came from, as (input index, surface).
+    surface: Option<(usize, plumb_topo::SurfaceId)>,
 }
 
 impl Polygon {
@@ -39,7 +41,11 @@ impl Polygon {
         if vertices.len() < 3 || !normal.is_finite() || normal.length_squared() == 0.0 {
             return None;
         }
-        Some(Self { vertices, normal })
+        Some(Self {
+            vertices,
+            normal,
+            surface: None,
+        })
     }
 
     fn flip(&mut self) {
@@ -315,31 +321,23 @@ fn split_polygon(
                 }
             }
         }
-        if let Some(polygon) = Polygon::new(front_vertices, polygon.normal) {
-            front.push(polygon);
+        if let Some(mut piece) = Polygon::new(front_vertices, polygon.normal) {
+            piece.surface = polygon.surface;
+            front.push(piece);
         }
-        if let Some(polygon) = Polygon::new(back_vertices, polygon.normal) {
-            back.push(polygon);
+        if let Some(mut piece) = Polygon::new(back_vertices, polygon.normal) {
+            piece.surface = polygon.surface;
+            back.push(piece);
         }
     }
 }
 
-fn solid_polygons(brep: &Brep, tol: Tol) -> Result<Vec<Polygon>, BooleanError> {
+fn solid_polygons(brep: &Brep, tol: Tol, source: usize) -> Result<Vec<Polygon>, BooleanError> {
     let mut polygons = Vec::with_capacity(brep.faces.len());
     for face in &brep.faces {
         let surface = brep
             .surface(face.surface)
             .ok_or(BooleanError::DanglingReference)?;
-        let Some(plane) = surface.as_plane() else {
-            return Err(BooleanError::NonPlanarFace {
-                face: plumb_topo::FaceId(0),
-            });
-        };
-        let normal = if face.same_sense {
-            plane.normal()
-        } else {
-            -plane.normal()
-        };
         let loop_ = brep
             .loop_(*face.loops.first().ok_or(BooleanError::OpenLoop)?)
             .ok_or(BooleanError::DanglingReference)?;
@@ -373,10 +371,27 @@ fn solid_polygons(brep: &Brep, tol: Tol) -> Result<Vec<Polygon>, BooleanError> {
         if vertices.len() > 1 && vertices[0].distance(vertices[vertices.len() - 1]) <= tol.len {
             vertices.pop();
         }
+        // Outward face normal: the plane normal, or the surface normal at the
+        // first vertex for a curved face.
+        let reference = match surface.as_plane() {
+            Some(plane) => plane.normal(),
+            None => {
+                let uv = surface
+                    .invert(vertices[0])
+                    .unwrap_or_else(|| surface.closest_point(vertices[0]).0);
+                surface.normal(uv).unwrap_or(Vec3::Z)
+            }
+        };
+        let normal = if face.same_sense {
+            reference
+        } else {
+            -reference
+        };
         if Polygon::plane_normal(&vertices).dot(normal) < 0.0 {
             vertices.reverse();
         }
-        if let Some(polygon) = Polygon::new(vertices, normal) {
+        if let Some(mut polygon) = Polygon::new(vertices, normal) {
+            polygon.surface = Some((source, face.surface));
             polygons.push(polygon);
         }
     }
@@ -390,8 +405,8 @@ fn solid_polygons(brep: &Brep, tol: Tol) -> Result<Vec<Polygon>, BooleanError> {
 /// Returns [`BooleanError`] when a face is not planar, the result is empty, or
 /// the stitched result fails validation.
 pub fn boolean_solids(a: &Brep, b: &Brep, op: BooleanOp, tol: Tol) -> Result<Brep, BooleanError> {
-    let polygons_a = solid_polygons(a, tol)?;
-    let polygons_b = solid_polygons(b, tol)?;
+    let polygons_a = solid_polygons(a, tol, 0)?;
+    let polygons_b = solid_polygons(b, tol, 1)?;
     let mut tree_a = Node::default();
     tree_a.build(polygons_a, tol);
     let mut tree_b = Node::default();
@@ -427,10 +442,10 @@ pub fn boolean_solids(a: &Brep, b: &Brep, op: BooleanOp, tol: Tol) -> Result<Bre
         }
     }
 
-    stitch(tree_a.all_polygons(), tol)
+    stitch(tree_a.all_polygons(), tol, &[a, b])
 }
 
-fn stitch(polygons: Vec<Polygon>, tol: Tol) -> Result<Brep, BooleanError> {
+fn stitch(polygons: Vec<Polygon>, tol: Tol, sources: &[&Brep]) -> Result<Brep, BooleanError> {
     let mut welder = Welder::new(tol.len);
     let welded: Vec<Vec<u32>> = polygons
         .iter()
@@ -453,15 +468,48 @@ fn stitch(polygons: Vec<Polygon>, tol: Tol) -> Result<Brep, BooleanError> {
     let mut edge_map: BTreeMap<(u32, u32), EdgeId> = BTreeMap::new();
     let mut vertex_map: BTreeMap<u32, VertexId> = BTreeMap::new();
     let mut face_ids: Vec<FaceId> = Vec::new();
+    let mut surface_map: BTreeMap<(usize, plumb_topo::SurfaceId), plumb_topo::SurfaceId> =
+        BTreeMap::new();
 
     for (polygon, ids) in polygons.iter().zip(&welded) {
         let ids = resolve_t_junctions(ids, &all_ids, &welder.points, tol.len);
         if ids.len() < 3 {
             continue;
         }
-        let plane = Plane::from_normal(welder.points[ids[0] as usize], polygon.normal)
-            .ok_or(BooleanError::DegenerateEdge)?;
-        let surface = builder.add_surface(SurfaceGeom::Plane(plane));
+        let centroid = ids
+            .iter()
+            .map(|&id| welder.points[id as usize])
+            .fold(Vec3::ZERO, |sum, point| sum + point)
+            / ids.len() as f64;
+        // Reuse the input surface when the piece came from one: a curved face
+        // stays curved in the result instead of being flattened to a plane.
+        let (surface, same_sense) = match polygon.surface {
+            Some((source, id)) => {
+                let geometry = *sources
+                    .get(source)
+                    .and_then(|brep| brep.surface(id))
+                    .ok_or(BooleanError::DanglingReference)?;
+                let key = (source, id);
+                let mapped = match surface_map.get(&key) {
+                    Some(&mapped) => mapped,
+                    None => {
+                        let mapped = builder.add_surface(geometry);
+                        surface_map.insert(key, mapped);
+                        mapped
+                    }
+                };
+                let reference = geometry
+                    .invert(centroid)
+                    .and_then(|uv| geometry.normal(uv))
+                    .unwrap_or(polygon.normal);
+                (mapped, reference.dot(polygon.normal) > 0.0)
+            }
+            None => {
+                let plane = Plane::from_normal(welder.points[ids[0] as usize], polygon.normal)
+                    .ok_or(BooleanError::DegenerateEdge)?;
+                (builder.add_surface(SurfaceGeom::Plane(plane)), true)
+            }
+        };
         let mut uses = Vec::with_capacity(ids.len());
         for index in 0..ids.len() {
             let from = ids[index];
@@ -494,7 +542,7 @@ fn stitch(polygons: Vec<Polygon>, tol: Tol) -> Result<Brep, BooleanError> {
             continue;
         }
         let loop_ = builder.add_loop(&uses);
-        face_ids.push(builder.add_face(surface, true, &[loop_], tol.len));
+        face_ids.push(builder.add_face(surface, same_sense, &[loop_], tol.len));
     }
 
     if face_ids.is_empty() {

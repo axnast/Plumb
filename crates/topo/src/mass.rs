@@ -153,11 +153,19 @@ pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
             .ok_or(MassError::DanglingReference)?;
         let sign = if face.same_sense { 1.0 } else { -1.0 };
         let samples = boundary_samples(brep, loop_id, surface)?;
+        // The boundary integral is orientation-sensitive while the region is
+        // not: normalize the loop to counter-clockwise in parameter space.
+        let signed_area: f64 = (0..samples.len())
+            .map(|i| samples[i].uv.cross(samples[(i + 1) % samples.len()].uv))
+            .sum();
+        let orientation = if signed_area < 0.0 { -1.0 } else { 1.0 };
         let u0 = samples
             .iter()
             .map(|sample| sample.uv.x)
             .fold(f64::INFINITY, f64::min);
         let mut face_area = 0.0;
+        let mut face_volume = 0.0;
+        let mut face_moment = Vec3::ZERO;
 
         for sample in samples {
             let v = sample.uv.y;
@@ -169,7 +177,7 @@ pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
                 let (ru, rv) = surface.d1(uv);
                 sign * p.dot(ru.cross(rv))
             });
-            volume += h_volume * measure / 3.0;
+            face_volume += h_volume * measure / 3.0;
 
             let h_area: f64 = integrate(u0, sample.uv.x, |s| {
                 let (ru, rv) = surface.d1(Vec2::new(s, v));
@@ -183,8 +191,10 @@ pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
                 let (ru, rv) = surface.d1(uv);
                 p * (sign * p.dot(ru.cross(rv)))
             });
-            moment += h_moment * (measure * 0.5);
+            face_moment += h_moment * (measure * 0.5);
         }
+        volume += orientation * face_volume;
+        moment += face_moment * orientation;
         // The area is a region property: independent of the loop's orientation.
         area += face_area.abs();
     }
