@@ -16,6 +16,7 @@ pub mod intersect;
 pub mod line;
 pub mod mesh;
 pub mod plane;
+pub mod polygon;
 pub mod sphere;
 pub mod surface;
 pub mod torus;
@@ -33,6 +34,7 @@ pub use intersect::{IntersectionBranch, MarchSettings, SurfaceIntersection, inte
 pub use line::Line;
 pub use mesh::{CurveSamples, Mesh, MeshError, SurfacePatch};
 pub use plane::Plane;
+pub use polygon::split_polygon;
 pub use sphere::Sphere;
 pub use surface::{Surface, wrap_delta};
 pub use torus::Torus;
