@@ -76,7 +76,20 @@ Gate: 100% valid primitives, 100% watertight, volume and area relative error
 `≤ 1e-9`, centroid consistent to the same relative precision, over box sizes
 spanning `1e-3 … 1e7` mm (including anisotropic extremes).
 
-GATE_RESULTS
+Result: **PASS**, run on 2026-12-08 (Windows x86_64, release) against commit
+`c270d07`. Five boxes spanning `1e-3 … 1e7` mm, including the anisotropic
+`1e-3 × 1e7 × 1` case: all valid, all watertight, all 12 triangles.
+
+| Size (mm) | Valid | Watertight | Volume rel. | Area rel. | Centroid rel. |
+|---|---|---|---|---|---|
+| 1e-3³ | yes | yes | 8.3e-16 | 3.8e-15 | 4.5e-17 |
+| 1³ | yes | yes | 4.4e-16 | 1.3e-15 | 3.7e-17 |
+| 10×20×30 | yes | yes | 2.7e-15 | 5.0e-15 | 6.1e-17 |
+| 1e-3×1e7×1 | yes | yes | 2.0e-15 | 1.7e-15 | 3.9e-17 |
+| 1e7³ | yes | yes | 2.1e-15 | 1.9e-15 | 1.3e-17 |
+
+Every metric is at machine precision, far below the `1e-9` gate. The
+machine-readable report is `eval/results/2026-12-08-c270d07….json`.
 
 ## Limits and next steps
 

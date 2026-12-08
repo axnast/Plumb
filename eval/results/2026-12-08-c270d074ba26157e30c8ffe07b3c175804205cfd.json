@@ -1,0 +1,18 @@
+{
+  "protocol": "1.0",
+  "phase": 3,
+  "generator": "solid_gate",
+  "date": "2026-12-08",
+  "git_sha": "c270d074ba26157e30c8ffe07b3c175804205cfd",
+  "platform": "windows x86_64",
+  "relative_gate": 1e-9,
+  "primitives": [
+    { "kind": "box", "size": [0.001, 0.001, 0.001], "valid": true, "watertight": true, "volume_rel": 8.272e-16, "area_rel": 3.812e-15, "centroid_rel": 4.454e-17, "triangles": 12 },
+    { "kind": "box", "size": [1, 1, 1], "valid": true, "watertight": true, "volume_rel": 4.441e-16, "area_rel": 1.332e-15, "centroid_rel": 3.670e-17, "triangles": 12 },
+    { "kind": "box", "size": [10, 20, 30], "valid": true, "watertight": true, "volume_rel": 2.728e-15, "area_rel": 4.961e-15, "centroid_rel": 6.121e-17, "triangles": 12 },
+    { "kind": "box", "size": [0.001, 10000000, 1], "valid": true, "watertight": true, "volume_rel": 2.001e-15, "area_rel": 1.675e-15, "centroid_rel": 3.887e-17, "triangles": 12 },
+    { "kind": "box", "size": [10000000, 10000000, 10000000], "valid": true, "watertight": true, "volume_rel": 2.097e-15, "area_rel": 1.875e-15, "centroid_rel": 1.313e-17, "triangles": 12 }
+  ],
+  "failures": 0,
+  "gate_passed": true
+}
