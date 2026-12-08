@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod brep;
+pub mod classify;
 pub mod geom;
 pub mod mass;
 pub mod primitives;
@@ -20,6 +21,7 @@ pub use brep::{
     Brep, BrepBuilder, Coedge, CoedgeId, CurveId, Edge, EdgeId, Face, FaceId, Loop, LoopId, Shell,
     ShellId, SurfaceId, Vertex, VertexId,
 };
+pub use classify::{LocateError, PointLocation, locate_point};
 pub use geom::{CurveGeom, SurfaceGeom};
 pub use mass::{MassError, MassProperties, mass_properties};
 pub use primitives::{box_brep, box_mesh};

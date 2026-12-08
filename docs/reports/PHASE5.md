@@ -9,7 +9,7 @@
 | 5.3 | Exact mass kernels: boundary-integral face moments, exact circular trims | done |
 | 5.4 | Curved-face tessellation refiner with shared boundary samples | done |
 | 5.5 | Curved B-rep primitives (cylinder first, then cone/sphere/torus) | done: cylinder valid, exact mass, watertight mesh |
-| 5.6 | Curved booleans: SSI-based face splitting and classification | pending |
+| 5.6 | Curved booleans: SSI-based face splitting and classification | in progress: point classification done |
 | 5.7 | Pre-registered corpus gate: C1/C2 through the OCP oracle | pending |
 
 ## What is implemented

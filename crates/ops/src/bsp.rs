@@ -769,3 +769,51 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod locate_tests {
+    use super::*;
+    use plumb_topo::box_brep;
+    use plumb_topo::classify::{PointLocation, locate_point};
+    use plumb_topo::mass_properties;
+
+    #[test]
+    fn difference_result_has_a_cavity() {
+        let outer = box_brep(Vec3::splat(4.0)).expect("box");
+        let inner = box_brep(Vec3::splat(2.0)).expect("box");
+        let shell =
+            boolean_solids(&outer, &inner, BooleanOp::Difference, Tol::STANDARD).expect("boolean");
+        assert_eq!(
+            locate_point(&shell, Vec3::new(1.5, 0.0, 0.0), Tol::STANDARD),
+            Ok(PointLocation::Inside)
+        );
+        assert_eq!(
+            locate_point(&shell, Vec3::ZERO, Tol::STANDARD),
+            Ok(PointLocation::Outside)
+        );
+    }
+
+    #[test]
+    fn intersection_result_is_located_inside_both_inputs() {
+        let a = box_brep(Vec3::splat(2.0)).expect("box");
+        let b = box_brep(Vec3::splat(2.0)).expect("box").transformed(
+            plumb_math::Transform::from_parts(
+                plumb_math::Quat::from_axis_angle(Vec3::Z, 0.5),
+                Vec3::new(0.5, 0.5, 0.5),
+                1.0,
+            ),
+        );
+        let common =
+            boolean_solids(&a, &b, BooleanOp::Intersection, Tol::STANDARD).expect("boolean");
+        let mass = mass_properties(&common).expect("mass");
+        assert_eq!(
+            locate_point(&common, mass.centroid, Tol::STANDARD),
+            Ok(PointLocation::Inside)
+        );
+        // A point just outside the first box is outside the intersection too.
+        assert_eq!(
+            locate_point(&common, Vec3::new(3.0, 0.0, 0.0), Tol::STANDARD),
+            Ok(PointLocation::Outside)
+        );
+    }
+}
