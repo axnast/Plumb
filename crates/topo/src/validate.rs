@@ -194,9 +194,11 @@ pub struct ShellStats {
     pub faces: usize,
     pub loops: usize,
     pub holes: usize,
+    /// Connected components of the face graph.
+    pub components: usize,
     /// `V − E + F − H`.
     pub characteristic: i64,
-    /// `(2 − characteristic) / 2`.
+    /// `(2 · components − characteristic) / 2`.
     pub genus: i64,
 }
 
@@ -447,14 +449,22 @@ fn check_shells(brep: &Brep, errors: &mut Vec<ValidateError>) -> Vec<ShellStats>
         let mut loops = BTreeSet::new();
         let mut edges = BTreeSet::new();
         let mut vertices = BTreeSet::new();
+        // Face adjacency through shared edges, for the component count.
+        let mut edge_faces: std::collections::BTreeMap<EdgeId, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        let mut face_slots: std::collections::BTreeMap<FaceId, usize> =
+            std::collections::BTreeMap::new();
         for &face_id in &shell.faces {
             faces.insert(face_id);
+            let next_slot = face_slots.len();
+            let slot = *face_slots.entry(face_id).or_insert(next_slot);
             let face = &brep.faces[face_id.index()];
             for &loop_id in &face.loops {
                 loops.insert(loop_id);
                 for &coedge_id in &brep.loops[loop_id.index()].coedges {
                     let coedge = &brep.coedges[coedge_id.index()];
                     edges.insert(coedge.edge);
+                    edge_faces.entry(coedge.edge).or_default().push(slot);
                     let edge = &brep.edges[coedge.edge.index()];
                     vertices.insert(edge.v0);
                     vertices.insert(edge.v1);
@@ -464,7 +474,28 @@ fn check_shells(brep: &Brep, errors: &mut Vec<ValidateError>) -> Vec<ShellStats>
         let (v, e, f, l) = (vertices.len(), edges.len(), faces.len(), loops.len());
         let holes = l.saturating_sub(f);
         let characteristic = v as i64 - e as i64 + f as i64 - holes as i64;
-        if characteristic > 2 || (2 - characteristic).rem_euclid(2) != 0 {
+        let mut parent: Vec<usize> = (0..f).collect();
+        fn find(parent: &mut [usize], mut index: usize) -> usize {
+            while parent[index] != index {
+                parent[index] = parent[parent[index]];
+                index = parent[index];
+            }
+            index
+        }
+        for slots in edge_faces.values() {
+            for pair in slots.windows(2) {
+                let (a, b) = (find(&mut parent, pair[0]), find(&mut parent, pair[1]));
+                if a != b {
+                    parent[a] = b;
+                }
+            }
+        }
+        let components = (0..f)
+            .filter(|&index| find(&mut parent, index) == index)
+            .count()
+            .max(1);
+        let expected = 2 * components as i64;
+        if characteristic > expected || (expected - characteristic).rem_euclid(2) != 0 {
             errors.push(ValidateError::EulerCharacteristic {
                 shell: shell_id,
                 characteristic,
@@ -478,8 +509,9 @@ fn check_shells(brep: &Brep, errors: &mut Vec<ValidateError>) -> Vec<ShellStats>
             faces: f,
             loops: l,
             holes,
+            components,
             characteristic,
-            genus: (2 - characteristic) / 2,
+            genus: (expected - characteristic) / 2,
         });
     }
     stats

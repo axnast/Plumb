@@ -24,8 +24,9 @@ and OpenCascade oracle are unchanged.
 - `plumb-topo`: the arena B-rep with typed indices, the validator, a box B-rep
   primitive, trim-aware tessellation (watertight by construction) and analytic
   mass properties by parameter-space quadrature.
-- `plumb-ops`: a deterministic AABB BVH and the start of the boolean engine
-  (`intersect_solids` for convex planar solids, validated before it returns).
+- `plumb-ops`: a deterministic AABB BVH and the boolean engine
+  (`boolean_solids` for union/difference/intersection of planar solids via BSP,
+  plus a convex-specific intersection path), validated before it returns.
 - `plumb-io`: binary STL and Wavefront OBJ export.
 - `plumb-wasm` + `/web`: the box, rendered live, with wireframe, dimensions,
   picking-free inspector stub, and STL download. Falls back to a TypeScript box

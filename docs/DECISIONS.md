@@ -334,15 +334,18 @@ with holes are not integrated yet.
 point intersections produce gaps and T-junctions, and naive merging produces
 invalid solids.
 
-**Decision.** Every boolean produces candidate boundary pieces (clipped face
-polygons), rebuilds topology through the welded builder, and returns only what
-the validator accepts. Side tests use the exact predicates; only intersection
-points are computed in floating point, and they are merged within `Tol::len`.
-The first implementation covers the intersection of convex planar solids,
-which has an exact structural shortcut: the boundary on each plane is the
-convex hull of the pieces on it.
+**Decision.** Every boolean produces candidate boundary pieces, rebuilds
+topology through the welded builder, and returns only what the validator
+accepts. Side tests use the exact predicates; only intersection points are
+computed in floating point, and they are merged within `Tol::len`. The engine
+is BSP CSG: union, difference and intersection are combinations of tree
+clipping and inversion over oriented polygons, followed by welding,
+T-junction resolution and validation. A convex-specific intersection path
+(`intersect_solids`) is kept for the simple case, where the boundary on each
+plane is exactly the convex hull of the pieces on it.
 
 **Consequences.** Invalid results become explicit errors instead of bad solids.
-The general case (union, difference, non-convex, curved) needs the full
-arrangement and classification pipeline, which extends the same skeleton.
+The approach handles non-convex planar solids too, but curved faces need curved
+mass and tessellation support, and the quadratic welding passes need spatial
+indexing for large models.
 

@@ -1,46 +1,64 @@
 # Phase 5 report (in progress) — booleans
 
-**Date:** 2026-12-08 · **Status:** intersection of convex planar solids done;
-union, difference and general B-rep booleans pending.
+**Date:** 2026-12-08 · **Status:** union, difference and intersection work for
+planar-faced solids; curved faces and the pre-registered corpus gate pending.
 
 ## What is implemented
 
-`plumb_ops::intersect_solids(a, b, tol)` builds `A ∩ B` for two convex,
-planar-faced B-reps:
+### `intersect_solids` (convex path)
 
-1. Every face polygon of `A` is clipped against every face plane of `B`, and
-   vice versa (Sutherland–Hodgman, with exact `orient3d` side tests).
-2. Surviving boundary pieces are grouped by geometric plane. Because
-   `A ∩ B` is convex, the boundary on each plane is one convex polygon: the
-   convex hull of the group, computed with the exact `orient2d` predicate.
-3. Vertices are welded within `Tol::len`, edges are shared between faces,
-   coedges are paired, and the result is run through the Phase 3 validator.
-   Anything invalid is returned as an error, never merged (ADR-0007).
+For two convex, planar-faced B-reps: clip every face polygon against every face
+plane of the other solid with exact `orient3d` side tests, group the survivors
+by plane, and take the convex hull of each group (the result is convex). Then
+weld, stitch and validate.
+
+### `boolean_solids(a, b, op, tol)` (BSP path)
+
+The classic BSP CSG algorithm, for general planar-faced solids:
+
+1. Each solid becomes oriented polygons.
+2. A BSP tree is built over each polygon set.
+3. `Union`, `Difference` and `Intersection` are the standard combinations of
+   `clip_to` and `invert`.
+4. The output polygon soup is welded within `Tol::len`, T-junctions are
+   resolved by inserting any welded vertex lying on an edge, edges are shared
+   between faces and coedges are paired.
+5. The result is validated; anything invalid is an error, never a solid
+   (ADR-0007).
+
+Vertex sides against splitting planes use the exact `orient3d` predicate; only
+the split points are floating point, and they are merged by tolerance.
 
 ## Verification
 
-`plumb-ops` unit tests, all with the validator and the analytic mass properties
-as the check:
+`plumb-ops` unit tests (the validator and the analytic mass properties are the
+checks):
 
-| Case | Expected volume | Result |
+| Case | Expected | Result |
 |---|---|---|
-| two 2×2×2 boxes offset by 1 in x | 4 | exact to 1e-12, watertight mesh |
-| 4×4×4 box containing a 1×1×1 box | 1 | exact to 1e-12 |
-| identical 2×3×4 boxes | 24 | exact to 1e-12 |
-| disjoint boxes | empty | `BooleanError::Empty` |
-| 2×2×2 boxes offset by (1, 1, 1) | 1 | exact to 1e-12 |
+| union of two 2³ boxes offset by 1 in x | 12 | exact to 1e-9 |
+| difference of the same pair | 4 | exact to 1e-9 |
+| intersection of the same pair | 4 | exact to 1e-9 |
+| union of disjoint 2³ boxes | 16 | exact to 1e-9 |
+| difference 4³ box − concentric 2³ box | 56 | exact to 1e-9 |
+| union/intersection of identical 2×3×4 boxes | 24 | exact to 1e-9 |
+| `V(A∪B) + V(A∩B) = V(A) + V(B)` over four box pairs | identity | holds to 1e-9 |
+| `V(A−B) = V(A) − V(A∩B)` over four box pairs | identity | holds to 1e-9 |
+
+Every result passes the validator (references, incidence, orientation, Euler
+with components and genus, positive volume), and the tessellated results of the
+convex path are watertight.
 
 ## Not done yet
 
-- **Union and difference.** Intersection is the convex-friendly case; union
-  and difference need the non-convex arrangement, face splitting by the
-  intersection curves and inside/outside classification of every cell.
-- **General solids.** The current path assumes convex, planar-faced inputs.
-  Curved faces, non-convex solids, and multiple-shell results come with the
-  full arrangement pipeline.
-- **The pre-registered gate** (C1 ≥ 99%, C2 100%, OCC volume agreement) needs
-  those and will be run when they exist; it is not claimed here.
-
-This is an honest milestone, not the phase gate: the boolean engine is the
-largest single piece of the kernel and it is being built incrementally on top
-of the validated B-rep.
+- **Curved faces.** The boolean works on planar-faced solids; cylinder, cone,
+  sphere and torus faces need the curved-face tessellator and curved mass
+  kernels first.
+- **Corpus gate.** The pre-registered Phase 5 gate (C1 ≥ 99%, C2 100%, OCC
+  volume agreement within 1e-6) needs the C1/C2 solid corpus and the OCP
+  oracle in the loop; it is not claimed here.
+- **Performance.** The BSP path is O(n log n)-ish per tree but the welding and
+  T-junction passes are quadratic; fine for primitives, not yet for large
+  models.
+- **Tolerant merging.** Coincident-but-not-welded geometry beyond `Tol::len`
+  is rejected rather than merged; the tolerant merge stage is Phase 8 work.

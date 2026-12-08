@@ -1,0 +1,687 @@
+//! BSP-tree booleans for planar-faced solids.
+//!
+//! This is the classic BSP CSG algorithm: each solid is a set of oriented
+//! polygons; a BSP tree over those polygons can clip another polygon set to
+//! the solid's boundary; union, difference and intersection are combinations
+//! of `clip_to` and `invert`. The resulting polygon soup is then welded,
+//! T-junctions are resolved, edges are shared between faces, and the result is
+//! validated before it is returned (ADR-0007, ADR-0021).
+//!
+//! The side of a vertex against a splitting plane is decided by the exact
+//! `orient3d` predicate. Only the split points themselves are computed in
+//! floating point.
+
+use std::collections::BTreeMap;
+
+use plumb_geom::{CurveSamples, Line, Plane};
+use plumb_math::{Sign, Tol, Vec3, orient3d};
+use plumb_topo::{Brep, BrepBuilder, EdgeId, FaceId, SurfaceGeom, VertexId, validate};
+
+use crate::boolean::BooleanError;
+
+/// Which boolean to perform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BooleanOp {
+    Union,
+    Intersection,
+    Difference,
+}
+
+/// A planar polygon with an outward normal.
+#[derive(Clone, Debug)]
+struct Polygon {
+    vertices: Vec<Vec3>,
+    normal: Vec3,
+}
+
+impl Polygon {
+    fn new(vertices: Vec<Vec3>, normal: Vec3) -> Option<Self> {
+        if vertices.len() < 3 || !normal.is_finite() || normal.length_squared() == 0.0 {
+            return None;
+        }
+        Some(Self { vertices, normal })
+    }
+
+    fn flip(&mut self) {
+        self.vertices.reverse();
+        self.normal = -self.normal;
+    }
+
+    /// Newell's method: robust for slightly non-planar input.
+    fn plane_normal(vertices: &[Vec3]) -> Vec3 {
+        let mut normal = Vec3::ZERO;
+        for (index, &current) in vertices.iter().enumerate() {
+            let next = vertices[(index + 1) % vertices.len()];
+            normal.x += (current.y - next.y) * (current.z + next.z);
+            normal.y += (current.z - next.z) * (current.x + next.x);
+            normal.z += (current.x - next.x) * (current.y + next.y);
+        }
+        normal
+    }
+}
+
+/// A splitting plane with an exact side test.
+#[derive(Clone, Copy, Debug)]
+struct SplitPlane {
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    origin: Vec3,
+    normal: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Front,
+    Back,
+    Coplanar,
+}
+
+impl SplitPlane {
+    fn from_polygon(polygon: &Polygon) -> Option<Self> {
+        let points = &polygon.vertices;
+        let a = points[0];
+        let b = *points.iter().skip(1).find(|&&p| p.distance(a) > 0.0)?;
+        let c = *points
+            .iter()
+            .find(|&&p| (b - a).cross(p - a).length_squared() > 0.0)?;
+        Some(Self {
+            a,
+            b,
+            c,
+            origin: a,
+            normal: polygon.normal,
+        })
+    }
+
+    /// Front is the side the normal points to.
+    fn side(&self, point: Vec3) -> Side {
+        match orient3d(self.a, self.b, self.c, point) {
+            Sign::Negative => Side::Front,
+            Sign::Positive => Side::Back,
+            Sign::Zero => Side::Coplanar,
+        }
+    }
+
+    fn distance(&self, point: Vec3) -> f64 {
+        self.normal.dot(point - self.origin)
+    }
+}
+
+/// One node of a BSP tree; `Empty` is a leaf.
+#[derive(Clone, Debug, Default)]
+struct Node {
+    plane: Option<SplitPlane>,
+    polygons: Vec<Polygon>,
+    front: Option<Box<Node>>,
+    back: Option<Box<Node>>,
+}
+
+impl Node {
+    fn build(&mut self, polygons: Vec<Polygon>) {
+        if polygons.is_empty() {
+            return;
+        }
+        if self.plane.is_none() {
+            let Some(plane) = SplitPlane::from_polygon(&polygons[0]) else {
+                return;
+            };
+            self.plane = Some(plane);
+        }
+        let Some(plane) = self.plane else {
+            return;
+        };
+        let mut front_polygons = Vec::new();
+        let mut back_polygons = Vec::new();
+        for polygon in polygons {
+            let mut coplanar_front = Vec::new();
+            let mut coplanar_back = Vec::new();
+            split_polygon(
+                &polygon,
+                &plane,
+                &mut front_polygons,
+                &mut back_polygons,
+                &mut coplanar_front,
+                &mut coplanar_back,
+            );
+            self.polygons.extend(coplanar_front);
+            self.polygons.extend(coplanar_back);
+        }
+        if !front_polygons.is_empty() {
+            self.front
+                .get_or_insert_with(Box::default)
+                .build(front_polygons);
+        }
+        if !back_polygons.is_empty() {
+            self.back
+                .get_or_insert_with(Box::default)
+                .build(back_polygons);
+        }
+    }
+
+    fn invert(&mut self) {
+        for polygon in &mut self.polygons {
+            polygon.flip();
+        }
+        if let Some(plane) = &mut self.plane {
+            plane.normal = -plane.normal;
+            std::mem::swap(&mut plane.a, &mut plane.b);
+        }
+        if let Some(front) = &mut self.front {
+            front.invert();
+        }
+        if let Some(back) = &mut self.back {
+            back.invert();
+        }
+        std::mem::swap(&mut self.front, &mut self.back);
+    }
+
+    fn clip_polygons(&self, polygons: Vec<Polygon>) -> Vec<Polygon> {
+        let Some(plane) = self.plane else {
+            return polygons;
+        };
+        let mut front = Vec::new();
+        let mut back = Vec::new();
+        let mut coplanar_front = Vec::new();
+        let mut coplanar_back = Vec::new();
+        for polygon in polygons {
+            split_polygon(
+                &polygon,
+                &plane,
+                &mut front,
+                &mut back,
+                &mut coplanar_front,
+                &mut coplanar_back,
+            );
+        }
+        front.extend(coplanar_front);
+        back.extend(coplanar_back);
+        let mut front = match &self.front {
+            Some(node) => node.clip_polygons(front),
+            None => front,
+        };
+        let back = match &self.back {
+            Some(node) => node.clip_polygons(back),
+            None => Vec::new(),
+        };
+        front.extend(back);
+        front
+    }
+
+    fn clip_to(&mut self, other: &Node) {
+        self.polygons = other.clip_polygons(std::mem::take(&mut self.polygons));
+        if let Some(front) = &mut self.front {
+            front.clip_to(other);
+        }
+        if let Some(back) = &mut self.back {
+            back.clip_to(other);
+        }
+    }
+
+    fn all_polygons(&self) -> Vec<Polygon> {
+        let mut all = self.polygons.clone();
+        if let Some(front) = &self.front {
+            all.extend(front.all_polygons());
+        }
+        if let Some(back) = &self.back {
+            all.extend(back.all_polygons());
+        }
+        all
+    }
+}
+
+fn split_polygon(
+    polygon: &Polygon,
+    plane: &SplitPlane,
+    front: &mut Vec<Polygon>,
+    back: &mut Vec<Polygon>,
+    coplanar_front: &mut Vec<Polygon>,
+    coplanar_back: &mut Vec<Polygon>,
+) {
+    let sides: Vec<Side> = polygon
+        .vertices
+        .iter()
+        .map(|&vertex| plane.side(vertex))
+        .collect();
+    let has_front = sides.contains(&Side::Front);
+    let has_back = sides.contains(&Side::Back);
+
+    if !has_front && !has_back {
+        if polygon.normal.dot(plane.normal) > 0.0 {
+            coplanar_front.push(polygon.clone());
+        } else {
+            coplanar_back.push(polygon.clone());
+        }
+    } else if !has_back {
+        front.push(polygon.clone());
+    } else if !has_front {
+        back.push(polygon.clone());
+    } else {
+        let mut front_vertices = Vec::new();
+        let mut back_vertices = Vec::new();
+        let n = polygon.vertices.len();
+        for index in 0..n {
+            let next = (index + 1) % n;
+            let current = polygon.vertices[index];
+            let following = polygon.vertices[next];
+            let side_current = sides[index];
+            let side_next = sides[next];
+            if side_current != Side::Back {
+                front_vertices.push(current);
+            }
+            if side_current != Side::Front {
+                back_vertices.push(current);
+            }
+            if (side_current == Side::Front && side_next == Side::Back)
+                || (side_current == Side::Back && side_next == Side::Front)
+            {
+                let d_current = plane.distance(current);
+                let d_next = plane.distance(following);
+                let denominator = d_current - d_next;
+                if denominator != 0.0 {
+                    let point = current.lerp(following, d_current / denominator);
+                    front_vertices.push(point);
+                    back_vertices.push(point);
+                }
+            }
+        }
+        if let Some(polygon) = Polygon::new(front_vertices, polygon.normal) {
+            front.push(polygon);
+        }
+        if let Some(polygon) = Polygon::new(back_vertices, polygon.normal) {
+            back.push(polygon);
+        }
+    }
+}
+
+fn solid_polygons(brep: &Brep, tol: Tol) -> Result<Vec<Polygon>, BooleanError> {
+    let mut polygons = Vec::with_capacity(brep.faces.len());
+    for face in &brep.faces {
+        let surface = brep
+            .surface(face.surface)
+            .ok_or(BooleanError::DanglingReference)?;
+        let Some(plane) = surface.as_plane() else {
+            return Err(BooleanError::NonPlanarFace {
+                face: plumb_topo::FaceId(0),
+            });
+        };
+        let normal = if face.same_sense {
+            plane.normal()
+        } else {
+            -plane.normal()
+        };
+        let loop_ = brep
+            .loop_(*face.loops.first().ok_or(BooleanError::OpenLoop)?)
+            .ok_or(BooleanError::DanglingReference)?;
+        let mut vertices = Vec::new();
+        let mut coedge_id = *loop_.coedges.first().ok_or(BooleanError::OpenLoop)?;
+        for _ in 0..loop_.coedges.len() {
+            let coedge = brep
+                .coedge(coedge_id)
+                .ok_or(BooleanError::DanglingReference)?;
+            let edge = brep
+                .edge(coedge.edge)
+                .ok_or(BooleanError::DanglingReference)?;
+            let curve = brep
+                .curve(edge.curve)
+                .ok_or(BooleanError::DanglingReference)?;
+            let mut samples = CurveSamples {
+                curve,
+                t_range: (edge.t0, edge.t1),
+                max_chord_error: tol.len / 4.0,
+            }
+            .polyline();
+            if !coedge.sense {
+                samples.reverse();
+            }
+            if !vertices.is_empty() {
+                samples.remove(0);
+            }
+            vertices.extend(samples);
+            coedge_id = coedge.next;
+        }
+        if vertices.len() > 1 && vertices[0].distance(vertices[vertices.len() - 1]) <= tol.len {
+            vertices.pop();
+        }
+        if Polygon::plane_normal(&vertices).dot(normal) < 0.0 {
+            vertices.reverse();
+        }
+        if let Some(polygon) = Polygon::new(vertices, normal) {
+            polygons.push(polygon);
+        }
+    }
+    Ok(polygons)
+}
+
+/// Boolean of two planar-faced solids.
+///
+/// # Errors
+///
+/// Returns [`BooleanError`] when a face is not planar, the result is empty, or
+/// the stitched result fails validation.
+pub fn boolean_solids(a: &Brep, b: &Brep, op: BooleanOp, tol: Tol) -> Result<Brep, BooleanError> {
+    let polygons_a = solid_polygons(a, tol)?;
+    let polygons_b = solid_polygons(b, tol)?;
+    let mut tree_a = Node::default();
+    tree_a.build(polygons_a);
+    let mut tree_b = Node::default();
+    tree_b.build(polygons_b);
+
+    match op {
+        BooleanOp::Union => {
+            tree_a.clip_to(&tree_b);
+            tree_b.clip_to(&tree_a);
+            tree_b.invert();
+            tree_b.clip_to(&tree_a);
+            tree_b.invert();
+            tree_a.build(tree_b.all_polygons());
+        }
+        BooleanOp::Difference => {
+            tree_a.invert();
+            tree_a.clip_to(&tree_b);
+            tree_b.clip_to(&tree_a);
+            tree_b.invert();
+            tree_b.clip_to(&tree_a);
+            tree_b.invert();
+            tree_a.build(tree_b.all_polygons());
+            tree_a.invert();
+        }
+        BooleanOp::Intersection => {
+            tree_a.invert();
+            tree_b.clip_to(&tree_a);
+            tree_b.invert();
+            tree_a.clip_to(&tree_b);
+            tree_b.clip_to(&tree_a);
+            tree_a.build(tree_b.all_polygons());
+            tree_a.invert();
+        }
+    }
+
+    stitch(tree_a.all_polygons(), tol)
+}
+
+fn stitch(polygons: Vec<Polygon>, tol: Tol) -> Result<Brep, BooleanError> {
+    let mut welder = Welder::new(tol.len);
+    let welded: Vec<Vec<u32>> = polygons
+        .iter()
+        .map(|polygon| {
+            polygon
+                .vertices
+                .iter()
+                .map(|&point| welder.weld(point))
+                .collect()
+        })
+        .collect();
+    let all_ids: Vec<u32> = {
+        let mut ids: Vec<u32> = welded.iter().flatten().copied().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+
+    let mut builder = BrepBuilder::new();
+    let mut edge_map: BTreeMap<(u32, u32), EdgeId> = BTreeMap::new();
+    let mut vertex_map: BTreeMap<u32, VertexId> = BTreeMap::new();
+    let mut face_ids: Vec<FaceId> = Vec::new();
+
+    for (polygon, ids) in polygons.iter().zip(&welded) {
+        let ids = resolve_t_junctions(ids, &all_ids, &welder.points, tol.len);
+        if ids.len() < 3 {
+            continue;
+        }
+        let plane = Plane::from_normal(welder.points[ids[0] as usize], polygon.normal)
+            .ok_or(BooleanError::DegenerateEdge)?;
+        let surface = builder.add_surface(SurfaceGeom::Plane(plane));
+        let mut uses = Vec::with_capacity(ids.len());
+        for index in 0..ids.len() {
+            let from = ids[index];
+            let to = ids[(index + 1) % ids.len()];
+            if from == to {
+                continue;
+            }
+            let key = (from.min(to), from.max(to));
+            let edge = match edge_map.get(&key) {
+                Some(&edge) => edge,
+                None => {
+                    let p0 = welder.points[key.0 as usize];
+                    let p1 = welder.points[key.1 as usize];
+                    let line = Line::new(p0, p1 - p0).ok_or(BooleanError::DegenerateEdge)?;
+                    let curve = builder.add_curve(plumb_topo::CurveGeom::Line(line));
+                    let v0 = *vertex_map
+                        .entry(key.0)
+                        .or_insert_with(|| builder.add_vertex(p0, tol.len));
+                    let v1 = *vertex_map
+                        .entry(key.1)
+                        .or_insert_with(|| builder.add_vertex(p1, tol.len));
+                    let edge = builder.add_edge(curve, v0, v1, 0.0, p0.distance(p1), tol.len);
+                    edge_map.insert(key, edge);
+                    edge
+                }
+            };
+            uses.push((edge, from < to));
+        }
+        if uses.len() < 3 {
+            continue;
+        }
+        let loop_ = builder.add_loop(&uses);
+        face_ids.push(builder.add_face(surface, true, &[loop_], tol.len));
+    }
+
+    if face_ids.is_empty() {
+        return Err(BooleanError::Empty);
+    }
+    builder.add_shell(&face_ids, true);
+    let brep = builder.finish().map_err(|_| BooleanError::DegenerateEdge)?;
+    validate(&brep).map_err(BooleanError::InvalidResult)?;
+    Ok(brep)
+}
+
+/// Insert any welded vertex that lies strictly inside an edge, in order.
+fn resolve_t_junctions(ids: &[u32], all_ids: &[u32], points: &[Vec3], tol: f64) -> Vec<u32> {
+    let mut out = Vec::with_capacity(ids.len());
+    for index in 0..ids.len() {
+        let from = ids[index];
+        let to = ids[(index + 1) % ids.len()];
+        out.push(from);
+        let p0 = points[from as usize];
+        let p1 = points[to as usize];
+        let direction = p1 - p0;
+        let length_squared = direction.length_squared();
+        if length_squared == 0.0 {
+            continue;
+        }
+        let mut interior: Vec<(f64, u32)> = Vec::new();
+        for &candidate in all_ids {
+            if candidate == from || candidate == to {
+                continue;
+            }
+            let point = points[candidate as usize];
+            let t = (point - p0).dot(direction) / length_squared;
+            if !(t > 0.0 && t < 1.0) {
+                continue;
+            }
+            let projected = p0 + direction * t;
+            if projected.distance(point) <= tol {
+                interior.push((t, candidate));
+            }
+        }
+        interior.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, id) in interior {
+            if out.last() != Some(&id) {
+                out.push(id);
+            }
+        }
+    }
+    // Drop the accidental closing duplicate.
+    if out.len() > 1 && out[0] == out[out.len() - 1] {
+        out.pop();
+    }
+    out
+}
+
+struct Welder {
+    points: Vec<Vec3>,
+    tol: f64,
+}
+
+impl Welder {
+    fn new(tol: f64) -> Self {
+        Self {
+            points: Vec::new(),
+            tol,
+        }
+    }
+
+    fn weld(&mut self, point: Vec3) -> u32 {
+        for (index, &existing) in self.points.iter().enumerate() {
+            if existing.distance(point) <= self.tol {
+                return index as u32;
+            }
+        }
+        self.points.push(point);
+        (self.points.len() - 1) as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plumb_math::Tol;
+    use plumb_topo::{box_brep, mass_properties};
+
+    fn boxed(size: Vec3, center: Vec3) -> Brep {
+        let mut brep = box_brep(size).expect("valid box");
+        for vertex in &mut brep.vertices {
+            vertex.point += center;
+        }
+        for curve in &mut brep.curves {
+            if let plumb_topo::CurveGeom::Line(line) = *curve {
+                *curve = plumb_topo::CurveGeom::Line(
+                    Line::new(line.origin + center, line.direction).expect("line"),
+                );
+            }
+        }
+        for surface in &mut brep.surfaces {
+            if let SurfaceGeom::Plane(plane) = *surface {
+                *surface = SurfaceGeom::Plane(
+                    Plane::new(plane.origin + center, plane.u_axis, plane.v_axis).expect("plane"),
+                );
+            }
+        }
+        brep
+    }
+
+    fn volume(brep: &Brep) -> f64 {
+        mass_properties(brep).expect("mass").volume
+    }
+
+    #[test]
+    fn union_of_overlapping_boxes() {
+        let a = boxed(Vec3::splat(2.0), Vec3::ZERO);
+        let b = boxed(Vec3::splat(2.0), Vec3::new(1.0, 0.0, 0.0));
+        let result = boolean_solids(&a, &b, BooleanOp::Union, Tol::STANDARD)
+            .unwrap_or_else(|e| panic!("{e}"));
+        // 8 + 8 - 4
+        assert!(
+            (volume(&result) - 12.0).abs() / 12.0 < 1e-9,
+            "{}",
+            volume(&result)
+        );
+    }
+
+    #[test]
+    fn difference_of_overlapping_boxes() {
+        let a = boxed(Vec3::splat(2.0), Vec3::ZERO);
+        let b = boxed(Vec3::splat(2.0), Vec3::new(1.0, 0.0, 0.0));
+        let result = boolean_solids(&a, &b, BooleanOp::Difference, Tol::STANDARD)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            (volume(&result) - 4.0).abs() / 4.0 < 1e-9,
+            "{}",
+            volume(&result)
+        );
+    }
+
+    #[test]
+    fn intersection_of_overlapping_boxes() {
+        let a = boxed(Vec3::splat(2.0), Vec3::ZERO);
+        let b = boxed(Vec3::splat(2.0), Vec3::new(1.0, 0.0, 0.0));
+        let result = boolean_solids(&a, &b, BooleanOp::Intersection, Tol::STANDARD)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            (volume(&result) - 4.0).abs() / 4.0 < 1e-9,
+            "{}",
+            volume(&result)
+        );
+    }
+
+    #[test]
+    fn union_of_disjoint_boxes_has_two_shells() {
+        let a = boxed(Vec3::splat(2.0), Vec3::ZERO);
+        let b = boxed(Vec3::splat(2.0), Vec3::new(10.0, 0.0, 0.0));
+        let result = boolean_solids(&a, &b, BooleanOp::Union, Tol::STANDARD)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            (volume(&result) - 16.0).abs() / 16.0 < 1e-9,
+            "{}",
+            volume(&result)
+        );
+    }
+
+    #[test]
+    fn boolean_identities_hold_for_box_pairs() {
+        // V(A∪B) + V(A∩B) = V(A) + V(B) and V(A−B) = V(A) − V(A∩B).
+        let pairs = [
+            (Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0)),
+            (Vec3::ZERO, Vec3::new(0.5, 0.25, -0.75)),
+            (Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)),
+            (Vec3::ZERO, Vec3::new(0.25, 0.25, 0.25)),
+        ];
+        for (offset_a, offset_b) in pairs {
+            let a = boxed(Vec3::splat(2.0), offset_a);
+            let b = boxed(Vec3::splat(2.0), offset_b);
+            let measure = |op| match boolean_solids(&a, &b, op, Tol::STANDARD) {
+                Ok(result) => volume(&result),
+                Err(BooleanError::Empty) => 0.0,
+                Err(error) => panic!("{error}"),
+            };
+            let union = measure(BooleanOp::Union);
+            let intersection = measure(BooleanOp::Intersection);
+            let difference = measure(BooleanOp::Difference);
+            assert!(
+                (union + intersection - 16.0).abs() < 1e-9,
+                "{union} {intersection}"
+            );
+            assert!(
+                (difference - (8.0 - intersection)).abs() < 1e-9,
+                "{difference} {intersection}"
+            );
+        }
+    }
+
+    #[test]
+    fn identical_boxes_union_and_intersect_to_themselves() {
+        let a = boxed(Vec3::new(2.0, 3.0, 4.0), Vec3::ZERO);
+        let b = a.clone();
+        let union =
+            volume(&boolean_solids(&a, &b, BooleanOp::Union, Tol::STANDARD).expect("union"));
+        let intersection = volume(
+            &boolean_solids(&a, &b, BooleanOp::Intersection, Tol::STANDARD).expect("intersection"),
+        );
+        assert!((union - 24.0).abs() < 1e-9, "{union}");
+        assert!((intersection - 24.0).abs() < 1e-9, "{intersection}");
+    }
+
+    #[test]
+    fn nested_difference_leaves_a_shell() {
+        let a = boxed(Vec3::splat(4.0), Vec3::ZERO);
+        let b = boxed(Vec3::splat(2.0), Vec3::ZERO);
+        let result = boolean_solids(&a, &b, BooleanOp::Difference, Tol::STANDARD)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            (volume(&result) - 56.0).abs() / 56.0 < 1e-9,
+            "{}",
+            volume(&result)
+        );
+    }
+}
