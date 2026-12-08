@@ -132,7 +132,7 @@ function boxStl(dx: number, dy: number, dz: number): Uint8Array {
 
 export function fallbackKernel(): Kernel {
   return {
-    version: '0.1.0-ts',
+    version: '0.2.0-ts',
     source: 'fallback',
     boxMesh,
     boxStl,

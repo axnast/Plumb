@@ -2,11 +2,12 @@
 
 A robust B-rep CAD kernel written in Rust, with a TypeScript/Three.js debugger.
 
-**Status: `v0.1.0` — Phase 1 (exact predicates).**
-Still not a usable CAD kernel: Phase 1 adds the exact orientation and
-in-circle/in-sphere predicates that every later topology decision depends on.
-The walking skeleton (Rust → WASM → Three.js → GitHub Pages), tolerance policy,
-evaluation protocol and OpenCascade oracle are unchanged.
+**Status: `v0.2.0` — Phase 2 (curves, surfaces, intersections).**
+Still not a usable CAD kernel: Phase 1 added the exact predicates every
+topology decision depends on, and Phase 2 adds the curve and surface
+primitives plus the generic marching intersector. The walking skeleton
+(Rust → WASM → Three.js → GitHub Pages), tolerance policy, evaluation protocol
+and OpenCascade oracle are unchanged.
 
 ## What works today
 
@@ -14,7 +15,9 @@ evaluation protocol and OpenCascade oracle are unchanged.
   tolerance policy (`plumb_math::tol`), and filtered exact predicates
   (`orient2d`, `orient3d`, `incircle`, `insphere`) with an error-free expansion
   fallback. They take no tolerance and return an exact `Sign`.
-- `plumb-geom`: `Curve`/`Surface` traits, `Line`, `Plane`, and the `Mesh`
+- `plumb-geom`: `Curve`/`Surface` traits, `Line`, `Circle`, `Ellipse`, `Plane`,
+  `Cylinder`, `Cone`, `Sphere`, `Torus`, the residual-controlled marching
+  intersector (`intersect_surfaces`), adaptive curve sampling, and the `Mesh`
   exchange format with watertightness validation.
 - `plumb-topo`: the box primitive, flat-shaded and watertight.
 - `plumb-ops`: a deterministic AABB BVH.

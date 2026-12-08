@@ -238,12 +238,40 @@ pub struct SurfacePatch<'a, S: Surface> {
     pub v_range: (f64, f64),
 }
 
-/// A tessellated curve. Phase 2 will implement adaptive sampling.
+/// A tessellated curve: adaptive sampling of `curve` over `t_range` until the
+/// chord (sagitta) error is at most `max_chord_error`.
 #[derive(Clone, Debug)]
 pub struct CurveSamples<'a, C: Curve> {
     pub curve: &'a C,
     pub t_range: (f64, f64),
     pub max_chord_error: f64,
+}
+
+impl<C: Curve> CurveSamples<'_, C> {
+    /// Deepest bisection allowed before accepting a segment.
+    const MAX_DEPTH: u32 = 40;
+
+    /// Sample into a polyline, endpoints included.
+    #[must_use]
+    pub fn polyline(&self) -> Vec<Vec3> {
+        let (t0, t1) = self.t_range;
+        let (p0, p1) = (self.curve.eval(t0), self.curve.eval(t1));
+        let mut out = vec![p0];
+        self.subdivide(t0, p0, t1, p1, 0, &mut out);
+        out
+    }
+
+    fn subdivide(&self, t0: f64, p0: Vec3, t1: f64, p1: Vec3, depth: u32, out: &mut Vec<Vec3>) {
+        let tm = 0.5 * (t0 + t1);
+        let pm = self.curve.eval(tm);
+        let chord = p0.lerp(p1, 0.5);
+        if depth >= Self::MAX_DEPTH || pm.distance(chord) <= self.max_chord_error {
+            out.push(p1);
+            return;
+        }
+        self.subdivide(t0, p0, tm, pm, depth + 1, out);
+        self.subdivide(tm, pm, t1, p1, depth + 1, out);
+    }
 }
 
 #[cfg(test)]
@@ -289,5 +317,29 @@ mod tests {
         let bounds = tetrahedron().bounds().unwrap();
         assert_eq!(bounds.min, Vec3::ZERO);
         assert_eq!(bounds.max, Vec3::splat(1.0));
+    }
+
+    #[test]
+    fn curve_sampling_respects_the_chord_error() {
+        use crate::circle::Circle;
+        use std::f64::consts::TAU;
+
+        let circle = Circle::new(Vec3::ZERO, Vec3::Z, 1.0).unwrap();
+        let samples = CurveSamples {
+            curve: &circle,
+            t_range: (0.0, TAU),
+            max_chord_error: 0.01,
+        };
+        let polyline = samples.polyline();
+        assert!(polyline.len() > 8);
+        for window in polyline.windows(2) {
+            let midpoint = window[0].lerp(window[1], 0.5);
+            // The chord midpoint of a unit circle is at most the sagitta away.
+            let sagitta = 1.0 - midpoint.length();
+            assert!(sagitta <= 0.01 + 1e-12, "{sagitta}");
+        }
+        for p in &polyline {
+            assert!((p.length() - 1.0).abs() < 1e-12);
+        }
     }
 }

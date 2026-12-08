@@ -275,3 +275,29 @@ BigInt oracle validates every predicate in tests and in the Phase 1 gate.
 path is slower but rare. Exactness relies on the supported range `1e-3 … 1e7 mm`
 guaranteeing no intermediate overflow or underflow; inputs outside it are a
 caller bug. The oracle is test-only and never shipped.
+
+---
+
+## ADR-0019 — Marching intersection in the first surface's parameter domain
+
+**Status:** accepted (2026-12-08), Phase 2.
+
+**Context.** ADR-0011 requires one generic intersector before the closed forms.
+Surface–surface intersection is a 1D curve in the product of two 2D parameter
+domains, and naive tracing in four parameters is ill-conditioned.
+
+**Decision.** Reduce it to a scalar field on the first surface's domain: the
+signed distance to the second surface (via its closest point and normal). Seed
+the zero set from sign changes on a parameter grid, trace each seed along the
+tangent of the contour with Newton projection back to the zero set, and stop
+when the branch closes or leaves either patch. Seeds are deduplicated against
+already-traced points. Branches carry parameters on both surfaces and their
+maximum residual; the caller gets a residual-controlled result rather than a
+tolerance claim.
+
+**Consequences.** Every new surface pair works with only `closest_point` and
+`normal`, and closed forms can be validated against it. Tangential contacts are
+invisible to sign-change seeding, and a patch that is not periodic splits loops
+at its seams; both are documented, tested and queued. The method's cost is
+proportional to the traced arc length divided by the step, plus the seeding
+grid.
