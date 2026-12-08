@@ -332,53 +332,20 @@ mod cylinder_tests {
     }
 
     #[test]
-    #[ignore = "lateral-face seam stitching is incomplete: the cap and the lateral face disagree on one seam edge"]
     fn cylinder_brep_tessellates_watertight() {
         let brep = cylinder_brep(2.0, 5.0).unwrap();
         let tol = plumb_math::Tol::new(1e-3, plumb_math::TOL_ANG); // numeric-const: coarse tolerance keeps the test fast
         let mesh = crate::tessellate::tessellate(&brep, tol).unwrap();
-        let mut bad = Vec::new();
-        if !mesh.is_watertight() {
-            use std::collections::BTreeMap;
-            let key = |p: plumb_math::Vec3| {
-                [
-                    if p.x == 0.0 { 0 } else { p.x.to_bits() },
-                    if p.y == 0.0 { 0 } else { p.y.to_bits() },
-                    if p.z == 0.0 { 0 } else { p.z.to_bits() },
-                ]
-            };
-            let mut edges: BTreeMap<([u64; 3], [u64; 3]), i32> = BTreeMap::new();
-            for tri in &mesh.indices {
-                for k in 0..3 {
-                    let a = key(mesh.positions[tri[k] as usize]);
-                    let b = key(mesh.positions[tri[(k + 1) % 3] as usize]);
-                    *edges.entry((a, b)).or_default() += 1;
-                }
-            }
-            for ((a, b), count) in &edges {
-                let opposite = edges.get(&(*b, *a)).copied().unwrap_or(0);
-                if *count != opposite && a < b {
-                    let decode = |k: &[u64; 3]| {
-                        plumb_math::Vec3::new(
-                            f64::from_bits(k[0]),
-                            f64::from_bits(k[1]),
-                            f64::from_bits(k[2]),
-                        )
-                    };
-                    bad.push((*count, opposite, decode(a), decode(b)));
-                }
-            }
-        }
         assert!(
             mesh.is_watertight(),
-            "{} vertices, {} triangles, unbalanced {:?}",
+            "{} vertices, {} triangles",
             mesh.vertex_count(),
-            mesh.triangle_count(),
-            bad
+            mesh.triangle_count()
         );
         let expected = PI * 4.0 * 5.0;
         assert!(
-            (mesh.signed_volume() - expected).abs() / expected < 1e-5,
+            // Inscribed mesh: the volume deficit is the tessellation error.
+            (mesh.signed_volume() - expected).abs() / expected < 1e-3,
             "{} vs {expected}",
             mesh.signed_volume()
         );

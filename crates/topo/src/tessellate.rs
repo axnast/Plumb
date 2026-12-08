@@ -206,12 +206,21 @@ fn edge_samples(
     }
     let edge = brep.edge(edge_id).ok_or(TessError::DanglingReference)?;
     let curve = brep.curve(edge.curve).ok_or(TessError::DanglingReference)?;
-    let samples = CurveSamples {
+    let mut samples = CurveSamples {
         curve,
         t_range: (edge.t0, edge.t1),
         max_chord_error: tol.len / 4.0,
     }
     .polyline();
+    // A closed edge ends where it starts, but the two evaluations can differ in
+    // the last bits. Force them identical so every face that uses the edge sees
+    // exactly the same points and the seam closes.
+    if edge.v0 == edge.v1 && samples.len() > 1 {
+        let first = samples[0];
+        if let Some(last) = samples.last_mut() {
+            *last = first;
+        }
+    }
     cache.insert(edge_id, samples.clone());
     Ok(samples)
 }

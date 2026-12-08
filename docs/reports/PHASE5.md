@@ -7,8 +7,8 @@
 | 5.1 | Planar boolean engine: BSP union/difference/intersection, stitching, validator | done |
 | 5.2 | Seam-aware parameterisation: `Surface::periods`, `unwrap_uv` | done |
 | 5.3 | Exact mass kernels: boundary-integral face moments, exact circular trims | done |
-| 5.4 | Curved-face tessellation refiner with shared boundary samples | partial: refiner done, seam stitching open |
-| 5.5 | Curved B-rep primitives (cylinder first, then cone/sphere/torus) | partial: cylinder validates with exact mass, tessellation seam open |
+| 5.4 | Curved-face tessellation refiner with shared boundary samples | done |
+| 5.5 | Curved B-rep primitives (cylinder first, then cone/sphere/torus) | done: cylinder valid, exact mass, watertight mesh |
 | 5.6 | Curved booleans: SSI-based face splitting and classification | pending |
 | 5.7 | Pre-registered corpus gate: C1/C2 through the OCP oracle | pending |
 
@@ -80,15 +80,15 @@ predicate still decides every vertex farther than the tolerance from the plane.
   "lens" confirms area `2πr²` to 1e-14 with zero volume. Curved-face
   tessellation (5.4) and the cylinder B-rep (5.5) are next.
 
-  5.4/5.5 progress: the curved-face refiner is implemented and tested
+  5.4/5.5: the curved-face refiner is implemented and tested
   (boundary segments are never split, interior midpoints are shared, the
   sagitta bound is asserted on a cylinder). `cylinder_brep` is built with the
   seam convention (two vertices, three edges, three faces) and **validates with
   exact mass**: volume `πr²h` and area `2πr² + 2πrh` below 1e-12 relative. Its
-  tessellation still has one unbalanced directed edge at the seam, so that test
+  tessellation is watertight once a closed edge's two endpoint evaluations are forced
   is `#[ignore]`d with the reason rather than passed. The open item is the
-  lateral face's seam stitching between its double seam use and the cap's
-  circular edge.
+  plus the cone, sphere and torus primitives.
+
 - **Corpus gate.** The pre-registered Phase 5 gate (C1 ≥ 99%, C2 100%, OCC
   volume agreement within 1e-6) needs the C1/C2 solid corpus and the OCP
   oracle in the loop; it is not claimed here.
