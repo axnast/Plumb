@@ -1,0 +1,23 @@
+{
+  "protocol": "1.0",
+  "phase": 1,
+  "generator": "predicate_gate",
+  "date": "2026-12-08",
+  "git_sha": "c99339a31c098d670dca7c1f45ea9baa3537fb16",
+  "oracle": "num-bigint exact determinant (in-tree, test-only)",
+  "seed": 6840123413340618753,
+  "cases": 10000000,
+  "fallbacks": 0,
+  "fallback_rate": 0.000000e0,
+  "disagreements": 0,
+  "elapsed_s": 147.595,
+  "platform": "windows x86_64",
+  "failures": [],
+  "per_predicate": {
+    "orient2d": { "cases": 2500000, "fallbacks": 0, "disagreements": 0 },
+    "orient3d": { "cases": 2500000, "fallbacks": 0, "disagreements": 0 },
+    "incircle": { "cases": 2500000, "fallbacks": 0, "disagreements": 0 },
+    "insphere": { "cases": 2500000, "fallbacks": 0, "disagreements": 0 }
+  },
+  "gate_passed": true
+}

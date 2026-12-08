@@ -25,7 +25,7 @@ evaluation protocol and OpenCascade oracle are unchanged.
 - `oracle/`: a pinned OpenCascade (OCP) JSON-lines oracle for volume, area and
   validity.
 - `docs/`: architecture, tolerance policy, decisions log, pre-registered
-  evaluation protocol.
+  evaluation protocol, and phase reports (`docs/reports/`).
 
 ## Quick start
 

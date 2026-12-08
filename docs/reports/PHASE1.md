@@ -31,8 +31,8 @@ Otherwise the same determinant is recomputed with zero-eliminated expansions:
 
 - exact products and sums (`two_product`, `two_sum`, `two_diff`),
 - expansion addition and multiplication,
-- permutation/cofactor determinants up to 4×4,
-- sign taken from the last non-zero component of the expansion.
+- cofactor determinants up to 4×4,
+- sign taken from the largest non-zero component of the expansion.
 
 The safety factors are conservative floating-point bounds, not geometric
 tolerances (ADR-0018). Exactness is guaranteed for finite inputs in the
@@ -70,21 +70,35 @@ Command:
 
 ```sh
 cargo run -p plumb-math --release --example predicate_gate -- \
-  --cases 10000000 --json eval/results/phase1-predicates.json
+  --cases 10000000 --date 2026-12-08 \
+  --git-sha c99339a31c098d670dca7c1f45ea9baa3537fb16 \
+  --json eval/results/2026-12-08-c99339a31c098d670dca7c1f45ea9baa3537fb16.json \
+  --markdown eval/results/2026-12-08-c99339a31c098d670dca7c1f45ea9baa3537fb16.md
 ```
 
-Result: **PASS**, run on 2026-12-08 (Windows x86_64, Rust 1.99.0, release).
+Result: **PASS**, run on 2026-12-08 (Windows x86_64, release build) against code
+commit `c99339a`.
+
+| Predicate | Cases | Fallbacks | Fallback rate | Disagreements |
+|---|---:|---:|---:|---:|
+| `orient2d` | 2,500,000 | 0 | 0.0 | 0 |
+| `orient3d` | 2,500,000 | 0 | 0.0 | 0 |
+| `incircle` | 2,500,000 | 0 | 0.0 | 0 |
+| `insphere` | 2,500,000 | 0 | 0.0 | 0 |
+| **Total** | **10,000,000** | **0** | **0.0** | **0** |
 
 | Metric | Result | Threshold |
 |---|---|---|
-| Cases | 10,000,000 (2,500,000 per predicate) | 10,000,000 |
+| Cases | 10,000,000 | 10,000,000 |
 | Disagreements with the BigInt oracle | **0** | 0 |
-| Exact fallbacks | **0** (rate `0.0`) | `< 0.001` |
-| Wall time | 137.1 s | — |
+| Exact fallback rate | **0.0** | `< 0.001` |
+| Wall time | 147.6 s | — |
 
-The machine-readable report is `eval/results/phase1-predicates.json`. The
-fallback path was not needed by these random cases, but it is exercised by the
-unit and property tests above.
+The machine-readable report is
+`eval/results/2026-12-08-c99339a31c098d670dca7c1f45ea9baa3537fb16.json`; the
+generated table is the adjacent `.md` file. The fallback path was not needed by
+these uniformly random cases, but it is exercised by the unit and property tests
+above, including near-collinear, near-cocircular and near-cospherical inputs.
 
 ## Limitations
 

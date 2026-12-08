@@ -27,7 +27,7 @@ math ← geom ← topo ← ops ← {sketch, io, wasm, xtask}
 ```
 
 - `math` is dependency-free apart from optional `serde`. It owns the tolerance
-  policy and (from Phase 1) the exact predicates.
+  policy and the exact predicates.
 - `geom` knows curves, surfaces and intersections, but **not** topology IDs. Its
   intersection output is standalone geometry, which keeps `topo` able to depend
   on it without a cycle.
