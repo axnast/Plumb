@@ -63,6 +63,16 @@ predicate still decides every vertex farther than the tolerance from the plane.
 - **Curved faces.** The boolean works on planar-faced solids; cylinder, cone,
   sphere and torus faces need the curved-face tessellator and curved mass
   kernels first.
+
+  Progress: `Surface::periods` and `unwrap_uv` are implemented (u-periodic for
+  sphere, cylinder, cone; both parameters for the torus) and the loop samplers
+  in mass properties and tessellation now unwrap at seams. The remaining
+  blocker is exact mass integration for curved trims: polygonising a circle at
+  chord error `e` has relative area error of order `e · perimeter / area`, so
+  reaching `1e-9` by sampling alone would need ~10⁵ points and quadratic ear
+  clipping. The planned fix is the boundary-integral form of the face
+  integrals (Green's theorem in parameter space), which integrates the exact
+  circle arcs instead of their chords.
 - **Corpus gate.** The pre-registered Phase 5 gate (C1 ≥ 99%, C2 100%, OCC
   volume agreement within 1e-6) needs the C1/C2 solid corpus and the OCP
   oracle in the loop; it is not claimed here.

@@ -106,6 +106,10 @@ impl Surface for Torus {
     fn param_metric(&self, uv: Vec2) -> f64 {
         (self.major + self.minor * uv.y.cos()).abs().min(self.minor)
     }
+
+    fn periods(&self) -> (Option<f64>, Option<f64>) {
+        (Some(std::f64::consts::TAU), Some(std::f64::consts::TAU))
+    }
 }
 
 #[cfg(test)]

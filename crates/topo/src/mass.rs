@@ -168,11 +168,15 @@ fn loop_polygon<S: Surface + ?Sized>(
         } else {
             (edge.t1, edge.t0)
         };
-        let mut samples = sample_curve(curve, t0, t1, surface, tol);
-        if !polygon.is_empty() {
-            samples.remove(0);
+        let samples = sample_curve(curve, t0, t1, surface, tol);
+        let periods = surface.periods();
+        for sample in samples.into_iter().skip(usize::from(!polygon.is_empty())) {
+            let sample = match polygon.last() {
+                Some(&last) => plumb_geom::unwrap_uv(sample, last, periods),
+                None => sample,
+            };
+            polygon.push(sample);
         }
-        polygon.extend(samples);
         coedge_id = coedge.next;
     }
     if coedge_id != loop_.coedges[0] {

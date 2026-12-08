@@ -132,13 +132,17 @@ fn loop_samples(
         if !points.is_empty() {
             samples.remove(0);
         }
+        let periods = surface.periods();
         for point in samples {
             points.push(point);
-            uv.push(
-                surface
-                    .invert(point)
-                    .unwrap_or_else(|| surface.closest_point(point).0),
-            );
+            let sample = surface
+                .invert(point)
+                .unwrap_or_else(|| surface.closest_point(point).0);
+            let sample = match uv.last() {
+                Some(&last) => plumb_geom::unwrap_uv(sample, last, periods),
+                None => sample,
+            };
+            uv.push(sample);
         }
         coedge_id = coedge.next;
     }

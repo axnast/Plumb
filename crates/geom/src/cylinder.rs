@@ -89,6 +89,10 @@ impl Surface for Cylinder {
     fn param_metric(&self, _uv: Vec2) -> f64 {
         self.radius.min(1.0)
     }
+
+    fn periods(&self) -> (Option<f64>, Option<f64>) {
+        (Some(std::f64::consts::TAU), None)
+    }
 }
 
 #[cfg(test)]

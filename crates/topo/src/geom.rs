@@ -103,6 +103,16 @@ impl Surface for SurfaceGeom {
             Self::Torus(s) => s.param_metric(uv),
         }
     }
+
+    fn periods(&self) -> (Option<f64>, Option<f64>) {
+        match self {
+            Self::Plane(s) => s.periods(),
+            Self::Cylinder(s) => s.periods(),
+            Self::Cone(s) => s.periods(),
+            Self::Sphere(s) => s.periods(),
+            Self::Torus(s) => s.periods(),
+        }
+    }
 }
 
 impl SurfaceGeom {

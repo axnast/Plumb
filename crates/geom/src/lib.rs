@@ -34,7 +34,7 @@ pub use line::Line;
 pub use mesh::{CurveSamples, Mesh, MeshError, SurfacePatch};
 pub use plane::Plane;
 pub use sphere::Sphere;
-pub use surface::Surface;
+pub use surface::{Surface, unwrap_uv};
 pub use torus::Torus;
 
 pub use plumb_math as math;

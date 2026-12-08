@@ -107,6 +107,10 @@ impl Surface for Cone {
     fn param_metric(&self, uv: Vec2) -> f64 {
         (uv.y * self.half_angle.cos()).abs().min(1.0)
     }
+
+    fn periods(&self) -> (Option<f64>, Option<f64>) {
+        (Some(std::f64::consts::TAU), None)
+    }
 }
 
 #[cfg(test)]

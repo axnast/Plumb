@@ -67,6 +67,10 @@ impl Surface for Sphere {
     fn param_metric(&self, uv: Vec2) -> f64 {
         self.radius * uv.y.cos().abs().min(1.0)
     }
+
+    fn periods(&self) -> (Option<f64>, Option<f64>) {
+        (Some(std::f64::consts::TAU), None)
+    }
 }
 
 #[cfg(test)]
