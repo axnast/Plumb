@@ -1,7 +1,16 @@
 # Phase 5 report (in progress) — booleans
 
-**Date:** 2026-12-08 · **Status:** union, difference and intersection work for
-planar-faced solids; curved faces and the pre-registered corpus gate pending.
+**Date:** 2026-12-08 · **Status:** in progress, tracked as sub-phases.
+
+| Sub-phase | Content | Status |
+|---|---|---|
+| 5.1 | Planar boolean engine: BSP union/difference/intersection, stitching, validator | done |
+| 5.2 | Seam-aware parameterisation: `Surface::periods`, `unwrap_uv` | done |
+| 5.3 | Exact mass kernels: boundary-integral face moments, exact circular trims | done |
+| 5.4 | Curved-face tessellation refiner with shared boundary samples | next |
+| 5.5 | Curved B-rep primitives (cylinder first, then cone/sphere/torus) | pending |
+| 5.6 | Curved booleans: SSI-based face splitting and classification | pending |
+| 5.7 | Pre-registered corpus gate: C1/C2 through the OCP oracle | pending |
 
 ## What is implemented
 
@@ -64,15 +73,12 @@ predicate still decides every vertex farther than the tolerance from the plane.
   sphere and torus faces need the curved-face tessellator and curved mass
   kernels first.
 
-  Progress: `Surface::periods` and `unwrap_uv` are implemented (u-periodic for
-  sphere, cylinder, cone; both parameters for the torus) and the loop samplers
-  in mass properties and tessellation now unwrap at seams. The remaining
-  blocker is exact mass integration for curved trims: polygonising a circle at
-  chord error `e` has relative area error of order `e · perimeter / area`, so
-  reaching `1e-9` by sampling alone would need ~10⁵ points and quadratic ear
-  clipping. The planned fix is the boundary-integral form of the face
-  integrals (Green's theorem in parameter space), which integrates the exact
-  circle arcs instead of their chords.
+  Progress: 5.2 and 5.3 are done. `Surface::periods` and `unwrap_uv` handle
+  seams, and mass properties now use the boundary-integral form of the face
+  integrals (Green's theorem in parameter space), so a circular trim is
+  integrated exactly instead of by chord error. A unit test on a two-face disk
+  "lens" confirms area `2πr²` to 1e-14 with zero volume. Curved-face
+  tessellation (5.4) and the cylinder B-rep (5.5) are next.
 - **Corpus gate.** The pre-registered Phase 5 gate (C1 ≥ 99%, C2 100%, OCC
   volume agreement within 1e-6) needs the C1/C2 solid corpus and the OCP
   oracle in the loop; it is not claimed here.

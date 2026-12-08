@@ -13,7 +13,6 @@ use plumb_math::{Tol, Vec2, Vec3};
 
 use crate::brep::{Brep, EdgeId, FaceId, LoopId};
 use crate::geom::SurfaceGeom;
-use crate::mass::ear_clip;
 
 /// Why tessellation could not finish.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,4 +174,77 @@ fn edge_samples(
     .polyline();
     cache.insert(edge_id, samples.clone());
     Ok(samples)
+}
+
+/// Ear clipping of a simple polygon in 2D. Preserves the input orientation.
+fn ear_clip(polygon: &[Vec2]) -> Option<Vec<[u32; 3]>> {
+    let n = polygon.len();
+    if n < 3 {
+        return None;
+    }
+    let mut indices: Vec<u32> = (0..n as u32).collect();
+    // Work counter-clockwise, then undo the reversal on output.
+    let area: f64 = (0..n).map(|i| polygon[i].cross(polygon[(i + 1) % n])).sum();
+    let reversed = area < 0.0;
+    if reversed {
+        indices.reverse();
+    }
+    let mut triangles = Vec::with_capacity(n - 2);
+    let mut guard = 0;
+    while indices.len() > 3 {
+        let m = indices.len();
+        let mut clipped = false;
+        for k in 0..m {
+            let prev = indices[(k + m - 1) % m];
+            let cur = indices[k];
+            let next = indices[(k + 1) % m];
+            let (a, b, c) = (
+                polygon[prev as usize],
+                polygon[cur as usize],
+                polygon[next as usize],
+            );
+            if !is_convex(a, b, c) {
+                continue;
+            }
+            if indices.iter().any(|&other| {
+                other != prev
+                    && other != cur
+                    && other != next
+                    && in_triangle(polygon[other as usize], a, b, c)
+            }) {
+                continue;
+            }
+            triangles.push(reorder([prev, cur, next], reversed));
+            indices.remove(k);
+            clipped = true;
+            break;
+        }
+        guard += 1;
+        if !clipped || guard > n {
+            return None;
+        }
+    }
+    triangles.push(reorder([indices[0], indices[1], indices[2]], reversed));
+    Some(triangles)
+}
+
+fn reorder(triangle: [u32; 3], reversed: bool) -> [u32; 3] {
+    if reversed {
+        [triangle[0], triangle[2], triangle[1]]
+    } else {
+        triangle
+    }
+}
+
+fn is_convex(a: Vec2, b: Vec2, c: Vec2) -> bool {
+    plumb_math::orient2d(a, b, c).as_i8() > 0
+}
+
+fn in_triangle(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
+    use plumb_math::Sign;
+    // `a, b, c` is counter-clockwise; boundary counts as inside.
+    let o1 = plumb_math::orient2d(a, b, p);
+    let o2 = plumb_math::orient2d(b, c, p);
+    let o3 = plumb_math::orient2d(c, a, p);
+    o1 != Sign::Negative && o2 != Sign::Negative && o3 != Sign::Negative
 }

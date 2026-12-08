@@ -1,4 +1,4 @@
-//! Mass properties by quadrature over each face's parameter region.
+//! Mass properties by boundary integration over each face.
 //!
 //! The divergence theorem turns volume, area and the first moment of a solid
 //! into boundary integrals over its faces:
@@ -9,17 +9,23 @@
 //! ∫ p dV = (1/2) ∮ p (p · n) dA
 //! ```
 //!
-//! Each face's trimmed region is approximated in parameter space by the
-//! polygon through its loop (sampled from the edge curves), triangulated by ear
-//! clipping, and integrated with a tensor-product Gauss rule. For planar faces
-//! the integrands are polynomial and the rule is exact to rounding; for curved
-//! faces it converges rapidly with the rule order. This is the analytic path
-//! ADR-0010 requires, not a mesh approximation.
+//! Each face integral is reduced again, this time in parameter space: for a
+//! face with parameterisation `r(u, v)` and region `D`,
+//!
+//! ```text
+//! ∬_D g(u, v) du dv = ∮_∂D H(u, v) dv,   H(u, v) = ∫ g(s, v) ds
+//! ```
+//!
+//! by Green's theorem. The boundary is the loop's exact analytic curves
+//! (lines, circles, ellipses), integrated with composite Gauss quadrature, and
+//! `H` is a nested Gauss integral. Nothing is polygonised, so a circular trim
+//! is integrated exactly to quadrature precision rather than to chord error.
+//! This is the analytic path ADR-0010 and ADR-0020 require.
 
 use std::fmt;
 
 use plumb_geom::{Curve, Surface};
-use plumb_math::{Tol, Vec2, Vec3};
+use plumb_math::{Vec2, Vec3};
 
 use crate::brep::{Brep, FaceId, LoopId};
 
@@ -36,10 +42,8 @@ pub struct MassProperties {
 pub enum MassError {
     /// A face, loop, coedge, edge, curve or surface index is out of range.
     DanglingReference,
-    /// A loop has fewer than three sampled boundary points.
+    /// A face has no loops.
     DegenerateLoop { face: FaceId },
-    /// The boundary polygon could not be triangulated.
-    Untriangulable { face: FaceId },
     /// A face has more than one loop; holes are not integrated yet.
     MultipleLoopsUnsupported { face: FaceId },
     /// The loop boundary is not a closed cycle.
@@ -51,7 +55,6 @@ impl fmt::Display for MassError {
         match self {
             Self::DanglingReference => write!(f, "dangling B-rep reference"),
             Self::DegenerateLoop { face } => write!(f, "face {} has a degenerate loop", face.0),
-            Self::Untriangulable { face } => write!(f, "face {} cannot be triangulated", face.0),
             Self::MultipleLoopsUnsupported { face } => {
                 write!(f, "face {} has holes, not integrated yet", face.0)
             }
@@ -76,12 +79,59 @@ const GAUSS: [(f64, f64); 8] = [
     (0.980_144_928_248_768_1, 0.050_614_268_145_188_1),
 ];
 
+/// Composite 8-point Gauss quadrature over `[from, to]`.
+///
+/// Eight panels make a full trigonometric period exact to machine precision,
+/// which is what circular trims need.
+fn integrate<T>(from: f64, to: f64, mut integrand: impl FnMut(f64) -> T) -> T
+where
+    T: Default + Copy + std::ops::Add<T, Output = T> + std::ops::Mul<f64, Output = T>,
+{
+    const PANELS: usize = 8;
+    if from == to || !(from.is_finite() && to.is_finite()) {
+        return T::default();
+    }
+    let panel = (to - from) / PANELS as f64;
+    let mut sum = T::default();
+    for index in 0..PANELS {
+        let start = from + panel * index as f64;
+        for &(node, weight) in &GAUSS {
+            sum = sum + integrand(start + panel * node) * (weight * panel);
+        }
+    }
+    sum
+}
+
+/// `(du/dt, dv/dt)` of a point moving along `tangent` on the surface.
+fn param_derivative<S: Surface + ?Sized>(surface: &S, uv: Vec2, tangent: Vec3) -> Vec2 {
+    let (ru, rv) = surface.d1(uv);
+    let g11 = ru.dot(ru);
+    let g12 = ru.dot(rv);
+    let g22 = rv.dot(rv);
+    let determinant = g11 * g22 - g12 * g12;
+    if determinant == 0.0 {
+        return Vec2::ZERO;
+    }
+    let b1 = tangent.dot(ru);
+    let b2 = tangent.dot(rv);
+    Vec2::new(
+        (g22 * b1 - g12 * b2) / determinant,
+        (g11 * b2 - g12 * b1) / determinant,
+    )
+}
+
+struct BoundarySample {
+    uv: Vec2,
+    dv_dt: f64,
+    weight: f64,
+}
+
 /// Mass properties of a closed, outward-oriented solid.
 ///
 /// # Errors
 ///
-/// Returns [`MassError`] for dangling references, untriangulable loops or
-/// faces with holes.
+/// Returns [`MassError`] for dangling references, open loops or faces with
+/// holes.
 pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
     let mut volume = 0.0;
     let mut area = 0.0;
@@ -93,7 +143,7 @@ pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
                 face: FaceId(face_index as u32),
             });
         }
-        let Some(loop_id) = face.loops.first().copied() else {
+        let Some(&loop_id) = face.loops.first() else {
             return Err(MassError::DegenerateLoop {
                 face: FaceId(face_index as u32),
             });
@@ -101,37 +151,42 @@ pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
         let surface = brep
             .surface(face.surface)
             .ok_or(MassError::DanglingReference)?;
-        let polygon = loop_polygon(brep, loop_id, surface, Tol::STANDARD)?;
-        if polygon.len() < 3 {
-            return Err(MassError::DegenerateLoop {
-                face: FaceId(face_index as u32),
-            });
-        }
-        let triangles = ear_clip(&polygon).ok_or(MassError::Untriangulable {
-            face: FaceId(face_index as u32),
-        })?;
         let sign = if face.same_sense { 1.0 } else { -1.0 };
+        let samples = boundary_samples(brep, loop_id, surface)?;
+        let u0 = samples
+            .iter()
+            .map(|sample| sample.uv.x)
+            .fold(f64::INFINITY, f64::min);
+        let mut face_area = 0.0;
 
-        for triangle in triangles {
-            let [a, b, c] = triangle.map(|index| polygon[index as usize]);
-            // Jacobian of the affine map from the unit square to the triangle.
-            let jacobian = (b - a).cross(c - a).abs();
-            for &(xi, wi) in &GAUSS {
-                for &(eta, wj) in &GAUSS {
-                    // Duffy map from the unit square to the triangle:
-                    // `a + s (b - a) + t (c - a)` with `s = ξ`, `t = η (1 - ξ)`.
-                    let uv = a + (b - a) * xi + (c - a) * (eta * (1.0 - xi));
-                    let weight = wi * wj * (1.0 - xi) * jacobian;
-                    let p = surface.eval(uv);
-                    let (du, dv) = surface.d1(uv);
-                    let cross = du.cross(dv);
-                    let triple = p.dot(cross) * sign;
-                    volume += triple * weight / 3.0;
-                    area += cross.length() * weight;
-                    moment += p * (triple * weight * 0.5);
-                }
-            }
+        for sample in samples {
+            let v = sample.uv.y;
+            let measure = sample.dv_dt * sample.weight;
+
+            let h_volume: f64 = integrate(u0, sample.uv.x, |s| {
+                let uv = Vec2::new(s, v);
+                let p = surface.eval(uv);
+                let (ru, rv) = surface.d1(uv);
+                sign * p.dot(ru.cross(rv))
+            });
+            volume += h_volume * measure / 3.0;
+
+            let h_area: f64 = integrate(u0, sample.uv.x, |s| {
+                let (ru, rv) = surface.d1(Vec2::new(s, v));
+                ru.cross(rv).length()
+            });
+            face_area += h_area * measure;
+
+            let h_moment: Vec3 = integrate(u0, sample.uv.x, |s| {
+                let uv = Vec2::new(s, v);
+                let p = surface.eval(uv);
+                let (ru, rv) = surface.d1(uv);
+                p * (sign * p.dot(ru.cross(rv)))
+            });
+            moment += h_moment * (measure * 0.5);
         }
+        // The area is a region property: independent of the loop's orientation.
+        area += face_area.abs();
     }
 
     let centroid = if volume != 0.0 {
@@ -146,15 +201,16 @@ pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
     })
 }
 
-/// The outer loop as a 2D polygon in the surface's parameter space.
-fn loop_polygon<S: Surface + ?Sized>(
+/// Gauss samples of one loop, in parameter space and unwrapped at seams.
+fn boundary_samples(
     brep: &Brep,
     loop_id: LoopId,
-    surface: &S,
-    tol: Tol,
-) -> Result<Vec<Vec2>, MassError> {
+    surface: &crate::geom::SurfaceGeom,
+) -> Result<Vec<BoundarySample>, MassError> {
+    const SEGMENTS: usize = 8;
     let loop_ = brep.loop_(loop_id).ok_or(MassError::DanglingReference)?;
-    let mut polygon: Vec<Vec2> = Vec::new();
+    let mut samples = Vec::new();
+    let mut previous: Option<Vec2> = None;
     let mut coedge_id = *loop_
         .coedges
         .first()
@@ -168,142 +224,86 @@ fn loop_polygon<S: Surface + ?Sized>(
         } else {
             (edge.t1, edge.t0)
         };
-        let samples = sample_curve(curve, t0, t1, surface, tol);
+        let span = (t1 - t0) / SEGMENTS as f64;
         let periods = surface.periods();
-        for sample in samples.into_iter().skip(usize::from(!polygon.is_empty())) {
-            let sample = match polygon.last() {
-                Some(&last) => plumb_geom::unwrap_uv(sample, last, periods),
-                None => sample,
-            };
-            polygon.push(sample);
+        for segment in 0..SEGMENTS {
+            for &(node, weight) in &GAUSS {
+                let t = t0 + span * (segment as f64 + node);
+                let point = curve.eval(t);
+                let mut uv = surface
+                    .invert(point)
+                    .unwrap_or_else(|| surface.closest_point(point).0);
+                if let Some(last) = previous {
+                    uv = plumb_geom::unwrap_uv(uv, last, periods);
+                }
+                previous = Some(uv);
+                let derivative = param_derivative(surface, uv, curve.derivative(t));
+                samples.push(BoundarySample {
+                    uv,
+                    dv_dt: derivative.y,
+                    weight: weight * span,
+                });
+            }
         }
         coedge_id = coedge.next;
     }
     if coedge_id != loop_.coedges[0] {
         return Err(MassError::OpenLoop { loop_: loop_id });
     }
-    // Drop a repeated closing point.
-    if polygon.len() > 1 && polygon[0].distance(polygon[polygon.len() - 1]) <= tol.len {
-        polygon.pop();
+    Ok(samples)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::box_brep;
+    use plumb_math::TOL_LEN;
+
+    #[test]
+    fn box_mass_is_exact() {
+        let size = Vec3::new(2.0, 3.0, 4.0);
+        let brep = box_brep(size).expect("valid box");
+        let mass = mass_properties(&brep).expect("mass");
+        assert!((mass.volume - 24.0).abs() / 24.0 < 1e-14, "{}", mass.volume);
+        assert!((mass.area - 52.0).abs() / 52.0 < 1e-14, "{}", mass.area);
+        assert!(mass.centroid.length() < 1e-14);
     }
-    Ok(polygon)
-}
 
-/// Adaptive samples of `curve` on `[t0, t1]`, mapped into the surface's
-/// parameter space.
-fn sample_curve<C: Curve + ?Sized, S: Surface + ?Sized>(
-    curve: &C,
-    t0: f64,
-    t1: f64,
-    surface: &S,
-    tol: Tol,
-) -> Vec<Vec2> {
-    let to_uv = |t: f64| {
-        surface
-            .invert(curve.eval(t))
-            .unwrap_or_else(|| surface.closest_point(curve.eval(t)).0)
-    };
-    let mut sampler = BoundarySampler {
-        to_uv: &to_uv,
-        max_error: tol.len * 0.1,
-        out: vec![to_uv(t0)],
-    };
-    sampler.subdivide(t0, sampler.out[0], t1, to_uv(t1), 0);
-    sampler.out
-}
+    #[test]
+    fn circular_trim_is_integrated_exactly() {
+        // Two disk faces sharing one circular edge: zero volume, exact disk
+        // area. This is the curved-trim case the gate cares about.
+        use crate::brep::BrepBuilder;
+        use crate::geom::CurveGeom;
+        use plumb_geom::{Circle, Plane};
 
-struct BoundarySampler<'a> {
-    to_uv: &'a dyn Fn(f64) -> Vec2,
-    max_error: f64,
-    out: Vec<Vec2>,
-}
+        let radius = 3.0;
+        let mut builder = BrepBuilder::new();
+        let circle = builder.add_curve(CurveGeom::Circle(
+            Circle::new(Vec3::ZERO, Vec3::Z, radius).expect("circle"),
+        ));
+        let vertex = builder.add_vertex(Vec3::new(radius, 0.0, 0.0), TOL_LEN);
+        let edge = builder.add_edge(circle, vertex, vertex, 0.0, std::f64::consts::TAU, TOL_LEN);
+        // Outward-facing loops: seen from outside, each is counter-clockwise.
+        let bottom_loop = builder.add_loop(&[(edge, false)]);
+        let top_loop = builder.add_loop(&[(edge, true)]);
+        let bottom_surface = builder.add_surface(crate::geom::SurfaceGeom::Plane(
+            Plane::from_normal(Vec3::ZERO, -Vec3::Z).expect("plane"),
+        ));
+        let top_surface = builder.add_surface(crate::geom::SurfaceGeom::Plane(
+            Plane::from_normal(Vec3::ZERO, Vec3::Z).expect("plane"),
+        ));
+        builder.add_face(bottom_surface, true, &[bottom_loop], TOL_LEN);
+        builder.add_face(top_surface, true, &[top_loop], TOL_LEN);
+        let brep = builder.finish().expect("lens");
 
-impl BoundarySampler<'_> {
-    fn subdivide(&mut self, t0: f64, uv0: Vec2, t1: f64, uv1: Vec2, depth: u32) {
-        let tm = 0.5 * (t0 + t1);
-        let uvm = (self.to_uv)(tm);
-        if !uvm.is_finite() {
-            return;
-        }
-        let chord = uv0.lerp(uv1, 0.5);
-        if depth >= 24 || chord.distance(uvm) <= self.max_error {
-            self.out.push(uv1);
-            return;
-        }
-        self.subdivide(t0, uv0, tm, uvm, depth + 1);
-        self.subdivide(tm, uvm, t1, uv1, depth + 1);
+        let mass = mass_properties(&brep).expect("mass");
+        let expected = std::f64::consts::PI * radius * radius;
+        assert!(
+            (mass.area - 2.0 * expected).abs() / (2.0 * expected) < 1e-14,
+            "{}",
+            mass.area
+        );
+        assert!(mass.volume.abs() < 1e-12, "{}", mass.volume);
     }
-}
-
-/// Ear clipping of a simple polygon in 2D. Preserves the input orientation.
-pub(crate) fn ear_clip(polygon: &[Vec2]) -> Option<Vec<[u32; 3]>> {
-    let n = polygon.len();
-    if n < 3 {
-        return None;
-    }
-    let mut indices: Vec<u32> = (0..n as u32).collect();
-    // Work counter-clockwise, then undo the reversal on output.
-    let area: f64 = (0..n).map(|i| polygon[i].cross(polygon[(i + 1) % n])).sum();
-    let reversed = area < 0.0;
-    if reversed {
-        indices.reverse();
-    }
-    let mut triangles = Vec::with_capacity(n - 2);
-    let mut guard = 0;
-    while indices.len() > 3 {
-        let m = indices.len();
-        let mut clipped = false;
-        for k in 0..m {
-            let prev = indices[(k + m - 1) % m];
-            let cur = indices[k];
-            let next = indices[(k + 1) % m];
-            let (a, b, c) = (
-                polygon[prev as usize],
-                polygon[cur as usize],
-                polygon[next as usize],
-            );
-            if !is_convex(a, b, c) {
-                continue;
-            }
-            if indices.iter().any(|&other| {
-                other != prev
-                    && other != cur
-                    && other != next
-                    && in_triangle(polygon[other as usize], a, b, c)
-            }) {
-                continue;
-            }
-            triangles.push(reorder([prev, cur, next], reversed));
-            indices.remove(k);
-            clipped = true;
-            break;
-        }
-        guard += 1;
-        if !clipped || guard > n {
-            return None;
-        }
-    }
-    triangles.push(reorder([indices[0], indices[1], indices[2]], reversed));
-    Some(triangles)
-}
-
-fn reorder(triangle: [u32; 3], reversed: bool) -> [u32; 3] {
-    if reversed {
-        [triangle[0], triangle[2], triangle[1]]
-    } else {
-        triangle
-    }
-}
-
-fn is_convex(a: Vec2, b: Vec2, c: Vec2) -> bool {
-    plumb_math::orient2d(a, b, c).as_i8() > 0
-}
-
-fn in_triangle(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
-    use plumb_math::Sign;
-    // `a, b, c` is counter-clockwise; boundary counts as inside.
-    let o1 = plumb_math::orient2d(a, b, p);
-    let o2 = plumb_math::orient2d(b, c, p);
-    let o3 = plumb_math::orient2d(c, a, p);
-    o1 != Sign::Negative && o2 != Sign::Negative && o3 != Sign::Negative
 }
