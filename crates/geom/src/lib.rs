@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod circle;
+pub mod closed_form;
 pub mod cone;
 pub mod curve;
 pub mod cylinder;
@@ -20,6 +21,10 @@ pub mod surface;
 pub mod torus;
 
 pub use circle::Circle;
+pub use closed_form::{
+    IntersectionSet, line_cone, line_cylinder, line_plane, line_sphere, plane_cylinder,
+    plane_plane, plane_sphere,
+};
 pub use cone::Cone;
 pub use curve::Curve;
 pub use cylinder::Cylinder;

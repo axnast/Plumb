@@ -108,8 +108,20 @@ above is the Phase 2 evidence in the meantime.
   Adding surface periodicity is the natural follow-up.
 - **Anisotropic parameterisations** need a smaller step; the step is a fraction
   of the parameter-domain diagonal.
-- **No closed-form line/plane–surface intersections yet.** They will be added
-  next and validated against the marching intersector, as ADR-0011 requires.
+- Tangency-aware seeding and periodic patches are still open (see above).
+
+## Follow-up added after the tag
+
+Closed-form intersections now live in `crates/geom/src/closed_form.rs`:
+`line_plane`, `line_sphere`, `line_cylinder`, `line_cone`, `plane_plane`,
+`plane_sphere` and `plane_cylinder`, returning an `IntersectionSet`
+(empty, coincident, point(s), line(s), circle, ellipse). Degenerate cases are
+classified exactly on the unit frames; near-degeneracy is left to the caller's
+tolerance policy.
+
+They are validated by tests that check every returned point lies on both
+entities, and the plane–cylinder ellipse is cross-checked against the marching
+intersector: every marched point is within 1e-3 of the analytic ellipse.
 
 ## Next phase
 

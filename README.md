@@ -19,7 +19,8 @@ and OpenCascade oracle are unchanged.
   fallback. They take no tolerance and return an exact `Sign`.
 - `plumb-geom`: `Curve`/`Surface` traits, `Line`, `Circle`, `Ellipse`, `Plane`,
   `Cylinder`, `Cone`, `Sphere`, `Torus`, the residual-controlled marching
-  intersector (`intersect_surfaces`), adaptive curve sampling, and the `Mesh`
+  intersector (`intersect_surfaces`), closed-form line/plane intersections
+  against every analytic surface, adaptive curve sampling, and the `Mesh`
   exchange format with watertightness validation.
 - `plumb-topo`: the arena B-rep with typed indices, the validator, a box B-rep
   primitive, trim-aware tessellation (watertight by construction) and analytic
