@@ -301,3 +301,25 @@ invisible to sign-change seeding, and a patch that is not periodic splits loops
 at its seams; both are documented, tested and queued. The method's cost is
 proportional to the traced arc length divided by the step, plus the seeding
 grid.
+
+---
+
+## ADR-0020 — Mass properties by parameter-space quadrature
+
+**Status:** accepted (2026-12-08), Phase 3.
+
+**Context.** ADR-0010 requires analytic mass properties to hit `1e-9` relative
+volume, which a triangle mesh cannot guarantee. Each face is trimmed, and the
+trim may be curved.
+
+**Decision.** Apply the divergence theorem face by face and integrate in each
+face's parameter space. The trimmed region is the loop polygon sampled from the
+edge curves, triangulated by ear clipping with the exact `orient2d` predicate,
+and each triangle is integrated with a tensor-product Gauss rule through a
+Duffy map. Planar faces are then exact to rounding; curved faces converge with
+the rule order.
+
+**Consequences.** One code path serves planes and curved surfaces, with no
+special-case kernels per surface type. Accuracy depends on the boundary
+sampling (adaptive to `TOL_LEN/10` in parameter space) and the rule order. Faces
+with holes are not integrated yet.

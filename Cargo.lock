@@ -185,7 +185,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "plumb-geom"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "plumb-math",
  "proptest",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "plumb-io"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "plumb-geom",
  "plumb-math",
@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "plumb-math"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "plumb-ops"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "plumb-geom",
  "plumb-math",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "plumb-sketch"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "plumb-geom",
  "plumb-math",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "plumb-test-support"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "plumb-math",
  "proptest",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "plumb-topo"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "plumb-geom",
  "plumb-math",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "plumb-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",
@@ -569,7 +569,7 @@ checksum = "f17a85883d4e6d00e8a97c586de764dabcc06133f7f1d55dce5cdc070ad7fe59"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "zerocopy"
