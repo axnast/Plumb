@@ -278,3 +278,81 @@ mod trim_tests {
         assert!(outside.is_empty());
     }
 }
+
+/// Split `polygon` by every curve in sequence, returning all resulting
+/// pieces.
+///
+/// Each curve is expected to enter and leave a piece at most once (the
+/// face-face intersection case). A curve that does not cross a piece leaves it
+/// unchanged.
+#[must_use]
+pub fn split_by_curves(polygon: &[Vec2], curves: &[Vec<Vec2>]) -> Vec<Vec<Vec2>> {
+    let mut pieces = vec![polygon.to_vec()];
+    for curve in curves {
+        let mut next = Vec::with_capacity(pieces.len() + 1);
+        for piece in pieces {
+            match split_polygon(&piece, curve) {
+                Some((first, second)) => {
+                    next.push(first);
+                    next.push(second);
+                }
+                None => next.push(piece),
+            }
+        }
+        pieces = next;
+    }
+    pieces
+}
+
+#[cfg(test)]
+mod split_by_curves_tests {
+    use super::*;
+    use plumb_math::Vec2;
+
+    fn square() -> Vec<Vec2> {
+        vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ]
+    }
+
+    fn area(polygon: &[Vec2]) -> f64 {
+        let n = polygon.len();
+        (0..n)
+            .map(|i| polygon[i].cross(polygon[(i + 1) % n]))
+            .sum::<f64>()
+            / 2.0
+    }
+
+    #[test]
+    fn one_chord_gives_two_pieces() {
+        let pieces = split_by_curves(
+            &square(),
+            &[vec![Vec2::new(0.5, -1.0), Vec2::new(0.5, 2.0)]],
+        );
+        assert_eq!(pieces.len(), 2);
+        assert!((area(&pieces[0]).abs() + area(&pieces[1]).abs() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn two_crossing_chords_give_four_pieces() {
+        let pieces = split_by_curves(
+            &square(),
+            &[
+                vec![Vec2::new(0.5, -1.0), Vec2::new(0.5, 2.0)],
+                vec![Vec2::new(-1.0, 0.5), Vec2::new(2.0, 0.5)],
+            ],
+        );
+        assert_eq!(pieces.len(), 4, "{pieces:?}");
+        let total: f64 = pieces.iter().map(|piece| area(piece).abs()).sum();
+        assert!((total - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_non_crossing_curve_changes_nothing() {
+        let pieces = split_by_curves(&square(), &[vec![Vec2::new(2.0, 2.0), Vec2::new(3.0, 3.0)]]);
+        assert_eq!(pieces.len(), 1);
+    }
+}

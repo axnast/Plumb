@@ -34,7 +34,7 @@ pub use intersect::{IntersectionBranch, MarchSettings, SurfaceIntersection, inte
 pub use line::Line;
 pub use mesh::{CurveSamples, Mesh, MeshError, SurfacePatch};
 pub use plane::Plane;
-pub use polygon::{split_polygon, trim_polyline};
+pub use polygon::{split_by_curves, split_polygon, trim_polyline};
 pub use sphere::Sphere;
 pub use surface::{Surface, wrap_delta};
 pub use torus::Torus;
