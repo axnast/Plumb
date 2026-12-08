@@ -1,0 +1,843 @@
+//! Arrangement-based booleans for solids with curved faces.
+//!
+//! The BSP engine is exact for planar faces, but it can only represent a
+//! curved face as one flat polygon, which is wrong for a cylinder or a sphere.
+//! For curved faces the boolean is instead a surface arrangement (ADR-0021):
+//!
+//! 1. intersect each face surface pair with the marching intersector,
+//! 2. trim the intersection curves to both faces and split them at every
+//!    crossing, so both sides of a seam use exactly the same points,
+//! 3. split each face's parameter region along the trimmed curves,
+//! 4. classify every piece against the other solid with
+//!    [`locate_point`](plumb_topo::classify::locate_point),
+//! 5. keep the pieces the operation asks for and stitch them into a B-rep.
+//!
+//! The stitched edges along an intersection are chords of the exact curve;
+//! the faces keep their exact surfaces. The chord error is controlled by the
+//! marching step.
+
+use plumb_geom::{
+    CurveSamples, MarchSettings, Surface, intersect_surfaces, split_polygon, wrap_delta,
+};
+use plumb_math::{Sign, Tol, Vec2, Vec3, orient2d};
+use plumb_topo::{Brep, PointLocation, SurfaceGeom, SurfaceId, locate_point};
+
+use crate::boolean::BooleanError;
+use crate::bsp::{BooleanOp, Polygon, stitch};
+
+/// Marching step as a fraction of the parameter diagonal. Smaller than the
+/// intersector's default so the chord error of a seam is well below the
+/// volume tolerance.
+const MARCH_STEP: f64 = 0.0002;
+
+/// Round-off scale in parameter space when matching a recomputed point.
+const UV_ROUNDOFF: f64 = 1e-9; // numeric-const: parameter-space round-off, not a model tolerance
+
+/// A face prepared for the arrangement: its surface, its loop in parameter
+/// space (seam-unwrapped) and the matching 3D loop.
+struct FaceData {
+    solid: usize,
+    index: usize,
+    surface_id: SurfaceId,
+    surface: SurfaceGeom,
+    same_sense: bool,
+    loop_uv: Vec<Vec2>,
+    range: (Vec2, Vec2),
+    min: Vec3,
+    max: Vec3,
+}
+
+impl FaceData {
+    fn overlaps(&self, other: &Self, tol: f64) -> bool {
+        self.min.x <= other.max.x + tol
+            && other.min.x <= self.max.x + tol
+            && self.min.y <= other.max.y + tol
+            && other.min.y <= self.max.y + tol
+            && self.min.z <= other.max.z + tol
+            && other.min.z <= self.max.z + tol
+    }
+}
+
+/// One elementary piece of an intersection curve, shared by the two faces it
+/// separates. `uv_a`/`uv_b` are the same points in each face's parameter space.
+struct Seam {
+    /// Indices of the face of the first and second solid it separates.
+    a: usize,
+    b: usize,
+    xyz: Vec<Vec3>,
+    uv_a: Vec<Vec2>,
+    uv_b: Vec<Vec2>,
+}
+
+fn vec2_min(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2::new(a.x.min(b.x), a.y.min(b.y))
+}
+
+fn vec2_max(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2::new(a.x.max(b.x), a.y.max(b.y))
+}
+
+fn face_loop(
+    brep: &Brep,
+    face: &plumb_topo::Face,
+    surface: &SurfaceGeom,
+    tol: Tol,
+) -> Result<(Vec<Vec3>, Vec<Vec2>), BooleanError> {
+    let loop_ = brep
+        .loop_(*face.loops.first().ok_or(BooleanError::OpenLoop)?)
+        .ok_or(BooleanError::DanglingReference)?;
+    let mut points: Vec<Vec3> = Vec::new();
+    let mut uv: Vec<Vec2> = Vec::new();
+    let mut previous_raw: Option<Vec2> = None;
+    let periods = surface.periods();
+    let mut coedge_id = *loop_.coedges.first().ok_or(BooleanError::OpenLoop)?;
+    for _ in 0..loop_.coedges.len() {
+        let coedge = brep
+            .coedge(coedge_id)
+            .ok_or(BooleanError::DanglingReference)?;
+        let edge = brep
+            .edge(coedge.edge)
+            .ok_or(BooleanError::DanglingReference)?;
+        let curve = brep
+            .curve(edge.curve)
+            .ok_or(BooleanError::DanglingReference)?;
+        let mut samples = CurveSamples {
+            curve,
+            t_range: (edge.t0, edge.t1),
+            max_chord_error: tol.len,
+        }
+        .polyline();
+        if !coedge.sense {
+            samples.reverse();
+        }
+        if !points.is_empty() {
+            samples.remove(0);
+        }
+        for point in samples {
+            points.push(point);
+            let raw = surface
+                .invert(point)
+                .unwrap_or_else(|| surface.closest_point(point).0);
+            let sample = match (previous_raw, uv.last()) {
+                (Some(raw_previous), Some(&uv_previous)) => {
+                    uv_previous + wrap_delta(raw - raw_previous, periods)
+                }
+                _ => raw,
+            };
+            previous_raw = Some(raw);
+            uv.push(sample);
+        }
+        coedge_id = coedge.next;
+    }
+    if points.len() > 1 && points[0].distance(points[points.len() - 1]) <= tol.len {
+        points.pop();
+        uv.pop();
+    }
+    Ok((points, uv))
+}
+
+fn prepare(brep: &Brep, solid: usize, tol: Tol) -> Result<Vec<FaceData>, BooleanError> {
+    let mut faces = Vec::with_capacity(brep.faces.len());
+    for face in &brep.faces {
+        let surface = *brep
+            .surface(face.surface)
+            .ok_or(BooleanError::DanglingReference)?;
+        let (loop_xyz, loop_uv) = face_loop(brep, face, &surface, tol)?;
+        if loop_uv.len() < 3 {
+            return Err(BooleanError::OpenLoop);
+        }
+        let mut range = (loop_uv[0], loop_uv[0]);
+        for &point in &loop_uv {
+            range.0 = vec2_min(range.0, point);
+            range.1 = vec2_max(range.1, point);
+        }
+        let mut min = loop_xyz[0];
+        let mut max = loop_xyz[0];
+        for &point in &loop_xyz {
+            min = min.min(point);
+            max = max.max(point);
+        }
+        faces.push(FaceData {
+            solid,
+            index: faces.len(),
+            surface_id: face.surface,
+            surface,
+            same_sense: face.same_sense,
+            loop_uv,
+            range,
+            min,
+            max,
+        });
+    }
+    Ok(faces)
+}
+
+/// Unwrap a parameter-space polyline across a periodic direction.
+fn unwrap(points: &[Vec2], periods: (Option<f64>, Option<f64>)) -> Vec<Vec2> {
+    let mut out = Vec::with_capacity(points.len());
+    let mut previous: Option<Vec2> = None;
+    for &point in points {
+        let next = match (previous, out.last()) {
+            (Some(raw), Some(&unwrapped)) => unwrapped + wrap_delta(point - raw, periods),
+            _ => point,
+        };
+        previous = Some(point);
+        out.push(next);
+    }
+    out
+}
+
+/// Shift an unwrapped polyline by whole periods so it sits next to the loop.
+fn align(points: Vec<Vec2>, loop_uv: &[Vec2], periods: (Option<f64>, Option<f64>)) -> Vec<Vec2> {
+    if points.is_empty() {
+        return points;
+    }
+    let centroid =
+        loop_uv.iter().fold(Vec2::ZERO, |sum, &point| sum + point) / loop_uv.len() as f64;
+    let shift_component = |value: f64, reference: f64, period: Option<f64>| match period {
+        Some(period) => {
+            let k = ((reference - value) / period).round();
+            value + k * period
+        }
+        None => value,
+    };
+    let anchor = points[0];
+    let shift = Vec2::new(
+        shift_component(anchor.x, centroid.x, periods.0) - anchor.x,
+        shift_component(anchor.y, centroid.y, periods.1) - anchor.y,
+    );
+    points.into_iter().map(|point| point + shift).collect()
+}
+
+/// Segment–segment intersection: parameters along each and the point.
+fn segment_intersection(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<(f64, f64, Vec2)> {
+    let o1 = orient2d(a, b, c);
+    let o2 = orient2d(a, b, d);
+    let o3 = orient2d(c, d, a);
+    let o4 = orient2d(c, d, b);
+    let crosses = |p: Sign, q: Sign| {
+        (p == Sign::Positive && q == Sign::Negative) || (p == Sign::Negative && q == Sign::Positive)
+    };
+    if !crosses(o1, o2) || !crosses(o3, o4) {
+        return None;
+    }
+    let r = b - a;
+    let s = d - c;
+    let denominator = r.cross(s);
+    if denominator == 0.0 {
+        return None;
+    }
+    let t = (c - a).cross(s) / denominator;
+    let u = (c - a).cross(r) / denominator;
+    Some((t, u, a + r * t))
+}
+
+/// Closest point on a closed polyline and its distance.
+fn closest_on_loop(point: Vec2, polygon: &[Vec2]) -> (f64, Vec2) {
+    let mut best = (f64::INFINITY, point);
+    for index in 0..polygon.len() {
+        let a = polygon[index];
+        let b = polygon[(index + 1) % polygon.len()];
+        let ab = b - a;
+        let length_squared = ab.dot(ab);
+        let t = if length_squared == 0.0 {
+            0.0
+        } else {
+            ((point - a).dot(ab) / length_squared).clamp(0.0, 1.0)
+        };
+        let candidate = a + ab * t;
+        let distance = point.distance(candidate);
+        if distance < best.0 {
+            best = (distance, candidate);
+        }
+    }
+    best
+}
+
+fn distance_to_loop(point: Vec2, polygon: &[Vec2]) -> f64 {
+    closest_on_loop(point, polygon).0
+}
+
+/// Strictly inside a simple polygon by crossing parity (`None` on the boundary).
+fn inside(point: Vec2, polygon: &[Vec2]) -> Option<bool> {
+    let mut result = false;
+    let n = polygon.len();
+    for index in 0..n {
+        let a = polygon[index];
+        let b = polygon[(index + 1) % n];
+        let side = orient2d(a, b, point);
+        let crosses = (a.y > point.y) != (b.y > point.y);
+        if crosses {
+            match side {
+                Sign::Zero => return None,
+                Sign::Positive if b.y > a.y => result = !result,
+                Sign::Negative if b.y < a.y => result = !result,
+                _ => {}
+            }
+        } else if side == Sign::Zero {
+            let ab = b - a;
+            let length_squared = ab.dot(ab);
+            let t = if length_squared == 0.0 {
+                0.0
+            } else {
+                ((point - a).dot(ab) / length_squared).clamp(0.0, 1.0)
+            };
+            if point.distance(a + ab * t) <= UV_ROUNDOFF {
+                return None;
+            }
+        }
+    }
+    Some(result)
+}
+
+/// Intersect every overlapping face pair and return the trimmed, shared seam
+/// pieces together with which face of each solid they belong to.
+fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Seam>, BooleanError> {
+    let settings = MarchSettings {
+        step: MARCH_STEP,
+        ..MarchSettings::default()
+    };
+    let mut result = Vec::new();
+    for a in faces_a {
+        for b in faces_b {
+            if !a.overlaps(b, tol.len) {
+                continue;
+            }
+            let periods_a = a.surface.periods();
+            let periods_b = b.surface.periods();
+            let intersection =
+                intersect_surfaces(&a.surface, a.range, &b.surface, b.range, &settings, tol);
+            for branch in &intersection.branches {
+                if branch.points.len() < 2 {
+                    continue;
+                }
+                let uv_a = align(unwrap(&branch.uv, periods_a), &a.loop_uv, periods_a);
+                let uv_b = align(unwrap(&branch.st, periods_b), &b.loop_uv, periods_b);
+                let n = branch.points.len();
+                let mut cuts: Vec<f64> = vec![0.0, (n - 1) as f64];
+                let crossings = |uv: &[Vec2], loop_uv: &[Vec2], cuts: &mut Vec<f64>| {
+                    for k in 0..uv.len().saturating_sub(1) {
+                        for edge in 0..loop_uv.len() {
+                            let c = loop_uv[edge];
+                            let d = loop_uv[(edge + 1) % loop_uv.len()];
+                            if let Some((t, _, _)) = segment_intersection(uv[k], uv[k + 1], c, d)
+                                && t > 0.0
+                                && t < 1.0
+                            {
+                                cuts.push(k as f64 + t);
+                            }
+                        }
+                    }
+                };
+                crossings(&uv_a, &a.loop_uv, &mut cuts);
+                crossings(&uv_b, &b.loop_uv, &mut cuts);
+                cuts.sort_by(f64::total_cmp);
+                cuts.dedup_by(|x, y| (*x - *y).abs() < tol.len);
+
+                for pair in cuts.windows(2) {
+                    let (p, q) = (pair[0], pair[1]);
+                    if q - p <= 0.0 {
+                        continue;
+                    }
+                    let mid = (p + q) * 0.5;
+                    let k = (mid.floor() as usize).min(n - 2);
+                    let fraction = mid - k as f64;
+                    let a_mid = uv_a[k].lerp(uv_a[k + 1], fraction);
+                    let b_mid = uv_b[k].lerp(uv_b[k + 1], fraction);
+                    if inside(a_mid, &a.loop_uv) != Some(true)
+                        || inside(b_mid, &b.loop_uv) != Some(true)
+                    {
+                        continue;
+                    }
+                    let mut xyz = Vec::new();
+                    let mut ua = Vec::new();
+                    let mut ub = Vec::new();
+                    let start_k = (p.floor() as usize).min(n - 2);
+                    let start_fraction = p - start_k as f64;
+                    xyz.push(
+                        branch.points[start_k].lerp(branch.points[start_k + 1], start_fraction),
+                    );
+                    ua.push(uv_a[start_k].lerp(uv_a[start_k + 1], start_fraction));
+                    ub.push(uv_b[start_k].lerp(uv_b[start_k + 1], start_fraction));
+                    for index in (start_k + 1)..=(n - 1) {
+                        let index_f = index as f64;
+                        if index_f <= p || index_f >= q {
+                            continue;
+                        }
+                        xyz.push(branch.points[index]);
+                        ua.push(uv_a[index]);
+                        ub.push(uv_b[index]);
+                    }
+                    let end_k = ((q.floor() as usize).min(n - 2)).max(start_k);
+                    let end_fraction = q - end_k as f64;
+                    xyz.push(branch.points[end_k].lerp(branch.points[end_k + 1], end_fraction));
+                    ua.push(uv_a[end_k].lerp(uv_a[end_k + 1], end_fraction));
+                    ub.push(uv_b[end_k].lerp(uv_b[end_k + 1], end_fraction));
+                    if xyz.len() < 2 {
+                        continue;
+                    }
+                    // The trace stops one step short of the patch boundary.
+                    // Snap an end that is that close onto the boundary so the
+                    // split sees an exact entry/exit, and make the two ends of
+                    // a curve that closes on itself one 3D point, so both
+                    // faces of the seam weld.
+                    let step_uv = |poly: &[Vec2]| {
+                        poly.windows(2)
+                            .map(|pair| pair[0].distance(pair[1]))
+                            .fold(0.0, f64::max)
+                    };
+                    let step_xyz = xyz
+                        .windows(2)
+                        .map(|pair| pair[0].distance(pair[1]))
+                        .fold(0.0, f64::max);
+                    for (uv, loop_uv) in [(&mut ua, &a.loop_uv), (&mut ub, &b.loop_uv)] {
+                        let threshold = step_uv(uv).max(tol.len);
+                        let last_index = uv.len() - 1;
+                        for index in [0, last_index] {
+                            let (distance, projection) = closest_on_loop(uv[index], loop_uv);
+                            if distance <= threshold {
+                                uv[index] = projection;
+                            }
+                        }
+                    }
+                    if xyz.len() > 2
+                        && xyz[0].distance(*xyz.last().expect("non-empty")) <= step_xyz * 2.0
+                    {
+                        let first = xyz[0];
+                        *xyz.last_mut().expect("non-empty") = first;
+                    }
+                    result.push(Seam {
+                        a: a.index,
+                        b: b.index,
+                        xyz,
+                        uv_a: ua,
+                        uv_b: ub,
+                    });
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// A chain of seam pieces in one face's parameter space, with the 3D point of
+/// every parameter-space vertex.
+struct Chain {
+    uv: Vec<Vec2>,
+    xyz: Vec<Vec3>,
+    closed: bool,
+}
+
+fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
+    // Seam polylines of this face.
+    let mut segments: Vec<(Vec<Vec2>, Vec<Vec3>)> = Vec::new();
+    for seam in seams {
+        // A seam belongs to exactly the two faces it was traced between.
+        let belongs = if face.solid == 0 {
+            seam.a == face.index
+        } else {
+            seam.b == face.index
+        };
+        if !belongs {
+            continue;
+        }
+        let uv = if face.solid == 0 {
+            &seam.uv_a
+        } else {
+            &seam.uv_b
+        };
+        if uv.len() >= 2 {
+            segments.push((uv.clone(), seam.xyz.clone()));
+        }
+    }
+    let mut used = vec![false; segments.len()];
+    let mut chains = Vec::new();
+    for start in 0..segments.len() {
+        if used[start] {
+            continue;
+        }
+        used[start] = true;
+        let (mut uv, mut xyz) = segments[start].clone();
+        // Extend forward.
+        loop {
+            let tail = *uv.last().expect("non-empty");
+            let mut extended = false;
+            for (index, (candidate, candidate_xyz)) in segments.iter().enumerate() {
+                if used[index] {
+                    continue;
+                }
+                let head = candidate[0];
+                let tail_of_candidate = *candidate.last().expect("non-empty");
+                if head.distance(tail) <= tol.len {
+                    uv.extend(candidate.iter().skip(1));
+                    xyz.extend(candidate_xyz.iter().skip(1));
+                    used[index] = true;
+                    extended = true;
+                    break;
+                }
+                if tail_of_candidate.distance(tail) <= tol.len {
+                    uv.extend(candidate.iter().rev().skip(1));
+                    xyz.extend(candidate_xyz.iter().rev().skip(1));
+                    used[index] = true;
+                    extended = true;
+                    break;
+                }
+            }
+            if !extended {
+                break;
+            }
+        }
+        // Extend backward.
+        loop {
+            let head = uv[0];
+            let mut extended = false;
+            for (index, (candidate, candidate_xyz)) in segments.iter().enumerate() {
+                if used[index] {
+                    continue;
+                }
+                let tail_of_candidate = *candidate.last().expect("non-empty");
+                if tail_of_candidate.distance(head) <= tol.len {
+                    let mut new_uv: Vec<Vec2> = candidate.iter().rev().copied().collect();
+                    let mut new_xyz: Vec<Vec3> = candidate_xyz.iter().rev().copied().collect();
+                    new_uv.extend(uv.iter().skip(1));
+                    new_xyz.extend(xyz.iter().skip(1));
+                    uv = new_uv;
+                    xyz = new_xyz;
+                    used[index] = true;
+                    extended = true;
+                    break;
+                }
+                if candidate[0].distance(head) <= tol.len {
+                    let mut new_uv: Vec<Vec2> = candidate.clone();
+                    let mut new_xyz: Vec<Vec3> = candidate_xyz.clone();
+                    new_uv.extend(uv.iter().skip(1));
+                    new_xyz.extend(xyz.iter().skip(1));
+                    uv = new_uv;
+                    xyz = new_xyz;
+                    used[index] = true;
+                    extended = true;
+                    break;
+                }
+            }
+            if !extended {
+                break;
+            }
+        }
+        // A chain whose ends lie on the face boundary is a chord, even when the
+        // two ends are the same 3D point (the two sides of a periodic seam).
+        // Otherwise it closes on itself when its ends meet within a marching
+        // step.
+        let first_boundary = distance_to_loop(uv[0], &face.loop_uv) <= tol.len;
+        let last_boundary =
+            distance_to_loop(*uv.last().expect("non-empty"), &face.loop_uv) <= tol.len;
+        let step = uv
+            .windows(2)
+            .map(|pair| pair[0].distance(pair[1]))
+            .fold(0.0, f64::max);
+        let gap = xyz[0].distance(*xyz.last().expect("non-empty"));
+        let closed =
+            uv.len() > 2 && !(first_boundary && last_boundary) && gap <= step.max(tol.len) * 2.0;
+        chains.push(Chain { uv, xyz, closed });
+    }
+    chains
+}
+
+/// A region of a face after splitting, in parameter space.
+struct Region {
+    solid: usize,
+    surface: SurfaceGeom,
+    surface_id: SurfaceId,
+    same_sense: bool,
+    uv: Vec<Vec2>,
+    /// Every uv vertex with its 3D point, used to resolve the final polygon.
+    known: Vec<(Vec2, Vec3)>,
+}
+
+impl Region {
+    fn resolve(&self, point: Vec2) -> Vec3 {
+        for &(uv, xyz) in &self.known {
+            if uv == point {
+                return xyz;
+            }
+        }
+        // Crossing points are recomputed by the split with the same formula but
+        // can differ in the last bits: snap to a known point when very close.
+        let mut best: Option<(f64, Vec3)> = None;
+        for &(uv, xyz) in &self.known {
+            let distance = uv.distance(point);
+            if best.is_none_or(|(current, _)| distance < current) {
+                best = Some((distance, xyz));
+            }
+        }
+        if let Some((distance, xyz)) = best
+            && distance <= UV_ROUNDOFF
+        {
+            return xyz;
+        }
+        self.surface.eval(point)
+    }
+
+    fn interior_point(&self) -> Option<Vec2> {
+        let centroid = self.uv.iter().fold(Vec2::ZERO, |sum, &p| sum + p) / self.uv.len() as f64;
+        if inside(centroid, &self.uv) == Some(true) {
+            return Some(centroid);
+        }
+        let n = self.uv.len();
+        for index in 0..n {
+            let a = self.uv[(index + n - 1) % n];
+            let b = self.uv[index];
+            let c = self.uv[(index + 1) % n];
+            let center = (a + b + c) / 3.0;
+            if inside(center, &self.uv) == Some(true) {
+                return Some(center);
+            }
+        }
+        None
+    }
+}
+
+/// Keep decision for a piece: `None` to drop, `Some(flip)` to keep (flipped
+/// when the piece becomes a cavity wall).
+fn keep(op: BooleanOp, from_first: bool, location: PointLocation) -> Option<bool> {
+    match op {
+        BooleanOp::Intersection => match location {
+            PointLocation::Inside | PointLocation::OnBoundary => Some(false),
+            PointLocation::Outside => None,
+        },
+        BooleanOp::Union => match location {
+            PointLocation::Outside => Some(false),
+            PointLocation::Inside => None,
+            // Coincident faces: keep one copy only.
+            PointLocation::OnBoundary => {
+                if from_first {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+        },
+        BooleanOp::Difference => match (from_first, location) {
+            (true, PointLocation::Outside) => Some(false),
+            // The shared wall stays once, from the first solid.
+            (true, PointLocation::OnBoundary) => Some(false),
+            (false, PointLocation::Inside) => Some(true),
+            _ => None,
+        },
+    }
+}
+
+/// Run the boolean through the face arrangement.
+pub(crate) fn boolean_arrangement(
+    a: &Brep,
+    b: &Brep,
+    op: BooleanOp,
+    tol: Tol,
+) -> Result<Brep, BooleanError> {
+    let faces_a = prepare(a, 0, tol)?;
+    let faces_b = prepare(b, 1, tol)?;
+    let seams = seams(&faces_a, &faces_b, tol)?;
+
+    let mut pieces: Vec<Polygon> = Vec::new();
+    for face in faces_a.iter().chain(faces_b.iter()) {
+        let mut regions: Vec<Region> = Vec::new();
+        let mut chains = chains_for_face(face, &seams, tol);
+        let has_closed = chains.iter().any(|chain| chain.closed);
+        if has_closed {
+            if chains.len() != 1 {
+                return Err(BooleanError::UnsupportedArrangement);
+            }
+            let mut chain = chains.pop().expect("checked");
+            // Snap the traced ends together: the two ends of a closed curve are
+            // one point, and the stitch welds by coordinates.
+            let first = chain.xyz[0];
+            if let Some(last) = chain.xyz.last_mut() {
+                *last = first;
+            }
+            let mut interior_uv = chain.uv.clone();
+            interior_uv.pop();
+            // The trace direction is arbitrary: orient the disk like every
+            // other face, counter-clockwise as seen from outside.
+            let area: f64 = (0..interior_uv.len())
+                .map(|i| interior_uv[i].cross(interior_uv[(i + 1) % interior_uv.len()]))
+                .sum();
+            let desired = if face.same_sense { 1.0 } else { -1.0 };
+            if area * desired < 0.0 {
+                interior_uv.reverse();
+            }
+            // The loop is a closed curve entirely inside the face: the two
+            // regions are its interior and the face with a hole.
+            let mut interior = base_region(face, interior_uv.clone());
+            for (uv, xyz) in chain.uv.iter().zip(&chain.xyz) {
+                interior.known.push((*uv, *xyz));
+            }
+            regions.push(interior);
+            // The complement is a face with a hole, which the downstream mass
+            // and tessellation kernels do not support. Classify it first: it is
+            // only a problem when the operation keeps it.
+            let complement = face.loop_uv.clone();
+            let sample = complement
+                .iter()
+                .find(|&&p| inside(p, &interior_uv) != Some(true))
+                .copied();
+            if let Some(sample) = sample {
+                let sample3d = face.surface.eval(sample);
+                let location = locate_against(face.solid, sample3d, a, b, tol)?;
+                if keep(op, face.solid == 0, location).is_some() {
+                    return Err(BooleanError::UnsupportedHole);
+                }
+            }
+        } else {
+            let mut pieces_uv = vec![face.loop_uv.clone()];
+            for chain in &chains {
+                if chain.uv.len() < 2 {
+                    continue;
+                }
+                if chain.uv[0].distance(*chain.uv.last().expect("non-empty")) <= tol.len {
+                    continue;
+                }
+                let extended = extend_to_outside(&chain.uv, &face.loop_uv, tol);
+                let mut next = Vec::new();
+                for piece in pieces_uv {
+                    match split_polygon(&piece, &extended) {
+                        Some((first, second)) => {
+                            next.push(first);
+                            next.push(second);
+                        }
+                        None => next.push(piece),
+                    }
+                }
+                pieces_uv = next;
+            }
+            for uv in pieces_uv {
+                let mut region = base_region(face, uv);
+                for chain in &chains {
+                    for (uv, xyz) in chain.uv.iter().zip(&chain.xyz) {
+                        region.known.push((*uv, *xyz));
+                    }
+                }
+                regions.push(region);
+            }
+        }
+
+        for region in regions {
+            let Some(sample_uv) = region.interior_point() else {
+                return Err(BooleanError::UnsupportedArrangement);
+            };
+            let sample = region.surface.eval(sample_uv);
+            let location = locate_against(region.solid, sample, a, b, tol)?;
+            let Some(flip) = keep(op, region.solid == 0, location) else {
+                continue;
+            };
+            let mut vertices: Vec<Vec3> = region.uv.iter().map(|&p| region.resolve(p)).collect();
+            if flip {
+                vertices.reverse();
+            }
+            let mut normal = region.surface.normal(sample_uv).unwrap_or(Vec3::Z);
+            if !region.same_sense {
+                normal = -normal;
+            }
+            if flip {
+                normal = -normal;
+            }
+            if let Some(mut polygon) = Polygon::new(vertices, normal) {
+                polygon.surface = Some((region.solid, region.surface_id));
+                polygon.same_sense = Some(region.same_sense != flip);
+                pieces.push(polygon);
+            }
+        }
+    }
+
+    if pieces.is_empty() {
+        return Err(BooleanError::Empty);
+    }
+    stitch(pieces, tol, &[a, b])
+}
+
+fn base_region(face: &FaceData, uv: Vec<Vec2>) -> Region {
+    Region {
+        solid: face.solid,
+        surface: face.surface,
+        surface_id: face.surface_id,
+        same_sense: face.same_sense,
+        uv,
+        known: Vec::new(),
+    }
+}
+
+fn locate_against(
+    solid: usize,
+    point: Vec3,
+    a: &Brep,
+    b: &Brep,
+    tol: Tol,
+) -> Result<PointLocation, BooleanError> {
+    let other = if solid == 0 { b } else { a };
+    locate_point(other, point, tol).map_err(BooleanError::Classify)
+}
+
+/// Replace a chain end that sits on the boundary by a point just outside, so
+/// the split's strict crossing test sees the entry and exit.
+fn extend_to_outside(chain: &[Vec2], loop_uv: &[Vec2], tol: Tol) -> Vec<Vec2> {
+    let mut out = chain.to_vec();
+    let n = out.len();
+    if n < 2 {
+        return out;
+    }
+    // numeric-const: relative extension fraction, not a model tolerance
+    const EXTENSION: f64 = 0.01;
+    if distance_to_loop(out[0], loop_uv) <= tol.len {
+        out[0] = out[0] + (out[0] - out[1]) * EXTENSION;
+    }
+    let last = out.len() - 1;
+    if distance_to_loop(out[last], loop_uv) <= tol.len {
+        out[last] = out[last] + (out[last] - out[last - 1]) * EXTENSION;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plumb_topo::{box_brep, cylinder_brep, mass_properties};
+    use std::f64::consts::PI;
+
+    #[test]
+    fn cylinder_box_intersection_is_the_truncated_cylinder() {
+        let cylinder = cylinder_brep(1.0, 2.0).expect("cylinder");
+        // z in [-1.5, 1.5]: the intersection is the cylinder from 0 to 1.5.
+        let block = box_brep(Vec3::new(10.0, 10.0, 3.0)).expect("box");
+        let result =
+            crate::bsp::boolean_solids(&cylinder, &block, BooleanOp::Intersection, Tol::STANDARD)
+                .unwrap_or_else(|error| panic!("{error}"));
+        assert!(
+            result
+                .surfaces
+                .iter()
+                .any(|surface| matches!(surface, SurfaceGeom::Cylinder(_))),
+            "the lateral surface must stay a cylinder"
+        );
+        let mass = mass_properties(&result).expect("mass");
+        let expected = PI * 1.5;
+        assert!(
+            (mass.volume - expected).abs() / expected < 1e-6,
+            "{} vs {expected}",
+            mass.volume
+        );
+    }
+
+    #[test]
+    fn cylinder_minus_box_is_the_cap_above_it() {
+        let cylinder = cylinder_brep(1.0, 2.0).expect("cylinder");
+        let block = box_brep(Vec3::new(10.0, 10.0, 3.0)).expect("box");
+        let result =
+            crate::bsp::boolean_solids(&cylinder, &block, BooleanOp::Difference, Tol::STANDARD)
+                .unwrap_or_else(|error| panic!("{error}"));
+        let mass = mass_properties(&result).expect("mass");
+        let expected = PI * 0.5;
+        assert!(
+            (mass.volume - expected).abs() / expected < 1e-6,
+            "{} vs {expected}",
+            mass.volume
+        );
+    }
+}

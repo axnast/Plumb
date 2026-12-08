@@ -29,15 +29,18 @@ pub enum BooleanOp {
 
 /// A planar polygon with an outward normal.
 #[derive(Clone, Debug)]
-struct Polygon {
-    vertices: Vec<Vec3>,
-    normal: Vec3,
+pub(crate) struct Polygon {
+    pub(crate) vertices: Vec<Vec3>,
+    pub(crate) normal: Vec3,
     /// The input surface this piece came from, as (input index, surface).
-    surface: Option<(usize, plumb_topo::SurfaceId)>,
+    pub(crate) surface: Option<(usize, plumb_topo::SurfaceId)>,
+    /// The face sense when the caller already knows it; the stitch otherwise
+    /// derives it from the normal at the piece centroid.
+    pub(crate) same_sense: Option<bool>,
 }
 
 impl Polygon {
-    fn new(vertices: Vec<Vec3>, normal: Vec3) -> Option<Self> {
+    pub(crate) fn new(vertices: Vec<Vec3>, normal: Vec3) -> Option<Self> {
         if vertices.len() < 3 || !normal.is_finite() || normal.length_squared() == 0.0 {
             return None;
         }
@@ -45,6 +48,7 @@ impl Polygon {
             vertices,
             normal,
             surface: None,
+            same_sense: None,
         })
     }
 
@@ -405,6 +409,17 @@ fn solid_polygons(brep: &Brep, tol: Tol, source: usize) -> Result<Vec<Polygon>, 
 /// Returns [`BooleanError`] when a face is not planar, the result is empty, or
 /// the stitched result fails validation.
 pub fn boolean_solids(a: &Brep, b: &Brep, op: BooleanOp, tol: Tol) -> Result<Brep, BooleanError> {
+    // The BSP is exact for planar faces; curved faces need the arrangement,
+    // which splits them in parameter space and keeps their exact surfaces.
+    let all_planar = |brep: &Brep| {
+        brep.faces.iter().all(|face| {
+            brep.surface(face.surface)
+                .is_some_and(|surface| surface.as_plane().is_some())
+        })
+    };
+    if !all_planar(a) || !all_planar(b) {
+        return crate::arrangement::boolean_arrangement(a, b, op, tol);
+    }
     let polygons_a = solid_polygons(a, tol, 0)?;
     let polygons_b = solid_polygons(b, tol, 1)?;
     let mut tree_a = Node::default();
@@ -445,7 +460,11 @@ pub fn boolean_solids(a: &Brep, b: &Brep, op: BooleanOp, tol: Tol) -> Result<Bre
     stitch(tree_a.all_polygons(), tol, &[a, b])
 }
 
-fn stitch(polygons: Vec<Polygon>, tol: Tol, sources: &[&Brep]) -> Result<Brep, BooleanError> {
+pub(crate) fn stitch(
+    polygons: Vec<Polygon>,
+    tol: Tol,
+    sources: &[&Brep],
+) -> Result<Brep, BooleanError> {
     let mut welder = Welder::new(tol.len);
     let welded: Vec<Vec<u32>> = polygons
         .iter()
@@ -498,11 +517,14 @@ fn stitch(polygons: Vec<Polygon>, tol: Tol, sources: &[&Brep]) -> Result<Brep, B
                         mapped
                     }
                 };
-                let reference = geometry
-                    .invert(centroid)
-                    .and_then(|uv| geometry.normal(uv))
-                    .unwrap_or(polygon.normal);
-                (mapped, reference.dot(polygon.normal) > 0.0)
+                let same_sense = polygon.same_sense.unwrap_or_else(|| {
+                    let reference = geometry
+                        .invert(centroid)
+                        .and_then(|uv| geometry.normal(uv))
+                        .unwrap_or(polygon.normal);
+                    reference.dot(polygon.normal) > 0.0
+                });
+                (mapped, same_sense)
             }
             None => {
                 let plane = Plane::from_normal(welder.points[ids[0] as usize], polygon.normal)

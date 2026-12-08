@@ -347,6 +347,14 @@ T-junction resolution and validation. A convex-specific intersection path
 (`intersect_solids`) is kept for the simple case, where the boundary on each
 plane is exactly the convex hull of the pieces on it.
 
+**Amendment (5.6).** A curved face is not one flat polygon, so for solids with
+curved faces the engine switches to a surface arrangement: intersect the face
+surfaces, trim and split the intersection curves against both loops, split each
+face region in parameter space, classify every region against the other solid,
+keep per operation and then stitch and validate exactly as above. The BSP stays
+the fast path for all-planar solids. Intersection seams are chord polylines
+whose error is set by the marching step; the faces keep their exact surfaces.
+
 **Consequences.** Invalid results become explicit errors instead of bad solids.
 The approach handles non-convex planar solids too, but curved faces need curved
 mass and tessellation support, and the quadratic welding passes need spatial

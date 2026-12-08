@@ -11,10 +11,11 @@
 
 use std::fmt;
 
-use plumb_geom::{Curve, Surface};
-use plumb_math::{Sign, Tol, Vec2, Vec3, orient2d};
+use plumb_geom::{Curve, Mesh, Surface};
+use plumb_math::{Sign, TOL_ANG, Tol, Vec2, Vec3, orient2d};
 
 use crate::brep::{Brep, FaceId};
+use crate::tessellate::tessellate;
 
 /// Where a point lies relative to a solid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +33,8 @@ pub enum LocateError {
         face: FaceId,
     },
     OpenLoop,
+    /// A curved solid could not be tessellated for the parity test.
+    Tessellation,
     /// The ray grazed a boundary; retry with another direction.
     Ambiguous,
 }
@@ -42,6 +45,7 @@ impl fmt::Display for LocateError {
             Self::DanglingReference => write!(f, "dangling B-rep reference"),
             Self::NonPlanarFace { face } => write!(f, "face {} is not planar", face.0),
             Self::OpenLoop => write!(f, "a face loop is not closed"),
+            Self::Tessellation => write!(f, "a curved solid could not be tessellated"),
             Self::Ambiguous => write!(f, "the test ray grazes the boundary"),
         }
     }
@@ -64,34 +68,68 @@ const DIRECTIONS: [Vec3; 4] = [
 /// Returns [`LocateError`] for dangling references, non-planar faces, open
 /// loops, or when every ray direction is ambiguous.
 pub fn locate_point(brep: &Brep, point: Vec3, tol: Tol) -> Result<PointLocation, LocateError> {
-    let faces = planar_face_polygons(brep)?;
-
-    for (_, _, polygon) in &faces {
-        if point_in_polygon_on_plane(point, polygon, tol) {
-            return Ok(PointLocation::OnBoundary);
+    // Planar solids use the exact polygon test; curved solids are tessellated
+    // (watertight by construction) and tested against their triangles.
+    let planar = brep.faces.iter().all(|face| {
+        brep.surface(face.surface)
+            .is_some_and(|surface| surface.as_plane().is_some())
+    });
+    if planar {
+        let faces = planar_face_polygons(brep)?;
+        for (_, _, polygon) in &faces {
+            if point_in_polygon_on_plane(point, polygon, tol) {
+                return Ok(PointLocation::OnBoundary);
+            }
         }
+        for direction in DIRECTIONS {
+            let mut crossings = 0_usize;
+            let mut ambiguous = false;
+            for (origin, normal, polygon) in &faces {
+                let denominator = direction.dot(*normal);
+                if denominator == 0.0 {
+                    continue;
+                }
+                let t = (*origin - point).dot(*normal) / denominator;
+                if t <= 0.0 {
+                    continue;
+                }
+                let hit = point + direction * t;
+                match polygon_locate(hit, polygon, *normal, tol) {
+                    PolygonLocation::Inside => crossings += 1,
+                    PolygonLocation::Boundary => {
+                        ambiguous = true;
+                        break;
+                    }
+                    PolygonLocation::Outside => {}
+                }
+            }
+            if !ambiguous {
+                return Ok(if crossings % 2 == 1 {
+                    PointLocation::Inside
+                } else {
+                    PointLocation::Outside
+                });
+            }
+        }
+        return Err(LocateError::Ambiguous);
     }
 
+    let mesh = tessellate(brep, tessellation_tolerance(brep, tol))
+        .map_err(|_| LocateError::Tessellation)?;
+    if mesh_touches(&mesh, point, tol) {
+        return Ok(PointLocation::OnBoundary);
+    }
     for direction in DIRECTIONS {
         let mut crossings = 0_usize;
         let mut ambiguous = false;
-        for (origin, normal, polygon) in &faces {
-            let denominator = direction.dot(*normal);
-            if denominator == 0.0 {
-                continue;
-            }
-            let t = (*origin - point).dot(*normal) / denominator;
-            if t <= 0.0 {
-                continue;
-            }
-            let hit = point + direction * t;
-            match polygon_locate(hit, polygon, *normal, tol) {
-                PolygonLocation::Inside => crossings += 1,
-                PolygonLocation::Boundary => {
+        for triangle in mesh_triangles(&mesh) {
+            match triangle_ray(triangle, point, direction, tol) {
+                TriangleHit::Crossing => crossings += 1,
+                TriangleHit::Boundary => {
                     ambiguous = true;
                     break;
                 }
-                PolygonLocation::Outside => {}
+                TriangleHit::Miss => {}
             }
         }
         if !ambiguous {
@@ -103,6 +141,98 @@ pub fn locate_point(brep: &Brep, point: Vec3, tol: Tol) -> Result<PointLocation,
         }
     }
     Err(LocateError::Ambiguous)
+}
+
+/// Classification does not need the model tolerance: a mesh error relative to
+/// the solid's size keeps the tessellation small while the parity test stays
+/// far from the boundary.
+fn tessellation_tolerance(brep: &Brep, tol: Tol) -> Tol {
+    let mut min = Vec3::ZERO;
+    let mut max = Vec3::ZERO;
+    if let Some(first) = brep.vertices.first() {
+        min = first.point;
+        max = first.point;
+        for vertex in &brep.vertices {
+            min = min.min(vertex.point);
+            max = max.max(vertex.point);
+        }
+    }
+    let diagonal = max.distance(min);
+    Tol::new(tol.len.max(diagonal * 1e-4), TOL_ANG) // numeric-const: relative mesh tolerance
+}
+
+fn mesh_triangles(mesh: &Mesh) -> impl Iterator<Item = [Vec3; 3]> + '_ {
+    mesh.indices.iter().map(move |triangle| {
+        [
+            mesh.positions[triangle[0] as usize],
+            mesh.positions[triangle[1] as usize],
+            mesh.positions[triangle[2] as usize],
+        ]
+    })
+}
+
+/// Barycentric coordinates of `point` on the triangle's plane, or `None` when
+/// the point is not on the plane.
+fn barycentric(point: Vec3, triangle: [Vec3; 3], tol: f64) -> Option<[f64; 3]> {
+    let [a, b, c] = triangle;
+    let normal = (b - a).cross(c - a);
+    let area2 = normal.length_squared();
+    if area2 == 0.0 {
+        return None;
+    }
+    if (point - a).dot(normal).abs() > tol * normal.length() {
+        return None;
+    }
+    let u = (b - point).cross(c - point).dot(normal) / area2;
+    let v = (c - point).cross(a - point).dot(normal) / area2;
+    let w = 1.0 - u - v;
+    Some([u, v, w])
+}
+
+fn edge_scale(triangle: [Vec3; 3]) -> f64 {
+    let [a, b, c] = triangle;
+    a.distance(b).max(b.distance(c)).max(c.distance(a))
+}
+
+fn mesh_touches(mesh: &Mesh, point: Vec3, tol: Tol) -> bool {
+    mesh_triangles(mesh).any(|triangle| {
+        barycentric(point, triangle, tol.len).is_some_and(|coords| {
+            let scale = edge_scale(triangle);
+            coords.iter().all(|&value| value * scale >= -tol.len)
+        })
+    })
+}
+
+enum TriangleHit {
+    Crossing,
+    Boundary,
+    Miss,
+}
+
+fn triangle_ray(triangle: [Vec3; 3], origin: Vec3, direction: Vec3, tol: Tol) -> TriangleHit {
+    let [a, b, c] = triangle;
+    let normal = (b - a).cross(c - a);
+    let denominator = direction.dot(normal);
+    if denominator == 0.0 {
+        return TriangleHit::Miss;
+    }
+    let t = (a - origin).dot(normal) / denominator;
+    if t <= 0.0 {
+        return TriangleHit::Miss;
+    }
+    let hit = origin + direction * t;
+    let Some(coords) = barycentric(hit, triangle, tol.len) else {
+        return TriangleHit::Miss;
+    };
+    let scale = edge_scale(triangle);
+    if coords.iter().any(|&value| value * scale < -tol.len) {
+        return TriangleHit::Miss;
+    }
+    // Near an edge the hit is unreliable: retry with another direction.
+    if coords.iter().any(|&value| value * scale <= tol.len) {
+        return TriangleHit::Boundary;
+    }
+    TriangleHit::Crossing
 }
 
 /// One face: a plane point, its normal and the outer loop in 3D.

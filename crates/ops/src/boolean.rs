@@ -27,11 +27,21 @@ use plumb_topo::{
 #[derive(Clone, Debug, PartialEq)]
 pub enum BooleanError {
     DanglingReference,
-    NonPlanarFace { face: FaceId },
+    NonPlanarFace {
+        face: FaceId,
+    },
     OpenLoop,
     DegenerateEdge,
     Empty,
     InvalidResult(Vec<ValidateError>),
+    /// Point classification against an input solid failed.
+    Classify(plumb_topo::LocateError),
+    /// The arrangement produced a region shape the B-rep kernels cannot carry
+    /// yet (for example a face with a hole).
+    UnsupportedArrangement,
+    /// A region bounded by a closed intersection loop was kept as a face with a
+    /// hole, which the mass and tessellation kernels do not support yet.
+    UnsupportedHole,
 }
 
 impl fmt::Display for BooleanError {
@@ -53,6 +63,16 @@ impl fmt::Display for BooleanError {
                     write!(f, "{error}")?;
                 }
                 Ok(())
+            }
+            Self::Classify(error) => write!(f, "point classification failed: {error}"),
+            Self::UnsupportedArrangement => {
+                write!(f, "the arrangement produced an unsupported region shape")
+            }
+            Self::UnsupportedHole => {
+                write!(
+                    f,
+                    "the result needs a face with a hole, which is not supported yet"
+                )
             }
         }
     }

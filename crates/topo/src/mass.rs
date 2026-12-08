@@ -235,9 +235,16 @@ fn boundary_samples(
         } else {
             (edge.t1, edge.t0)
         };
-        let span = (t1 - t0) / SEGMENTS as f64;
+        // A straight edge is smooth in the parameter, so one Gauss panel is
+        // plenty; analytic curves keep the composite panels that make a
+        // trigonometric period exact.
+        let segments = match curve {
+            crate::geom::CurveGeom::Line(_) => 1,
+            _ => SEGMENTS,
+        };
+        let span = (t1 - t0) / segments as f64;
         let periods = surface.periods();
-        for segment in 0..SEGMENTS {
+        for segment in 0..segments {
             for &(node, weight) in &GAUSS {
                 let t = t0 + span * (segment as f64 + node);
                 let point = curve.eval(t);

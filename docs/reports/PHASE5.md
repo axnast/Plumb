@@ -9,7 +9,7 @@
 | 5.3 | Exact mass kernels: boundary-integral face moments, exact circular trims | done |
 | 5.4 | Curved-face tessellation refiner with shared boundary samples | done |
 | 5.5 | Curved B-rep primitives (cylinder first, then cone/sphere/torus) | done: cylinder valid, exact mass, watertight mesh |
-| 5.6 | Curved booleans: SSI-based face splitting and classification | in progress: classification, polygon splitting, surface-preserving output done; curved stitching open |
+| 5.6 | Curved booleans: SSI-based face splitting and classification | done: arrangement engine, cylinder∩box and cylinder−box at 1e-6; hole regions reported |
 | 5.7 | Pre-registered corpus gate: C1/C2 through the OCP oracle | pending |
 
 ## What is implemented
@@ -67,27 +67,46 @@ splitting plane is classified coplanar instead of by its exact sign. Without
 that, a polygon could be re-split by its own plane indefinitely; the exact
 predicate still decides every vertex farther than the tolerance from the plane.
 
+### `boolean_solids` on curved faces (arrangement, 5.6)
+
+When either solid has a non-planar face, the BSP is replaced by a surface
+arrangement (`plumb_ops::arrangement`):
+
+1. each face's loop is sampled in 3D and in its surface's parameter space,
+   seam-unwrapped with `wrap_delta`;
+2. every overlapping face pair is intersected with the marching intersector;
+3. each branch is split at its crossings with both face loops and the pieces
+   inside both are kept, so the two faces of a seam share exactly the same
+   points;
+4. per face, the pieces are chained and the face region is split along them
+   (`split_polygon`), or, for a closed curve entirely inside the face, into
+   its interior;
+5. every region is classified against the other solid with `locate_point`
+   and kept according to the operation;
+6. the kept pieces keep their source surfaces and are stitched by the same
+   welder/T-junction pass as the planar path, then validated.
+
+Gates (the volume is checked against the analytic value):
+
+| Case | Expected | Result |
+|---|---|---|
+| cylinder (r=1, h=2) ∩ box (10×10×3 centred) | π·1.5 | passes at 1e-6 relative |
+| cylinder − box | π·0.5 | passes at 1e-6 relative |
+
+The seam edges are chords of the exact intersection curve (the faces keep
+their exact surfaces); the chord error is set by the marching step.
+
 ## Not done yet
 
-- **Curved faces.** The boolean works on planar-faced solids; cylinder, cone,
-  sphere and torus faces need the curved-face tessellator and curved mass
-  kernels first.
-
-  Progress: 5.2 and 5.3 are done. `Surface::periods` and `unwrap_uv` handle
-  seams, and mass properties now use the boundary-integral form of the face
-  integrals (Green's theorem in parameter space), so a circular trim is
-  integrated exactly instead of by chord error. A unit test on a two-face disk
-  "lens" confirms area `2πr²` to 1e-14 with zero volume. Curved-face
-  tessellation (5.4) and the cylinder B-rep (5.5) are next.
-
-  5.4/5.5: the curved-face refiner is implemented and tested
-  (boundary segments are never split, interior midpoints are shared, the
-  sagitta bound is asserted on a cylinder). `cylinder_brep` is built with the
-  seam convention (two vertices, three edges, three faces) and **validates with
-  exact mass**: volume `πr²h` and area `2πr² + 2πrh` below 1e-12 relative. Its
-  tessellation is watertight once a closed edge's two endpoint evaluations are forced
-  is `#[ignore]`d with the reason rather than passed. The open item is the
-  plus the cone, sphere and torus primitives.
+- **Holes in a face.** A closed intersection curve can leave a region that is a
+  face with a hole (for example the box face the cylinder passes through in a
+  union). Mass and tessellation do not integrate faces with holes yet, so the
+  arrangement returns `UnsupportedHole` instead of guessing.
+- **More curved primitives.** Only the cylinder B-rep exists; cone, sphere and
+  torus follow the same pattern but are not built, so C1-style cases using them
+  cannot run.
+- **Exact seam curves.** The seam is a chord polyline rather than an exact
+  circle/ellipse edge; accuracy is set by the march step (`MARCH_STEP`).
 
 - **Corpus gate.** The pre-registered Phase 5 gate (C1 ≥ 99%, C2 100%, OCC
   volume agreement within 1e-6) needs the C1/C2 solid corpus and the OCP

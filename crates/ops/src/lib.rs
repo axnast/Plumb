@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod arrangement;
 pub mod boolean;
 pub mod bsp;
 pub mod bvh;
