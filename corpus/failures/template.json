@@ -1,0 +1,18 @@
+{
+  "id": "F/0000",
+  "found": "YYYY-MM-DD",
+  "commit": "0000000000000000000000000000000000000000",
+  "stage": "predicates | geometry | topology | validator | boolean | fillet | sketch | io",
+  "tags": [],
+  "tolerance": { "tol_len": 1e-6, "tol_ang": 1e-9 },
+  "request": {
+    "a": null,
+    "b": null,
+    "boolean": null
+  },
+  "expected": { "volume": null, "valid": true },
+  "actual": { "volume": null, "valid": false, "error": "" },
+  "oracle": { "volume": null, "ocp": "" },
+  "replay": "",
+  "notes": ""
+}

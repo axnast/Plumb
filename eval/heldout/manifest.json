@@ -1,0 +1,28 @@
+{
+  "protocol": "1.0",
+  "namespace": "C5",
+  "generator": "eval/gen_cases.py",
+  "generator_version": 1,
+  "count": 490,
+  "synthetic": {
+    "namespace": "C5",
+    "count": 400,
+    "case_list_sha256": "6c1885cef201a8e148a8f104e25aaf199a24bb2ec3555137e671c75304df693f"
+  },
+  "torture": {
+    "source": "corpus/torture/cases.json",
+    "count": 40,
+    "selection": "first 40 cases in file order after Phase 8 freeze"
+  },
+  "abc": {
+    "source": "eval/manifests/C3-manifest.json",
+    "count": 50,
+    "selection": "SHA256(filename) in the top 20% of the frozen C3 manifest"
+  },
+  "sealed": "2026-12-08",
+  "rules": [
+    "Do not generate, read or debug C5 cases before the Phase 8 gate.",
+    "Verify case_list_sha256 before the run.",
+    "Run once, publish regardless of outcome; rerunning burns the split."
+  ]
+}

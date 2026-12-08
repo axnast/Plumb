@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/math",
+    "crates/geom",
+    "crates/topo",
+    "crates/ops",
+    "crates/sketch",
+    "crates/io",
+    "crates/wasm",
+    "crates/test-support",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["Plumb Contributors"]
+repository = "https://github.com/axnast/Plumb"
+
+[workspace.dependencies]
+plumb-math = { path = "crates/math", version = "0.0.1" }
+plumb-geom = { path = "crates/geom", version = "0.0.1" }
+plumb-topo = { path = "crates/topo", version = "0.0.1" }
+plumb-ops = { path = "crates/ops", version = "0.0.1" }
+plumb-sketch = { path = "crates/sketch", version = "0.0.1" }
+plumb-io = { path = "crates/io", version = "0.0.1" }
+proptest = "1.6"
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"

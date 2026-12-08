@@ -1,0 +1,209 @@
+[
+  {
+    "id": "C2/coplanar-01",
+    "tags": ["coplanar"],
+    "notes": "Two 10 mm cubes overlap by half a face; coincident faces must merge exactly.",
+    "request": {
+      "op": "props",
+      "a": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "b": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
+            "transform": {"translation": [5, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "boolean": "union"
+    },
+    "expected": {"volume": 1500.0, "valid": true, "solids": 1}
+  },
+  {
+    "id": "C2/coplanar-02",
+    "tags": ["coplanar"],
+    "notes": "Same pair, subtraction: the shared half must be removed without slivers.",
+    "request": {
+      "op": "props",
+      "a": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "b": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
+            "transform": {"translation": [5, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "boolean": "subtract"
+    },
+    "expected": {"volume": 500.0, "valid": true, "solids": 1}
+  },
+  {
+    "id": "C2/vertex-vertex-01",
+    "tags": ["vertex-vertex"],
+    "notes": "Cubes touching at exactly one corner; no shared edge, no overlap.",
+    "request": {
+      "op": "props",
+      "a": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "b": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
+            "transform": {"translation": [10, 10, 10], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "boolean": "union"
+    },
+    "expected": {"volume": 2000.0, "valid": true, "solids": 2}
+  },
+  {
+    "id": "C2/tangent-01",
+    "tags": ["tangent"],
+    "notes": "Spheres tangent at one point; the intersection must be empty, not a degenerate face.",
+    "request": {
+      "op": "props",
+      "a": {"type": "sphere", "params": {"r": 5},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "b": {"type": "sphere", "params": {"r": 5},
+            "transform": {"translation": [10, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "boolean": "intersect"
+    },
+    "expected": {"volume": 0.0, "valid": true}
+  },
+  {
+    "id": "C2/tangent-02",
+    "tags": ["tangent"],
+    "notes": "Tangent spheres, union: volume is the sum of the two spheres.",
+    "request": {
+      "op": "props",
+      "a": {"type": "sphere", "params": {"r": 5},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "b": {"type": "sphere", "params": {"r": 5},
+            "transform": {"translation": [10, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "boolean": "union"
+    },
+    "expected": {"volume": 1047.1975511965976, "valid": true, "solids": 2}
+  },
+  {
+    "id": "C2/coaxial-01",
+    "tags": ["coaxial"],
+    "notes": "Coaxial cylinders: outer 5 mm radius minus inner 3 mm radius.",
+    "request": {
+      "op": "props",
+      "a": {"type": "cylinder", "params": {"r": 5, "h": 10},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "b": {"type": "cylinder", "params": {"r": 3, "h": 10},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "boolean": "subtract"
+    },
+    "expected": {"volume": 502.6548245743669, "valid": true, "solids": 1}
+  },
+  {
+    "id": "C2/thin-wall-01",
+    "tags": ["thin-wall"],
+    "notes": "5 um wall on a 100 mm box, five times the linear tolerance.",
+    "request": {
+      "op": "props",
+      "a": {"type": "box", "params": {"dx": 100, "dy": 100, "dz": 10},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "b": {"type": "box", "params": {"dx": 99.99, "dy": 99.99, "dz": 10},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "boolean": "subtract"
+    },
+    "expected": {"volume": 19.999, "valid": true, "solids": 1}
+  },
+  {
+    "id": "C2/near-coincident-01",
+    "tags": ["near-coincident"],
+    "notes": "Faces separated by 1e-7 mm, below TOL_LEN; must weld into one solid.",
+    "request": {
+      "op": "props",
+      "a": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "b": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
+            "transform": {"translation": [10.0000001, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "boolean": "union"
+    },
+    "expected": {"volume": 2000.0, "valid": true, "solids": 1}
+  },
+  {
+    "id": "C2/near-coincident-02",
+    "tags": ["near-coincident"],
+    "notes": "Faces separated by 1e-5 mm, at TOL_LEN_MAX; must stay two solids.",
+    "request": {
+      "op": "props",
+      "a": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "b": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
+            "transform": {"translation": [10.00001, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "boolean": "union"
+    },
+    "expected": {"volume": 2000.0, "valid": true, "solids": 2}
+  },
+  {
+    "id": "C2/nested-01",
+    "tags": ["nested"],
+    "notes": "Sphere strictly inside a box; subtraction leaves a spherical void.",
+    "request": {
+      "op": "props",
+      "a": {"type": "box", "params": {"dx": 20, "dy": 20, "dz": 20},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "b": {"type": "sphere", "params": {"r": 5},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "boolean": "subtract"
+    },
+    "expected": {"volume": 7476.401224401701, "valid": true, "solids": 1}
+  },
+  {
+    "id": "C2/disjoint-01",
+    "tags": ["disjoint"],
+    "notes": "Two far-apart cubes; intersection is empty but must validate.",
+    "request": {
+      "op": "props",
+      "a": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "b": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
+            "transform": {"translation": [100, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "boolean": "intersect"
+    },
+    "expected": {"volume": 0.0, "valid": true}
+  },
+  {
+    "id": "C2/identical-01",
+    "tags": ["identical"],
+    "notes": "A solid minus itself; the result must be empty and valid.",
+    "request": {
+      "op": "props",
+      "a": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "b": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "boolean": "subtract"
+    },
+    "expected": {"volume": 0.0, "valid": true, "solids": 0}
+  },
+  {
+    "id": "C2/sliver-01",
+    "tags": ["sliver"],
+    "notes": "100 x 100 x 1e-4 mm box; long thin faces, volume preserved exactly.",
+    "request": {
+      "op": "props",
+      "a": {"type": "box", "params": {"dx": 100, "dy": 100, "dz": 0.0001},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "b": null,
+      "boolean": null
+    },
+    "expected": {"volume": 1.0, "valid": true, "solids": 1}
+  },
+  {
+    "id": "C2/must-reject-01",
+    "tags": ["must-reject"],
+    "notes": "Coordinate span of 1e9 mm is outside the supported range.",
+    "request": {
+      "op": "props",
+      "a": {"type": "box", "params": {"dx": 1000000000, "dy": 10, "dz": 10},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "b": null,
+      "boolean": null
+    },
+    "expected": {"error": "OutOfRange"}
+  },
+  {
+    "id": "C2/must-reject-02",
+    "tags": ["must-reject"],
+    "notes": "Zero-thickness box is degenerate and must be rejected.",
+    "request": {
+      "op": "props",
+      "a": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 0},
+            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
+      "b": null,
+      "boolean": null
+    },
+    "expected": {"error": "Degenerate"}
+  }
+]

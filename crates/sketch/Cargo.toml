@@ -1,0 +1,20 @@
+[package]
+name = "plumb-sketch"
+description = "2D sketch entities, constraints, solver and feature tree for Plumb."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+plumb-math.workspace = true
+plumb-geom.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

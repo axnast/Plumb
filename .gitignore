@@ -1,0 +1,27 @@
+/target
+**/*.rs.bk
+
+/node_modules
+/web/node_modules
+/web/dist
+/web/public/wasm
+/web/.vite
+
+__pycache__/
+*.pyc
+.pytest_cache/
+/oracle/.venv
+/oracle/venv
+
+# Generated development corpora. The generator and manifests are committed;
+# the case files are reproducible and not.
+/eval/corpus/*
+!/eval/corpus/.gitkeep
+
+.DS_Store
+Thumbs.db
+*.pdb
+*.swp
+
+# Local scratch
+/.scratch

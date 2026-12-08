@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>Plumb — kernel viewer</title>
+  </head>
+  <body>
+    <div id="viewport" aria-label="3D viewport"></div>
+
+    <header class="brand">
+      <span class="mark">◆</span>
+      <div>
+        <h1>PLUMB</h1>
+        <p class="tagline">robust CAD kernel · <span id="phase">phase 0</span></p>
+      </div>
+    </header>
+
+    <aside class="panel">
+      <section>
+        <h2>Primitive</h2>
+        <p class="hint">A box, tessellated in Rust and rendered in Three.js.</p>
+        <label>
+          <span>Width <output id="dx-out">60</output> mm</span>
+          <input id="dx" type="range" min="5" max="200" step="1" value="60" />
+        </label>
+        <label>
+          <span>Depth <output id="dy-out">40</output> mm</span>
+          <input id="dy" type="range" min="5" max="200" step="1" value="40" />
+        </label>
+        <label>
+          <span>Height <output id="dz-out">30</output> mm</span>
+          <input id="dz" type="range" min="5" max="200" step="1" value="30" />
+        </label>
+        <label class="check">
+          <input id="wireframe" type="checkbox" />
+          <span>Wireframe</span>
+        </label>
+      </section>
+
+      <section>
+        <h2>Export</h2>
+        <button id="download" type="button">Download STL</button>
+      </section>
+
+      <section class="status-block">
+        <h2>Status</h2>
+        <dl>
+          <dt>Kernel</dt>
+          <dd id="kernel">loading…</dd>
+          <dt>Triangles</dt>
+          <dd id="triangles">—</dd>
+          <dt>Volume</dt>
+          <dd id="volume">—</dd>
+        </dl>
+      </section>
+    </aside>
+
+    <footer class="hint-bar">
+      drag to orbit · wheel to zoom · right-drag to pan
+    </footer>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

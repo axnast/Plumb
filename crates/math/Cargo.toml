@@ -1,0 +1,23 @@
+[package]
+name = "plumb-math"
+description = "Vectors, matrices, transforms, exact predicates and the Plumb tolerance policy."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], default-features = false, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true

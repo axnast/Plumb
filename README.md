@@ -1,0 +1,91 @@
+# Plumb
+
+A robust B-rep CAD kernel written in Rust, with a TypeScript/Three.js debugger.
+
+**Status: `v0.0.1` — Phase 0 (setup + walking skeleton).**
+Not a usable CAD kernel yet. This tag proves the whole pipeline: Rust → WASM →
+Three.js → GitHub Pages, plus the tolerance policy, evaluation protocol and
+OpenCascade oracle that every later phase is measured against.
+
+## What works today
+
+- `plumb-math`: `Vec2/3/4`, `Mat3/4`, `Quat`, `Transform`, `Aabb`, and the frozen
+  tolerance policy (`plumb_math::tol`).
+- `plumb-geom`: `Curve`/`Surface` traits, `Line`, `Plane`, and the `Mesh`
+  exchange format with watertightness validation.
+- `plumb-topo`: the box primitive, flat-shaded and watertight.
+- `plumb-ops`: a deterministic AABB BVH.
+- `plumb-io`: binary STL export.
+- `plumb-wasm` + `/web`: the box, rendered live, with wireframe, dimensions,
+  picking-free inspector stub, and STL download. Falls back to a TypeScript box
+  when the WASM bundle has not been built.
+- `oracle/`: a pinned OpenCascade (OCP) JSON-lines oracle for volume, area and
+  validity.
+- `docs/`: architecture, tolerance policy, decisions log, pre-registered
+  evaluation protocol.
+
+## Quick start
+
+```sh
+cargo test --workspace --all-features
+cargo run -p xtask -- ci
+```
+
+Viewer:
+
+```sh
+# optional: build the real WASM kernel into web/public/wasm
+wasm-pack build crates/wasm --target web --release \
+  --out-dir ../../web/public/wasm --out-name plumb_wasm
+
+cd web
+npm install
+npm run dev
+```
+
+Without `wasm-pack` the viewer still runs using its TypeScript fallback.
+
+Oracle (needs Python 3.11+):
+
+```sh
+python -m venv oracle/.venv
+oracle/.venv/Scripts/pip install -r oracle/requirements.txt   # Windows
+# oracle/.venv/bin/pip install -r oracle/requirements.txt     # Unix
+python oracle/ocp_oracle.py --self-test
+```
+
+## Layout
+
+| Path | Purpose |
+|---|---|
+| `crates/math` | linear algebra, tolerance policy, (Phase 1) exact predicates |
+| `crates/geom` | curves, surfaces, intersections, meshes |
+| `crates/topo` | B-rep, validator, primitives, tessellation, mass properties |
+| `crates/ops` | BVH, booleans, chamfers, fillets |
+| `crates/sketch` | 2D entities, constraints, solver, feature tree |
+| `crates/io` | STL, STEP, case serialisation |
+| `crates/wasm` | the only JS-aware crate |
+| `crates/test-support` | shared proptest strategies |
+| `xtask` | fmt/clippy/test, tolerance lint, web build |
+| `web` | Vite + TypeScript + Three.js viewer |
+| `oracle` | pinned OCP oracle (test-only, never linked) |
+| `eval` | corpora manifests, results, held-out split |
+| `corpus` | torture suite and permanent failure corpus |
+| `docs` | architecture, tolerance, decisions, evaluation protocol |
+
+## Rules that keep it honest
+
+1. **One linear tolerance, one angular tolerance.** `1e-6 mm` and `1e-9 rad`,
+   defined once in `plumb_math::tol`. Stray epsilon literals fail CI.
+2. **Exact predicates decide topology.** Tolerance classifies input and merges
+   output; it never decides orientation, intersection or sidedness.
+3. **The validator is the merge gate.** Phase 3 onward, every operation ends by
+   validating its result; anything the validator rejects is a bug, not a result.
+4. **Every bug becomes a corpus case** before it is fixed.
+5. **Evaluation is pre-registered.** Corpora, metrics, thresholds and the
+   held-out split are frozen in `docs/EVAL_PROTOCOL.md`; the held-out split is
+   not touched until Phase 8.
+
+## License
+
+Apache-2.0. See `LICENSE` and `NOTICE`.

@@ -1,0 +1,253 @@
+# Decisions log
+
+Architecture decision records. Newest decisions are appended; superseded ones
+are marked, not deleted.
+
+---
+
+## ADR-0001 — Rust workspace, edition 2024
+
+**Status:** accepted (2026-12-08)
+
+**Context.** A CAD kernel needs memory safety, strong numeric control, a stable
+WASM target and a fast test loop.
+
+**Decision.** Cargo workspace, Rust edition 2024, MSRV 1.85, `unsafe` forbidden.
+Crates separated by responsibility: `math`, `geom`, `topo`, `ops`, `sketch`,
+`io`, `wasm`, plus `test-support` and `xtask`.
+
+**Consequences.** Clear dependency direction, slow rebuilds if crates grow too
+large, no `unsafe` escape hatch in hot paths (acceptable: the kernel is
+allocation- and algorithm-bound, not pointer-trick-bound).
+
+---
+
+## ADR-0002 — License: Apache-2.0
+
+**Status:** accepted (2026-12-08). **Supersedes** the initial PolyForm
+Noncommercial 1.0.0 choice.
+
+**Context.** The project was initially planned as source-available,
+noncommercial-only. That blocks reuse, conflicts with the permissive Rust
+ecosystem, and makes contribution/relicensing ambiguous.
+
+**Decision.** Apache-2.0. Include the canonical `LICENSE`, a `NOTICE` with the
+copyright holder and the OCCT test-oracle disclaimer. Contributions under DCO
+(ADR-0017).
+
+**Consequences.** OSI-approved, commercial reuse allowed, express patent grant.
+The patent-termination clause is the trade-off. `cargo-deny` rejects GPL-2.0-only
+dependencies, which are incompatible with Apache-2.0. OCCT remains an external,
+test-only process and is never linked or distributed.
+
+---
+
+## ADR-0003 — Units and scalar type
+
+**Status:** accepted (2026-12-08)
+
+**Context.** CAD needs an unambiguous unit and enough precision for 1e-6 mm.
+
+**Decision.** Millimetres everywhere; `f64` for all geometry. STEP import/export
+converts to/from millimetres at the boundary. STL carries no units, so the
+convention is documented.
+
+**Consequences.** No unit types in the API (kept simple); callers must not mix
+units. `f32` is used only in GPU buffers.
+
+---
+
+## ADR-0004 — Two absolute tolerances, no relative scaling
+
+**Status:** accepted (2026-12-08)
+
+**Context.** Relative tolerances make the same geometry behave differently at
+different scales and undermine reproducible tests.
+
+**Decision.** `TOL_LEN = 1e-6` mm and `TOL_ANG = 1e-9` rad, both absolute, with
+a supported coordinate range of `1e-3 … 1e7` mm. `TOL_LEN_MAX = 1e-5` mm caps
+post-merge tolerance. See `docs/TOLERANCE.md`.
+
+**Consequences.** Simple, testable, deterministic. Very large models outside the
+range are rejected instead of degrading silently.
+
+---
+
+## ADR-0005 — Exact predicates decide topology; tolerance never does
+
+**Status:** accepted (2026-12-08)
+
+**Context.** Epsilon-based orientation tests are the root cause of most
+topology bugs.
+
+**Decision.** Adaptive-precision `orient2d`, `orient3d`, `incircle`, `insphere`
+return exact signs and take no tolerance. Filtered wrappers fall back to exact
+arithmetic only when the floating-point error bound is uncertain.
+
+**Consequences.** Slower on near-degenerate input, correct on all input. All
+arrangement and sidedness decisions route through these predicates.
+
+---
+
+## ADR-0006 — Arena B-rep, append-only, immutable operations
+
+**Status:** accepted (2026-12-08)
+
+**Context.** Booleans and fillets rewrite large parts of the topology; in-place
+mutation invites dangling references.
+
+**Decision.** Typed IDs over append-only arenas; every operation builds a new
+`Solid` through `BrepBuilder`. No deletion inside a solid. `Provenance` links
+output entities to their inputs.
+
+**Consequences.** No generational-key overhead, easy serialisation and
+debugging, more allocation per operation (acceptable at current budgets).
+
+---
+
+## ADR-0007 — Validator-first, never merge an invalid solid
+
+**Status:** accepted (2026-12-08)
+
+**Context.** A kernel that can emit invalid solids cannot be trusted or tested.
+
+**Decision.** The Phase 3 validator checks structure, Euler–Poincaré, edge
+incidence and orientation, geometric incidence, loop closure, positive volume
+and tolerance caps. Every constructor and operation runs it at the end.
+
+**Consequences.** Slower operations; failures become explicit, replayable
+errors. CI validates the entire corpus.
+
+---
+
+## ADR-0008 — OpenCascade as an external test oracle only
+
+**Status:** accepted (2026-12-08)
+
+**Context.** Differential testing against a mature kernel is the fastest way to
+find wrong results; linking OCCT would contaminate the product and its license.
+
+**Decision.** Pin `cadquery-ocp` in `oracle/`, drive it as a separate Python
+process over a JSON-lines protocol, cache results in `eval/oracle_cache/`. Never
+link, bundle or ship OCCT (including in WASM).
+
+**Consequences.** Reproducible reference results without licensing risk. Oracle
+availability is optional for contributors because results are cached.
+
+---
+
+## ADR-0009 — Watertight tessellation via shared edge sampling
+
+**Status:** accepted (2026-12-08)
+
+**Decision.** Tessellate each topological edge once; both adjacent faces reuse
+the same sample list. Triangulate face interiors in `uv` with a constrained
+Delaunay triangulation, refine with a sagitta bound, and never split boundary
+edges during refinement.
+
+**Consequences.** Watertight meshes by construction and fewer T-junction bugs.
+Seam edges must be sampled once and reused on both sides.
+
+---
+
+## ADR-0010 — Mass properties are analytic, not mesh-based
+
+**Status:** accepted (2026-12-08)
+
+**Context.** The Phase 3 gate requires ~1e-9 relative volume. A tessellated box
+would need an impractical triangle count.
+
+**Decision.** Divergence theorem with per-surface analytic kernels and exact
+polygon moments; adaptive quadrature with error estimates for curved trims.
+
+**Consequences.** More implementation work, but the gate is achievable. Mesh
+volume is only a debugging aid.
+
+---
+
+## ADR-0011 — The marching intersector is permanent
+
+**Status:** accepted (2026-12-08)
+
+**Decision.** Build one generic residual-controlled marching intersector before
+the closed forms, and keep it forever as the fallback for cylinder-cylinder,
+torus and any new surface. Closed forms are validated against it.
+
+**Consequences.** No operation is ever blocked on a missing closed form. Marching
+needs branch tracking and tolerance-aware seeding to be trustworthy.
+
+---
+
+## ADR-0012 — Deterministic output
+
+**Status:** accepted (2026-12-08)
+
+**Decision.** No `HashMap` iteration in output paths, sorted candidate lists,
+fixed ray directions, fixed perturbation sequence, canonical merge IDs, and
+`BTreeMap` for ID maps.
+
+**Consequences.** Reproducible tests and diffs; small constant overhead.
+
+---
+
+## ADR-0013 — Transcendentals are not bit-stable across targets
+
+**Status:** accepted (2026-12-08)
+
+**Context.** Native and WASM libm implementations may differ by ulps.
+
+**Decision.** Never assert bitwise equality of non-predicate floats across
+native/WASM. Golden comparisons use tolerances. Predicates remain exact and are
+unaffected.
+
+---
+
+## ADR-0014 — NURBS deferred to the stretch phase
+
+**Status:** accepted (2026-12-08)
+
+**Decision.** v1.0 covers analytic curves and surfaces only. General fillets use
+a procedural swept surface until Phase 9 converts them to NURBS. STEP export of
+non-analytic boolean results is explicitly out of scope for v1.0.
+
+**Consequences.** Honest scope; the analytic subset is useful on its own.
+
+---
+
+## ADR-0015 — Every bug becomes a permanent corpus case
+
+**Status:** accepted (2026-12-08)
+
+**Decision.** Before a fix, add a replayable case under `corpus/failures/` with
+inputs, expected result, oracle result and the failing stage. CI replays the
+whole corpus on every PR.
+
+**Consequences.** The corpus grows monotonically; no regression can silently
+return.
+
+---
+
+## ADR-0016 — Seam and pole conventions
+
+**Status:** accepted (2026-12-08)
+
+**Decision.** Periodic surfaces split at `u = 0`; the seam is one edge with two
+coedges; poles use one degenerate loop plus an explicitly flagged pole vertex.
+Euler is checked as `V − E + F − H = 2(S − G)`.
+
+**Consequences.** Sphere/cylinder/torus topologies satisfy the validator and
+survive booleans. The convention is enforced by the primitives and the
+validator.
+
+---
+
+## ADR-0017 — DCO instead of a CLA
+
+**Status:** accepted (2026-12-08)
+
+**Context.** Apache-2.0 already grants broad rights; a CLA adds friction.
+
+**Decision.** Require `git commit -s` (Developer Certificate of Origin). No CLA.
+
+**Consequences.** Lower contribution friction; provenance is recorded in commit
+trailers.
