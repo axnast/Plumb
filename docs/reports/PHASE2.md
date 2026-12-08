@@ -67,7 +67,24 @@ cargo run -p plumb-geom --release --example intersection_gate -- \
 Gate: every traced point within `TOL_LEN / 10 = 1e-7` of the second surface,
 and the branch count equal to the analytic answer where one is known.
 
-GATE_RESULTS
+Result: **PASS**, run on 2026-12-08 (Windows x86_64, release) against commit
+`4ef42a4`.
+
+| Case | Branches | Expected | Residual |
+|---|---:|---:|---:|
+| plane–sphere (equator) | 1 | 1 | 2.5e-16 |
+| plane–sphere (offset) | 1 | 1 | 2.0e-16 |
+| plane–cylinder (parallel to axis) | 2 | 2 | 1.2e-16 |
+| plane–torus (offset) | 2 | 2 | 9.5e-16 |
+| sphere–sphere | 1 | 1 | 8.0e-16 |
+| sphere–cylinder (coaxial) | 2 | 2 | 3.6e-16 |
+| plane–cone | 1 | 1 | 4.2e-16 |
+| cylinder–cylinder (perpendicular) | 4 | n/a | 2.5e-16 |
+
+All eight cases are far below the `1e-7` residual gate. The perpendicular
+cylinders produce four open arcs because the two closed loops cross the
+cylinder's `u = ±π` seam, which a non-periodic patch splits (see limits). The
+machine-readable report is `eval/results/2026-12-08-4ef42a4….json`.
 
 ## Deferred from the pre-registered gate
 

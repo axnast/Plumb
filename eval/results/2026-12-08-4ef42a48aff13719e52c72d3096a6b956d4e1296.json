@@ -1,0 +1,21 @@
+{
+  "protocol": "1.0",
+  "phase": 2,
+  "generator": "intersection_gate",
+  "date": "2026-12-08",
+  "git_sha": "4ef42a48aff13719e52c72d3096a6b956d4e1296",
+  "platform": "windows x86_64",
+  "residual_gate": 1e-7,
+  "cases": [
+    { "name": "plane-sphere-equator", "branches": 1, "expected": 1, "residual_max": 2.483e-16, "points": 111, "passed": true },
+    { "name": "plane-sphere-offset", "branches": 1, "expected": 1, "residual_max": 2.001e-16, "points": 96, "passed": true },
+    { "name": "plane-cylinder-parallel", "branches": 2, "expected": 2, "residual_max": 1.225e-16, "points": 708, "passed": true },
+    { "name": "plane-torus-offset", "branches": 2, "expected": 2, "residual_max": 9.486e-16, "points": 444, "passed": true },
+    { "name": "sphere-sphere", "branches": 1, "expected": 1, "residual_max": 8.025e-16, "points": 483, "passed": true },
+    { "name": "sphere-cylinder-coaxial", "branches": 2, "expected": 2, "residual_max": 3.554e-16, "points": 894, "passed": true },
+    { "name": "plane-cone", "branches": 1, "expected": 1, "residual_max": 4.154e-16, "points": 111, "passed": true },
+    { "name": "cylinder-cylinder-perpendicular", "branches": 4, "expected": null, "residual_max": 2.483e-16, "points": 80324, "passed": true }
+  ],
+  "failures": 0,
+  "gate_passed": true
+}
