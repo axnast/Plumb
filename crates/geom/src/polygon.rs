@@ -157,3 +157,124 @@ mod tests {
         assert!(split_polygon(&square(), &[Vec2::new(2.0, 2.0), Vec2::new(3.0, 3.0)]).is_none());
     }
 }
+
+/// Keep the parts of `polyline` inside `polygon`, as contiguous runs.
+///
+/// Crossing points are computed on the boundary, and inside/outside is
+/// decided by `locate_point_2d` with the exact `orient2d` predicate. A run
+/// starts and ends exactly on the boundary, so the result can seed a region
+/// split.
+#[must_use]
+pub fn trim_polyline(polyline: &[Vec2], polygon: &[Vec2]) -> Vec<Vec<Vec2>> {
+    let mut runs = Vec::new();
+    let mut current: Vec<Vec2> = Vec::new();
+    for pair in polyline.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a.distance(b) == 0.0 {
+            continue;
+        }
+        // Split the segment at every boundary crossing.
+        let mut cuts: Vec<(f64, Vec2)> = vec![(0.0, a), (1.0, b)];
+        for edge in 0..polygon.len() {
+            let (c, d) = (polygon[edge], polygon[(edge + 1) % polygon.len()]);
+            if let Some((t, _, point)) = segment_intersection(a, b, c, d) {
+                if t > 0.0 && t < 1.0 {
+                    cuts.push((t, point));
+                }
+            }
+        }
+        cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+        for window in cuts.windows(2) {
+            let middle = window[0].1.lerp(window[1].1, 0.5);
+            if locate_point_2d(middle, polygon) == Some(true) {
+                if current.is_empty() {
+                    current.push(window[0].1);
+                }
+                current.push(window[1].1);
+            } else if !current.is_empty() {
+                runs.push(std::mem::take(&mut current));
+            }
+        }
+    }
+    if current.len() > 1 {
+        runs.push(current);
+    }
+    runs
+}
+
+/// Strictly inside (boundary returns `None`), by crossing parity.
+fn locate_point_2d(point: Vec2, polygon: &[Vec2]) -> Option<bool> {
+    let mut inside = false;
+    let n = polygon.len();
+    for index in 0..n {
+        let a = polygon[index];
+        let b = polygon[(index + 1) % n];
+        let side = orient2d(a, b, point);
+        let crosses = (a.y > point.y) != (b.y > point.y);
+        if crosses {
+            match side {
+                Sign::Zero => return None,
+                Sign::Positive if b.y > a.y => inside = !inside,
+                Sign::Negative if b.y < a.y => inside = !inside,
+                _ => {}
+            }
+        } else if side == Sign::Zero {
+            let (low, high) = if a.x <= b.x { (a, b) } else { (b, a) };
+            let within = point.x >= low.x && point.x <= high.x;
+            if within && (a.y - point.y).abs() < f64::EPSILON * 4.0 {
+                // numeric-const: collinear-on-segment test
+                return None;
+            }
+        }
+    }
+    Some(inside)
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+    use plumb_math::Vec2;
+
+    fn square() -> Vec<Vec2> {
+        vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ]
+    }
+
+    #[test]
+    fn a_line_through_the_square_is_clipped_to_it() {
+        let runs = trim_polyline(&[Vec2::new(-1.0, 0.5), Vec2::new(2.0, 0.5)], &square());
+        assert_eq!(runs.len(), 1);
+        assert!((runs[0][0] - Vec2::new(0.0, 0.5)).length() < 1e-15);
+        assert!((runs[0][1] - Vec2::new(1.0, 0.5)).length() < 1e-15);
+    }
+
+    #[test]
+    fn two_inside_runs_are_separated() {
+        let polyline = [
+            Vec2::new(-1.0, 0.5),
+            Vec2::new(0.5, 0.5),
+            Vec2::new(2.0, 0.5),
+            Vec2::new(2.0, 0.25),
+            Vec2::new(0.5, 0.25),
+            Vec2::new(-0.5, 0.25),
+        ];
+        let runs = trim_polyline(&polyline, &square());
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert!((runs[0][0] - Vec2::new(0.0, 0.5)).length() < 1e-15);
+        assert!((runs[0][runs[0].len() - 1] - Vec2::new(1.0, 0.5)).length() < 1e-15);
+        assert!((runs[1][0] - Vec2::new(1.0, 0.25)).length() < 1e-15);
+        assert!((runs[1][runs[1].len() - 1] - Vec2::new(0.0, 0.25)).length() < 1e-15);
+    }
+
+    #[test]
+    fn fully_inside_and_fully_outside() {
+        let inside = trim_polyline(&[Vec2::new(0.25, 0.25), Vec2::new(0.75, 0.75)], &square());
+        assert_eq!(inside.len(), 1);
+        let outside = trim_polyline(&[Vec2::new(2.0, 2.0), Vec2::new(3.0, 3.0)], &square());
+        assert!(outside.is_empty());
+    }
+}
