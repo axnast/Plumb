@@ -40,18 +40,24 @@ pub trait Surface {
     }
 }
 
-/// Shift `uv` by whole periods so it is the representative nearest to
-/// `reference`. Used to unwrap a loop at a seam.
+/// Reduce a parameter difference to the smallest equivalent one, given the
+/// surface's periods. Used to unwrap a loop at a seam by accumulating deltas:
+/// unlike snapping a point to its nearest representative, this has no
+/// ambiguity exactly at half a period.
 #[must_use]
-pub fn unwrap_uv(uv: Vec2, reference: Vec2, periods: (Option<f64>, Option<f64>)) -> Vec2 {
-    let mut out = uv;
-    if let Some(period) = periods.0 {
-        out.x += ((reference.x - out.x) / period).round() * period;
-    }
-    if let Some(period) = periods.1 {
-        out.y += ((reference.y - out.y) / period).round() * period;
-    }
-    out
+pub fn wrap_delta(delta: Vec2, periods: (Option<f64>, Option<f64>)) -> Vec2 {
+    let reduce = |value: f64, period: Option<f64>| match period {
+        Some(period) => {
+            let wrapped = value.rem_euclid(period);
+            if wrapped > period * 0.5 {
+                wrapped - period
+            } else {
+                wrapped
+            }
+        }
+        None => value,
+    };
+    Vec2::new(reduce(delta.x, periods.0), reduce(delta.y, periods.1))
 }
 
 /// Convenience: unit normal or zero vector.
@@ -63,19 +69,21 @@ pub fn normal_or_zero<S: Surface + ?Sized>(surface: &S, uv: Vec2) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    use std::f64::consts::{PI, TAU};
 
     #[test]
-    fn unwrap_shifts_by_whole_periods() {
+    fn wrap_delta_removes_whole_periods() {
         let periods = (Some(TAU), None);
-        let reference = Vec2::new(3.0 * PI / 2.0, 0.0);
-        let wrapped = Vec2::new(FRAC_PI_2, 0.0);
-        let unwrapped = unwrap_uv(wrapped, reference, periods);
-        assert!((unwrapped.x - (FRAC_PI_2 + TAU)).abs() < 1e-12);
-        assert!((unwrap_uv(reference, reference, periods) - reference).length() < 1e-12);
+        // A small step across the seam looks like a huge negative jump raw.
+        let delta = wrap_delta(Vec2::new(-TAU + 0.1, 2.0), periods);
+        assert!((delta.x - 0.1).abs() < 1e-12);
+        assert!((delta.y - 2.0).abs() < 1e-12);
+        // Exactly half a period is resolved deterministically.
+        let half = wrap_delta(Vec2::new(-PI, 0.0), periods);
+        assert!((half.x - PI).abs() < 1e-12);
         // No periods: unchanged.
-        let plain = Vec2::new(0.0, 5.0);
-        assert!((unwrap_uv(plain, reference, (None, None)) - plain).length() < 1e-12);
+        let plain = Vec2::new(-7.0, 5.0);
+        assert!((wrap_delta(plain, (None, None)) - plain).length() < 1e-12);
     }
 
     #[test]

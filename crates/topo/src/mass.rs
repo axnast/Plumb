@@ -210,7 +210,8 @@ fn boundary_samples(
     const SEGMENTS: usize = 8;
     let loop_ = brep.loop_(loop_id).ok_or(MassError::DanglingReference)?;
     let mut samples = Vec::new();
-    let mut previous: Option<Vec2> = None;
+    let mut previous_raw: Option<Vec2> = None;
+    let mut previous_uv: Option<Vec2> = None;
     let mut coedge_id = *loop_
         .coedges
         .first()
@@ -230,13 +231,17 @@ fn boundary_samples(
             for &(node, weight) in &GAUSS {
                 let t = t0 + span * (segment as f64 + node);
                 let point = curve.eval(t);
-                let mut uv = surface
+                let raw = surface
                     .invert(point)
                     .unwrap_or_else(|| surface.closest_point(point).0);
-                if let Some(last) = previous {
-                    uv = plumb_geom::unwrap_uv(uv, last, periods);
-                }
-                previous = Some(uv);
+                let uv = match (previous_raw, previous_uv) {
+                    (Some(raw_previous), Some(uv_previous)) => {
+                        uv_previous + plumb_geom::wrap_delta(raw - raw_previous, periods)
+                    }
+                    _ => raw,
+                };
+                previous_raw = Some(raw);
+                previous_uv = Some(uv);
                 let derivative = param_derivative(surface, uv, curve.derivative(t));
                 samples.push(BoundarySample {
                     uv,
