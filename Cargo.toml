@@ -17,7 +17,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
-authors = ["Plumb Contributors"]
+authors = ["axnast"]
 repository = "https://github.com/axnast/Plumb"
 
 [workspace.dependencies]
