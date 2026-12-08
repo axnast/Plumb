@@ -2,11 +2,12 @@
 
 A robust B-rep CAD kernel written in Rust, with a TypeScript/Three.js debugger.
 
-**Status: `v0.3.0` — Phase 3 (topology).**
+**Status: `v0.4.0` — Phase 4 (viewer and I/O).**
 Still not a usable CAD kernel: Phase 1 added the exact predicates every
 topology decision depends on, Phase 2 the curve and surface primitives plus the
-generic marching intersector, and Phase 3 the arena B-rep, validator,
-trim-aware tessellation and analytic mass properties. The walking skeleton
+generic marching intersector, Phase 3 the arena B-rep, validator, trim-aware
+tessellation and analytic mass properties, and Phase 4 wires the viewer and
+exporters to the B-rep pipeline. The walking skeleton
 (Rust → WASM → Three.js → GitHub Pages), tolerance policy, evaluation protocol
 and OpenCascade oracle are unchanged.
 
@@ -24,7 +25,7 @@ and OpenCascade oracle are unchanged.
   primitive, trim-aware tessellation (watertight by construction) and analytic
   mass properties by parameter-space quadrature.
 - `plumb-ops`: a deterministic AABB BVH.
-- `plumb-io`: binary STL export.
+- `plumb-io`: binary STL and Wavefront OBJ export.
 - `plumb-wasm` + `/web`: the box, rendered live, with wireframe, dimensions,
   picking-free inspector stub, and STL download. Falls back to a TypeScript box
   when the WASM bundle has not been built.

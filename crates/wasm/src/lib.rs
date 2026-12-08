@@ -7,8 +7,8 @@
 
 use js_sys::{Float32Array, Uint32Array};
 use plumb_geom::Mesh;
-use plumb_math::Vec3;
-use plumb_topo::primitives::box_mesh as make_box;
+use plumb_math::{Tol, Vec3};
+use plumb_topo::{box_brep, tessellate, validate};
 use wasm_bindgen::prelude::*;
 
 /// Install a panic hook that reports through `console.error`.
@@ -101,11 +101,25 @@ fn checked_size(dx: f64, dy: f64, dz: f64) -> Result<Vec3, JsValue> {
     }
 }
 
-/// A box centred at the origin.
+/// Build, validate and tessellate the box B-rep.
+fn box_tessellation(size: Vec3) -> Result<Mesh, JsValue> {
+    let brep = box_brep(size).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    validate(&brep).map_err(|errors| {
+        let message = errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        JsValue::from_str(&format!("box B-rep is invalid: {message}"))
+    })?;
+    tessellate(&brep, Tol::STANDARD).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// A box centred at the origin, through the validated B-rep pipeline.
 #[wasm_bindgen]
 pub fn box_mesh(dx: f64, dy: f64, dz: f64) -> Result<MeshData, JsValue> {
     let size = checked_size(dx, dy, dz)?;
-    let mesh = make_box(size).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let mesh = box_tessellation(size)?;
     Ok(MeshData::from_mesh(&mesh))
 }
 
@@ -113,6 +127,14 @@ pub fn box_mesh(dx: f64, dy: f64, dz: f64) -> Result<MeshData, JsValue> {
 #[wasm_bindgen]
 pub fn box_stl(dx: f64, dy: f64, dz: f64) -> Result<Vec<u8>, JsValue> {
     let size = checked_size(dx, dy, dz)?;
-    let mesh = make_box(size).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let mesh = box_tessellation(size)?;
     plumb_io::write_stl_binary(&mesh).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// A box as Wavefront OBJ text.
+#[wasm_bindgen]
+pub fn box_obj(dx: f64, dy: f64, dz: f64) -> Result<String, JsValue> {
+    let size = checked_size(dx, dy, dz)?;
+    let mesh = box_tessellation(size)?;
+    Ok(plumb_io::write_obj(&mesh))
 }
