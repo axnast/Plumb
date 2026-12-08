@@ -347,5 +347,9 @@ plane is exactly the convex hull of the pieces on it.
 **Consequences.** Invalid results become explicit errors instead of bad solids.
 The approach handles non-convex planar solids too, but curved faces need curved
 mass and tessellation support, and the quadratic welding passes need spatial
-indexing for large models.
+indexing for large models. Because split points are rounded, a vertex within
+`Tol::len` of a splitting plane is treated as coplanar; the exact predicate
+decides every vertex farther away. Slivers below `Tol::len²` are dropped and a
+depth guard stops pathological trees - both leave the result to the validator,
+never to a silent success.
 

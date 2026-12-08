@@ -192,7 +192,7 @@ fn push_distinct(out: &mut Vec<Vec3>, point: Vec3, tol: Tol) {
     }
 }
 
-fn polygon_area(points: &[Vec3]) -> f64 {
+pub(crate) fn polygon_area(points: &[Vec3]) -> f64 {
     if points.len() < 3 {
         return 0.0;
     }

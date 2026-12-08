@@ -44,10 +44,19 @@ checks):
 | union/intersection of identical 2×3×4 boxes | 24 | exact to 1e-9 |
 | `V(A∪B) + V(A∩B) = V(A) + V(B)` over four box pairs | identity | holds to 1e-9 |
 | `V(A−B) = V(A) − V(A∩B)` over four box pairs | identity | holds to 1e-9 |
+| rotated box ∩ box: BSP vs convex engine | agree | agree to 1e-9 relative |
+| face-touching boxes: intersection | no volume | empty or rejected; union = 16 |
+| thin overlap (1e-4): intersection and union | 4e-4, 16 − 4e-4 | exact to 1e-9 relative |
 
 Every result passes the validator (references, incidence, orientation, Euler
 with components and genus, positive volume), and the tessellated results of the
-convex path are watertight.
+convex path are watertight. The rotated-box case is checked by two independent
+implementations (BSP and the convex hull path) against each other.
+
+A robustness note: split points are rounded, so a vertex within `Tol::len` of a
+splitting plane is classified coplanar instead of by its exact sign. Without
+that, a polygon could be re-split by its own plane indefinitely; the exact
+predicate still decides every vertex farther than the tolerance from the plane.
 
 ## Not done yet
 

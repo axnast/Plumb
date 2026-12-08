@@ -17,7 +17,7 @@ use plumb_geom::{CurveSamples, Line, Plane};
 use plumb_math::{Sign, Tol, Vec3, orient3d};
 use plumb_topo::{Brep, BrepBuilder, EdgeId, FaceId, SurfaceGeom, VertexId, validate};
 
-use crate::boolean::BooleanError;
+use crate::boolean::{BooleanError, polygon_area};
 
 /// Which boolean to perform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,8 +94,13 @@ impl SplitPlane {
         })
     }
 
-    /// Front is the side the normal points to.
-    fn side(&self, point: Vec3) -> Side {
+    /// Front is the side the normal points to. Points within `tol` of the
+    /// plane are coplanar: split points are rounded, so an exact-only test
+    /// would keep re-splitting a polygon by its own plane forever.
+    fn side(&self, point: Vec3, tol: f64) -> Side {
+        if self.distance(point).abs() <= tol {
+            return Side::Coplanar;
+        }
         match orient3d(self.a, self.b, self.c, point) {
             Sign::Negative => Side::Front,
             Sign::Positive => Side::Back,
@@ -118,12 +123,28 @@ struct Node {
 }
 
 impl Node {
-    fn build(&mut self, polygons: Vec<Polygon>) {
+    fn build(&mut self, polygons: Vec<Polygon>, tol: Tol) {
+        self.build_at(polygons, tol, 0);
+    }
+
+    fn build_at(&mut self, polygons: Vec<Polygon>, tol: Tol, depth: u32) {
         if polygons.is_empty() {
             return;
         }
+        // Recursion guard. With the near-plane classification below the tree
+        // stays shallow; if this ever triggers, the dropped polygons make the
+        // result fail validation rather than pass silently.
+        if depth > 200 {
+            return;
+        }
         if self.plane.is_none() {
-            let Some(plane) = SplitPlane::from_polygon(&polygons[0]) else {
+            // Splitting on the largest polygon keeps slivers out of the tree's
+            // upper levels, where they would multiply.
+            let splitter = polygons
+                .iter()
+                .max_by(|a, b| polygon_area(&a.vertices).total_cmp(&polygon_area(&b.vertices)))
+                .expect("non-empty");
+            let Some(plane) = SplitPlane::from_polygon(splitter) else {
                 return;
             };
             self.plane = Some(plane);
@@ -139,6 +160,7 @@ impl Node {
             split_polygon(
                 &polygon,
                 &plane,
+                tol,
                 &mut front_polygons,
                 &mut back_polygons,
                 &mut coplanar_front,
@@ -147,15 +169,20 @@ impl Node {
             self.polygons.extend(coplanar_front);
             self.polygons.extend(coplanar_back);
         }
+        // Slivers carry no area and would only seed ever-deeper near-coplanar
+        // nodes; the tolerated boundary error is far below `tol`.
+        let threshold = tol.len * tol.len;
+        front_polygons.retain(|polygon| polygon_area(&polygon.vertices) > threshold);
+        back_polygons.retain(|polygon| polygon_area(&polygon.vertices) > threshold);
         if !front_polygons.is_empty() {
             self.front
                 .get_or_insert_with(Box::default)
-                .build(front_polygons);
+                .build_at(front_polygons, tol, depth + 1);
         }
         if !back_polygons.is_empty() {
             self.back
                 .get_or_insert_with(Box::default)
-                .build(back_polygons);
+                .build_at(back_polygons, tol, depth + 1);
         }
     }
 
@@ -176,7 +203,7 @@ impl Node {
         std::mem::swap(&mut self.front, &mut self.back);
     }
 
-    fn clip_polygons(&self, polygons: Vec<Polygon>) -> Vec<Polygon> {
+    fn clip_polygons(&self, polygons: Vec<Polygon>, tol: Tol) -> Vec<Polygon> {
         let Some(plane) = self.plane else {
             return polygons;
         };
@@ -188,6 +215,7 @@ impl Node {
             split_polygon(
                 &polygon,
                 &plane,
+                tol,
                 &mut front,
                 &mut back,
                 &mut coplanar_front,
@@ -197,24 +225,24 @@ impl Node {
         front.extend(coplanar_front);
         back.extend(coplanar_back);
         let mut front = match &self.front {
-            Some(node) => node.clip_polygons(front),
+            Some(node) => node.clip_polygons(front, tol),
             None => front,
         };
         let back = match &self.back {
-            Some(node) => node.clip_polygons(back),
+            Some(node) => node.clip_polygons(back, tol),
             None => Vec::new(),
         };
         front.extend(back);
         front
     }
 
-    fn clip_to(&mut self, other: &Node) {
-        self.polygons = other.clip_polygons(std::mem::take(&mut self.polygons));
+    fn clip_to(&mut self, other: &Node, tol: Tol) {
+        self.polygons = other.clip_polygons(std::mem::take(&mut self.polygons), tol);
         if let Some(front) = &mut self.front {
-            front.clip_to(other);
+            front.clip_to(other, tol);
         }
         if let Some(back) = &mut self.back {
-            back.clip_to(other);
+            back.clip_to(other, tol);
         }
     }
 
@@ -233,6 +261,7 @@ impl Node {
 fn split_polygon(
     polygon: &Polygon,
     plane: &SplitPlane,
+    tol: Tol,
     front: &mut Vec<Polygon>,
     back: &mut Vec<Polygon>,
     coplanar_front: &mut Vec<Polygon>,
@@ -241,7 +270,7 @@ fn split_polygon(
     let sides: Vec<Side> = polygon
         .vertices
         .iter()
-        .map(|&vertex| plane.side(vertex))
+        .map(|&vertex| plane.side(vertex, tol.len))
         .collect();
     let has_front = sides.contains(&Side::Front);
     let has_back = sides.contains(&Side::Back);
@@ -280,6 +309,7 @@ fn split_polygon(
                 let denominator = d_current - d_next;
                 if denominator != 0.0 {
                     let point = current.lerp(following, d_current / denominator);
+                    let point = point - plane.normal * plane.distance(point);
                     front_vertices.push(point);
                     back_vertices.push(point);
                 }
@@ -363,36 +393,36 @@ pub fn boolean_solids(a: &Brep, b: &Brep, op: BooleanOp, tol: Tol) -> Result<Bre
     let polygons_a = solid_polygons(a, tol)?;
     let polygons_b = solid_polygons(b, tol)?;
     let mut tree_a = Node::default();
-    tree_a.build(polygons_a);
+    tree_a.build(polygons_a, tol);
     let mut tree_b = Node::default();
-    tree_b.build(polygons_b);
+    tree_b.build(polygons_b, tol);
 
     match op {
         BooleanOp::Union => {
-            tree_a.clip_to(&tree_b);
-            tree_b.clip_to(&tree_a);
+            tree_a.clip_to(&tree_b, tol);
+            tree_b.clip_to(&tree_a, tol);
             tree_b.invert();
-            tree_b.clip_to(&tree_a);
+            tree_b.clip_to(&tree_a, tol);
             tree_b.invert();
-            tree_a.build(tree_b.all_polygons());
+            tree_a.build(tree_b.all_polygons(), tol);
         }
         BooleanOp::Difference => {
             tree_a.invert();
-            tree_a.clip_to(&tree_b);
-            tree_b.clip_to(&tree_a);
+            tree_a.clip_to(&tree_b, tol);
+            tree_b.clip_to(&tree_a, tol);
             tree_b.invert();
-            tree_b.clip_to(&tree_a);
+            tree_b.clip_to(&tree_a, tol);
             tree_b.invert();
-            tree_a.build(tree_b.all_polygons());
+            tree_a.build(tree_b.all_polygons(), tol);
             tree_a.invert();
         }
         BooleanOp::Intersection => {
             tree_a.invert();
-            tree_b.clip_to(&tree_a);
+            tree_b.clip_to(&tree_a, tol);
             tree_b.invert();
-            tree_a.clip_to(&tree_b);
-            tree_b.clip_to(&tree_a);
-            tree_a.build(tree_b.all_polygons());
+            tree_a.clip_to(&tree_b, tol);
+            tree_b.clip_to(&tree_a, tol);
+            tree_a.build(tree_b.all_polygons(), tol);
             tree_a.invert();
         }
     }
@@ -670,6 +700,60 @@ mod tests {
         );
         assert!((union - 24.0).abs() < 1e-9, "{union}");
         assert!((intersection - 24.0).abs() < 1e-9, "{intersection}");
+    }
+
+    fn rotated_box(size: Vec3, center: Vec3, angle: f64) -> Brep {
+        let axis = Vec3::new(0.3, 0.5, 0.8).normalized().expect("axis");
+        let rotation = plumb_math::Quat::from_axis_angle(axis, angle);
+        box_brep(size)
+            .expect("valid box")
+            .transformed(plumb_math::Transform::from_parts(rotation, center, 1.0))
+    }
+
+    #[test]
+    fn bsp_and_convex_engines_agree_on_rotated_boxes() {
+        let a = boxed(Vec3::new(3.0, 2.0, 2.5), Vec3::ZERO);
+        let b = rotated_box(Vec3::splat(2.0), Vec3::new(0.7, 0.3, 0.2), 0.6);
+        let bsp =
+            volume(&boolean_solids(&a, &b, BooleanOp::Intersection, Tol::STANDARD).expect("bsp"));
+        let convex =
+            volume(&crate::boolean::intersect_solids(&a, &b, Tol::STANDARD).expect("convex"));
+        assert!(convex > 0.0);
+        assert!((bsp - convex).abs() / convex < 1e-9, "{bsp} vs {convex}");
+    }
+
+    #[test]
+    fn face_touching_boxes_never_produce_a_volume() {
+        let a = boxed(Vec3::splat(2.0), Vec3::ZERO);
+        let b = boxed(Vec3::splat(2.0), Vec3::new(2.0, 0.0, 0.0));
+        // The intersection is a zero-volume square: it must be empty or rejected.
+        match boolean_solids(&a, &b, BooleanOp::Intersection, Tol::STANDARD) {
+            Err(_) => {}
+            Ok(result) => {
+                let mass = mass_properties(&result).expect("mass");
+                assert!(mass.volume.abs() < 1e-12, "{}", mass.volume);
+            }
+        }
+        let union =
+            volume(&boolean_solids(&a, &b, BooleanOp::Union, Tol::STANDARD).expect("union"));
+        assert!((union - 16.0).abs() < 1e-9, "{union}");
+    }
+
+    #[test]
+    fn thin_overlap_keeps_the_identity() {
+        let a = boxed(Vec3::splat(2.0), Vec3::ZERO);
+        let b = boxed(Vec3::splat(2.0), Vec3::new(2.0 - 1e-4, 0.0, 0.0)); // numeric-const: thin-overlap test offset
+        let intersection = volume(
+            &boolean_solids(&a, &b, BooleanOp::Intersection, Tol::STANDARD).expect("intersection"),
+        );
+        let expected = 2.0 * 2.0 * 1e-4;
+        assert!(
+            (intersection - expected).abs() / expected < 1e-9,
+            "{intersection}"
+        );
+        let union =
+            volume(&boolean_solids(&a, &b, BooleanOp::Union, Tol::STANDARD).expect("union"));
+        assert!((union - (16.0 - expected)).abs() < 1e-9, "{union}");
     }
 
     #[test]

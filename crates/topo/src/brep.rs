@@ -163,6 +163,76 @@ impl Brep {
     pub fn coedge_edge(&self, id: CoedgeId) -> Option<&Edge> {
         self.coedge(id).and_then(|coedge| self.edge(coedge.edge))
     }
+
+    /// A copy with every geometric entity moved by a rigid transform.
+    ///
+    /// Topology, indices, senses and tolerances are unchanged; only points,
+    /// curve and surface frames move. Radii are preserved (the transform is
+    /// rigid: rotation and translation).
+    #[must_use]
+    pub fn transformed(&self, transform: plumb_math::Transform) -> Self {
+        let mut result = self.clone();
+        for vertex in &mut result.vertices {
+            vertex.point = transform.apply_point(vertex.point);
+        }
+        for curve in &mut result.curves {
+            *curve = match *curve {
+                CurveGeom::Line(line) => CurveGeom::Line(plumb_geom::Line {
+                    origin: transform.apply_point(line.origin),
+                    direction: transform.apply_vector(line.direction),
+                }),
+                CurveGeom::Circle(circle) => CurveGeom::Circle(plumb_geom::Circle {
+                    center: transform.apply_point(circle.center),
+                    u_axis: transform.apply_vector(circle.u_axis),
+                    v_axis: transform.apply_vector(circle.v_axis),
+                    radius: circle.radius,
+                }),
+                CurveGeom::Ellipse(ellipse) => CurveGeom::Ellipse(plumb_geom::Ellipse {
+                    center: transform.apply_point(ellipse.center),
+                    u_axis: transform.apply_vector(ellipse.u_axis),
+                    v_axis: transform.apply_vector(ellipse.v_axis),
+                    a: ellipse.a,
+                    b: ellipse.b,
+                }),
+            };
+        }
+        for surface in &mut result.surfaces {
+            *surface = match *surface {
+                SurfaceGeom::Plane(plane) => SurfaceGeom::Plane(plumb_geom::Plane {
+                    origin: transform.apply_point(plane.origin),
+                    u_axis: transform.apply_vector(plane.u_axis),
+                    v_axis: transform.apply_vector(plane.v_axis),
+                }),
+                SurfaceGeom::Cylinder(cylinder) => SurfaceGeom::Cylinder(plumb_geom::Cylinder {
+                    origin: transform.apply_point(cylinder.origin),
+                    axis: transform.apply_vector(cylinder.axis),
+                    radius: cylinder.radius,
+                    e1: transform.apply_vector(cylinder.e1),
+                    e2: transform.apply_vector(cylinder.e2),
+                }),
+                SurfaceGeom::Cone(cone) => SurfaceGeom::Cone(plumb_geom::Cone {
+                    apex: transform.apply_point(cone.apex),
+                    axis: transform.apply_vector(cone.axis),
+                    half_angle: cone.half_angle,
+                    e1: transform.apply_vector(cone.e1),
+                    e2: transform.apply_vector(cone.e2),
+                }),
+                SurfaceGeom::Sphere(sphere) => SurfaceGeom::Sphere(plumb_geom::Sphere {
+                    center: transform.apply_point(sphere.center),
+                    radius: sphere.radius,
+                }),
+                SurfaceGeom::Torus(torus) => SurfaceGeom::Torus(plumb_geom::Torus {
+                    center: transform.apply_point(torus.center),
+                    axis: transform.apply_vector(torus.axis),
+                    major: torus.major,
+                    minor: torus.minor,
+                    e1: transform.apply_vector(torus.e1),
+                    e2: transform.apply_vector(torus.e2),
+                }),
+            };
+        }
+        result
+    }
 }
 
 /// Appends entities to a [`Brep`] and links their references.
