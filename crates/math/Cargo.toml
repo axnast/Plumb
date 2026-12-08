@@ -21,3 +21,5 @@ serde = { version = "1", features = ["derive"], default-features = false, option
 
 [dev-dependencies]
 proptest.workspace = true
+num-bigint = "0.4"
+num-traits = "0.2"

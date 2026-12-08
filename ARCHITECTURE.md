@@ -82,6 +82,11 @@ Two layers, never mixed:
    whether input is degenerate, whether a point is "on" an entity, and how
    output is merged. It is passed explicitly as `&Tol`; there are no globals.
 
+The exact layer lives in `crates/math/src/predicates.rs`: a floating-point
+filter with a permanent bound, falling back to zero-eliminated expansions
+(error-free transformations). The `*_detailed` variants expose whether the
+fallback ran; the fallback rate is evaluated against the pre-registered gate.
+
 Parameter-space tolerances are derived from the 3D tolerance through the
 surface Jacobian. No module may invent its own epsilon.
 

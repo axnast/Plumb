@@ -24,6 +24,12 @@ jobs:
         run: cargo test --workspace --all-features --release
       - name: Ignored long-running tests
         run: cargo test --workspace --all-features --release -- --ignored
+      - name: Phase 1 predicate gate
+        run: >-
+          cargo run -p plumb-math --release --example predicate_gate --
+          --cases 10000000 --date "$(date +%F)" --git-sha "$GITHUB_SHA"
+          --json "eval/results/$(date +%F)-$GITHUB_SHA.json"
+          --markdown "eval/results/$(date +%F)-$GITHUB_SHA.md"
 
   oracle:
     name: OpenCascade differential

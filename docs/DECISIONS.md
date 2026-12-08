@@ -251,3 +251,27 @@ validator.
 
 **Consequences.** Lower contribution friction; provenance is recorded in commit
 trailers.
+
+---
+
+## ADR-0018 — Predicates: floating filter plus error-free expansion fallback
+
+**Status:** accepted (2026-12-08), Phase 1.
+
+**Context.** Adaptive-precision predicates are the foundation of every topology
+decision. They must not allocate or use a tolerance on the common path, and the
+fallback must be exact for the kernel's supported coordinate range.
+
+**Decision.** Each predicate computes its determinant and a permanent bound in
+`f64`. If `|det| > safety · permanent`, the sign is taken directly; otherwise
+the same determinant is evaluated exactly with Shewchuk-style error-free
+transformations (`two_sum`, `two_diff`, `two_product`, zero-eliminated
+expansions). The filter safety factors are deliberately conservative and are not
+geometric tolerances. `*_detailed` returns a `PredicateResult` with an `exact`
+flag so the evaluation protocol can measure the fallback rate. An independent
+BigInt oracle validates every predicate in tests and in the Phase 1 gate.
+
+**Consequences.** Common-path predicates are allocation-free and fast; the exact
+path is slower but rare. Exactness relies on the supported range `1e-3 … 1e7 mm`
+guaranteeing no intermediate overflow or underflow; inputs outside it are a
+caller bug. The oracle is test-only and never shipped.

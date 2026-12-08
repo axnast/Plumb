@@ -2,15 +2,18 @@
 
 A robust B-rep CAD kernel written in Rust, with a TypeScript/Three.js debugger.
 
-**Status: `v0.0.1` — Phase 0 (setup + walking skeleton).**
-Not a usable CAD kernel yet. This tag proves the whole pipeline: Rust → WASM →
-Three.js → GitHub Pages, plus the tolerance policy, evaluation protocol and
-OpenCascade oracle that every later phase is measured against.
+**Status: `v0.1.0` — Phase 1 (exact predicates).**
+Still not a usable CAD kernel: Phase 1 adds the exact orientation and
+in-circle/in-sphere predicates that every later topology decision depends on.
+The walking skeleton (Rust → WASM → Three.js → GitHub Pages), tolerance policy,
+evaluation protocol and OpenCascade oracle are unchanged.
 
 ## What works today
 
-- `plumb-math`: `Vec2/3/4`, `Mat3/4`, `Quat`, `Transform`, `Aabb`, and the frozen
-  tolerance policy (`plumb_math::tol`).
+- `plumb-math`: `Vec2/3/4`, `Mat3/4`, `Quat`, `Transform`, `Aabb`, the frozen
+  tolerance policy (`plumb_math::tol`), and filtered exact predicates
+  (`orient2d`, `orient3d`, `incircle`, `insphere`) with an error-free expansion
+  fallback. They take no tolerance and return an exact `Sign`.
 - `plumb-geom`: `Curve`/`Surface` traits, `Line`, `Plane`, and the `Mesh`
   exchange format with watertightness validation.
 - `plumb-topo`: the box primitive, flat-shaded and watertight.
@@ -28,7 +31,16 @@ OpenCascade oracle that every later phase is measured against.
 
 ```sh
 cargo test --workspace --all-features
-cargo run -p xtask -- ci
+cargo xtask ci
+```
+
+Phase 1 predicate gate (10 million cases against the BigInt oracle):
+
+```sh
+cargo run -p plumb-math --release --example predicate_gate -- \
+  --cases 10000000 --date YYYY-MM-DD --git-sha <sha> \
+  --json eval/results/YYYY-MM-DD-<sha>.json \
+  --markdown eval/results/YYYY-MM-DD-<sha>.md
 ```
 
 Viewer:
@@ -58,7 +70,7 @@ python oracle/ocp_oracle.py --self-test
 
 | Path | Purpose |
 |---|---|
-| `crates/math` | linear algebra, tolerance policy, (Phase 1) exact predicates |
+| `crates/math` | linear algebra, tolerance policy, exact predicates |
 | `crates/geom` | curves, surfaces, intersections, meshes |
 | `crates/topo` | B-rep, validator, primitives, tessellation, mass properties |
 | `crates/ops` | BVH, booleans, chamfers, fillets |

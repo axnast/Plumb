@@ -144,6 +144,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "num-bigint"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-integer"
+version = "0.1.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -166,7 +185,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "plumb-geom"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "plumb-math",
  "proptest",
@@ -175,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "plumb-io"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "plumb-geom",
  "plumb-math",
@@ -185,15 +204,17 @@ dependencies = [
 
 [[package]]
 name = "plumb-math"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
+ "num-bigint",
+ "num-traits",
  "proptest",
  "serde",
 ]
 
 [[package]]
 name = "plumb-ops"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "plumb-geom",
  "plumb-math",
@@ -203,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "plumb-sketch"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "plumb-geom",
  "plumb-math",
@@ -212,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "plumb-test-support"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "plumb-math",
  "proptest",
@@ -220,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "plumb-topo"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "plumb-geom",
  "plumb-math",
@@ -230,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "plumb-wasm"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",
@@ -548,7 +569,7 @@ checksum = "f17a85883d4e6d00e8a97c586de764dabcc06133f7f1d55dce5cdc070ad7fe59"
 
 [[package]]
 name = "xtask"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "zerocopy"

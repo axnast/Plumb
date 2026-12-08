@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -21,12 +21,12 @@ authors = ["Plumb Contributors"]
 repository = "https://github.com/axnast/Plumb"
 
 [workspace.dependencies]
-plumb-math = { path = "crates/math", version = "0.0.1" }
-plumb-geom = { path = "crates/geom", version = "0.0.1" }
-plumb-topo = { path = "crates/topo", version = "0.0.1" }
-plumb-ops = { path = "crates/ops", version = "0.0.1" }
-plumb-sketch = { path = "crates/sketch", version = "0.0.1" }
-plumb-io = { path = "crates/io", version = "0.0.1" }
+plumb-math = { path = "crates/math", version = "0.1.0" }
+plumb-geom = { path = "crates/geom", version = "0.1.0" }
+plumb-topo = { path = "crates/topo", version = "0.1.0" }
+plumb-ops = { path = "crates/ops", version = "0.1.0" }
+plumb-sketch = { path = "crates/sketch", version = "0.1.0" }
+plumb-io = { path = "crates/io", version = "0.1.0" }
 proptest = "1.6"
 thiserror = "2"
 
