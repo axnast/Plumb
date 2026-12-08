@@ -323,3 +323,26 @@ the rule order.
 special-case kernels per surface type. Accuracy depends on the boundary
 sampling (adaptive to `TOL_LEN/10` in parameter space) and the rule order. Faces
 with holes are not integrated yet.
+
+---
+
+## ADR-0021 — Booleans split, classify, stitch and validate; no shortcut merges
+
+**Status:** accepted (2026-12-08), Phase 5.
+
+**Context.** Booleans are where a CAD kernel usually loses robustness: floating
+point intersections produce gaps and T-junctions, and naive merging produces
+invalid solids.
+
+**Decision.** Every boolean produces candidate boundary pieces (clipped face
+polygons), rebuilds topology through the welded builder, and returns only what
+the validator accepts. Side tests use the exact predicates; only intersection
+points are computed in floating point, and they are merged within `Tol::len`.
+The first implementation covers the intersection of convex planar solids,
+which has an exact structural shortcut: the boundary on each plane is the
+convex hull of the pieces on it.
+
+**Consequences.** Invalid results become explicit errors instead of bad solids.
+The general case (union, difference, non-convex, curved) needs the full
+arrangement and classification pipeline, which extends the same skeleton.
+

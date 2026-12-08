@@ -1,10 +1,12 @@
 //! Plumb operations: BVH, booleans, chamfers, fillets and healing.
 //!
-//! At `v0.0.1` this crate contains the AABB tree. Phase 5 adds the boolean
-//! pipeline; Phase 6 adds chamfers and fillets.
+//! Phase 5 starts the boolean pipeline with [`boolean::intersect_solids`] for
+//! convex planar solids; Phase 6 adds chamfers and fillets.
 
 #![forbid(unsafe_code)]
 
+pub mod boolean;
 pub mod bvh;
 
+pub use boolean::{BooleanError, intersect_solids};
 pub use bvh::Bvh;
