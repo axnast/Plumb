@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use plumb_geom::{Circle, Cylinder, Line, Mesh, Plane};
+use plumb_geom::{Circle, Cone, Curve, Cylinder, Line, Mesh, Plane};
 use plumb_math::{TOL_LEN, Vec3};
 
 use crate::TopoError;
@@ -148,6 +148,90 @@ pub fn cylinder_brep(radius: f64, height: f64) -> Result<Brep, TopoError> {
     let top_loop = builder.add_loop(&[(top_edge, true)]);
 
     let lateral_surface = builder.add_surface(SurfaceGeom::Cylinder(cylinder));
+    let bottom_surface = builder.add_surface(SurfaceGeom::Plane(
+        Plane::from_normal(Vec3::ZERO, -Vec3::Z).ok_or(TopoError::DegenerateSurface)?,
+    ));
+    let top_surface = builder.add_surface(SurfaceGeom::Plane(
+        Plane::from_normal(Vec3::new(0.0, 0.0, height), Vec3::Z)
+            .ok_or(TopoError::DegenerateSurface)?,
+    ));
+    let lateral = builder.add_face(lateral_surface, true, &[lateral_loop], TOL_LEN);
+    let bottom = builder.add_face(bottom_surface, true, &[bottom_loop], TOL_LEN);
+    let top = builder.add_face(top_surface, true, &[top_loop], TOL_LEN);
+    builder.add_shell(&[lateral, bottom, top], true);
+    builder.finish()
+}
+/// A closed, outward-oriented truncated cone (frustum) around the z-axis,
+/// from `z = 0` (radius `r1`) to `z = height` (radius `r2`).
+///
+/// The topology matches the cylinder: two seam vertices, two circular edges
+/// shared with the caps, and a seam edge used twice by the lateral loop. When
+/// `r1 == r2` it is a cylinder and the cylinder primitive is returned.
+pub fn cone_brep(r1: f64, r2: f64, height: f64) -> Result<Brep, TopoError> {
+    check_dimension("bottom radius", r1)?;
+    check_dimension("top radius", r2)?;
+    check_dimension("height", height)?;
+    if r1 == r2 {
+        return cylinder_brep(r1, height);
+    }
+    // v measures from the apex along a generatrix, so radius = v cos(h) and
+    // the axial distance is v sin(h); h is measured from the radial plane.
+    let half_angle = (height / (r1 - r2).abs()).atan();
+    let (sin_h, cos_h) = half_angle.sin_cos();
+    let small = r1.min(r2);
+    let v_small = small / cos_h;
+    // The axis points from the small circle to the large one, so v grows with
+    // the radius and the (u, v) rectangle is traversed counter-clockwise.
+    let axis = if r1 < r2 { Vec3::Z } else { -Vec3::Z };
+
+    let bottom_circle = Circle::new(Vec3::ZERO, Vec3::Z, r1).ok_or(TopoError::DegenerateEdge)?;
+    let top_circle =
+        Circle::new(Vec3::new(0.0, 0.0, height), Vec3::Z, r2).ok_or(TopoError::DegenerateEdge)?;
+    let bottom_point = bottom_circle.eval(0.0);
+    let top_point = top_circle.eval(0.0);
+    let small_point = if r1 < r2 { bottom_point } else { top_point };
+    let apex = Vec3::new(0.0, 0.0, small_point.z) - axis * (v_small * sin_h);
+    let cone = Cone::new(apex, axis, half_angle).ok_or(TopoError::DegenerateSurface)?;
+
+    let mut builder = BrepBuilder::new();
+    let bottom_vertex = builder.add_vertex(bottom_point, TOL_LEN);
+    let top_vertex = builder.add_vertex(top_point, TOL_LEN);
+    let bottom_curve = builder.add_curve(CurveGeom::Circle(bottom_circle));
+    let top_curve = builder.add_curve(CurveGeom::Circle(top_circle));
+    let seam_curve = builder.add_curve(CurveGeom::Line(
+        Line::new(bottom_point, top_point - bottom_point).ok_or(TopoError::DegenerateEdge)?,
+    ));
+    let turn = std::f64::consts::TAU;
+    let slant = bottom_point.distance(top_point);
+    let bottom_edge = builder.add_edge(
+        bottom_curve,
+        bottom_vertex,
+        bottom_vertex,
+        0.0,
+        turn,
+        TOL_LEN,
+    );
+    let top_edge = builder.add_edge(top_curve, top_vertex, top_vertex, 0.0, turn, TOL_LEN);
+    let seam_edge = builder.add_edge(seam_curve, bottom_vertex, top_vertex, 0.0, slant, TOL_LEN);
+
+    // `sense` is the direction in which the circle's parameter agrees with the
+    // cone's u: counter-clockwise around +z for axis +z, clockwise for axis -z.
+    let sense = r1 < r2;
+    let (small_edge, large_edge) = if r1 < r2 {
+        (bottom_edge, top_edge)
+    } else {
+        (top_edge, bottom_edge)
+    };
+    let lateral_loop = builder.add_loop(&[
+        (small_edge, sense),
+        (seam_edge, sense),
+        (large_edge, !sense),
+        (seam_edge, !sense),
+    ]);
+    let bottom_loop = builder.add_loop(&[(bottom_edge, false)]);
+    let top_loop = builder.add_loop(&[(top_edge, true)]);
+
+    let lateral_surface = builder.add_surface(SurfaceGeom::Cone(cone));
     let bottom_surface = builder.add_surface(SurfaceGeom::Plane(
         Plane::from_normal(Vec3::ZERO, -Vec3::Z).ok_or(TopoError::DegenerateSurface)?,
     ));
@@ -334,7 +418,7 @@ mod cylinder_tests {
     #[test]
     fn cylinder_brep_tessellates_watertight() {
         let brep = cylinder_brep(2.0, 5.0).unwrap();
-        let tol = plumb_math::Tol::new(1e-3, plumb_math::TOL_ANG); // numeric-const: coarse tolerance keeps the test fast
+        let tol = plumb_math::Tol::new(1e-4, plumb_math::TOL_ANG); // numeric-const: coarse tolerance keeps the test fast
         let mesh = crate::tessellate::tessellate(&brep, tol).unwrap();
         assert!(
             mesh.is_watertight(),
@@ -355,5 +439,55 @@ mod cylinder_tests {
     fn cylinder_brep_rejects_bad_dimensions() {
         assert!(cylinder_brep(0.0, 1.0).is_err());
         assert!(cylinder_brep(1.0, f64::NAN).is_err());
+    }
+}
+
+#[cfg(test)]
+mod cone_tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    fn frustum(r1: f64, r2: f64, height: f64) -> (f64, f64) {
+        let brep = cone_brep(r1, r2, height).unwrap();
+        let validation = crate::validate::validate(&brep).unwrap();
+        let volume = PI * height / 3.0 * (r1 * r1 + r1 * r2 + r2 * r2);
+        let slant = (height * height + (r1 - r2) * (r1 - r2)).sqrt();
+        let area = PI * (r1 + r2) * slant + PI * r1 * r1 + PI * r2 * r2;
+        assert!(
+            (validation.mass.volume - volume).abs() / volume < 1e-12,
+            "{} vs {volume}",
+            validation.mass.volume
+        );
+        assert!(
+            (validation.mass.area - area).abs() / area < 1e-12,
+            "{} vs {area}",
+            validation.mass.area
+        );
+        assert_eq!(brep.faces.len(), 3);
+        (volume, area)
+    }
+
+    #[test]
+    fn widening_frustum_validates_with_exact_mass() {
+        frustum(1.0, 2.0, 3.0);
+    }
+
+    #[test]
+    fn narrowing_frustum_validates_with_exact_mass() {
+        frustum(2.5, 0.7, 4.0);
+    }
+
+    #[test]
+    fn equal_radii_is_a_cylinder() {
+        let brep = cone_brep(1.5, 1.5, 2.0).unwrap();
+        assert_eq!(brep.faces.len(), 3);
+        crate::validate::validate(&brep).unwrap();
+    }
+
+    #[test]
+    fn frustum_rejects_bad_dimensions() {
+        assert!(cone_brep(0.0, 1.0, 1.0).is_err());
+        assert!(cone_brep(1.0, f64::NAN, 1.0).is_err());
+        assert!(cone_brep(1.0, 1.0, -1.0).is_err());
     }
 }
