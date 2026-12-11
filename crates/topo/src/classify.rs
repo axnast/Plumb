@@ -114,50 +114,99 @@ pub fn locate_point(brep: &Brep, point: Vec3, tol: Tol) -> Result<PointLocation,
         return Err(LocateError::Ambiguous);
     }
 
-    let mesh = tessellate(brep, tessellation_tolerance(brep, tol))
-        .map_err(|_| LocateError::Tessellation)?;
-    if mesh_touches(&mesh, point, tol) {
-        return Ok(PointLocation::OnBoundary);
+    PreparedSolid::new(brep, tol)?.locate(point)
+}
+
+/// A curved solid prepared for repeated classification: its tessellation is
+/// built once and reused for every tested point.
+#[derive(Debug)]
+pub struct PreparedSolid {
+    mesh: Mesh,
+    tol: Tol,
+}
+
+impl PreparedSolid {
+    /// Tessellate `brep` for classification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocateError::Tessellation`] when the solid cannot be
+    /// tessellated.
+    pub fn new(brep: &Brep, tol: Tol) -> Result<Self, LocateError> {
+        let mesh = tessellate(brep, tessellation_tolerance(brep, tol))
+            .map_err(|_| LocateError::Tessellation)?;
+        Ok(Self { mesh, tol })
     }
-    for direction in DIRECTIONS {
-        let mut crossings = 0_usize;
-        let mut ambiguous = false;
-        for triangle in mesh_triangles(&mesh) {
-            match triangle_ray(triangle, point, direction, tol) {
-                TriangleHit::Crossing => crossings += 1,
-                TriangleHit::Boundary => {
-                    ambiguous = true;
-                    break;
+
+    /// Locate `point` against the prepared solid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocateError::Ambiguous`] when every ray direction grazes the
+    /// boundary.
+    pub fn locate(&self, point: Vec3) -> Result<PointLocation, LocateError> {
+        let tol = self.tol;
+        if mesh_touches(&self.mesh, point, tol) {
+            return Ok(PointLocation::OnBoundary);
+        }
+        for direction in DIRECTIONS {
+            let mut crossings = 0_usize;
+            let mut ambiguous = false;
+            for triangle in mesh_triangles(&self.mesh) {
+                match triangle_ray(triangle, point, direction, tol) {
+                    TriangleHit::Crossing => crossings += 1,
+                    TriangleHit::Boundary => {
+                        ambiguous = true;
+                        break;
+                    }
+                    TriangleHit::Miss => {}
                 }
-                TriangleHit::Miss => {}
+            }
+            if !ambiguous {
+                return Ok(if crossings % 2 == 1 {
+                    PointLocation::Inside
+                } else {
+                    PointLocation::Outside
+                });
             }
         }
-        if !ambiguous {
-            return Ok(if crossings % 2 == 1 {
-                PointLocation::Inside
-            } else {
-                PointLocation::Outside
-            });
-        }
+        Err(LocateError::Ambiguous)
     }
-    Err(LocateError::Ambiguous)
 }
 
 /// Classification does not need the model tolerance: a mesh error relative to
 /// the solid's size keeps the tessellation small while the parity test stays
 /// far from the boundary.
 fn tessellation_tolerance(brep: &Brep, tol: Tol) -> Tol {
-    let mut min = Vec3::ZERO;
-    let mut max = Vec3::ZERO;
-    if let Some(first) = brep.vertices.first() {
-        min = first.point;
-        max = first.point;
-        for vertex in &brep.vertices {
-            min = min.min(vertex.point);
-            max = max.max(vertex.point);
+    // Bounds from vertices plus curve/surface bounds: a torus has a single
+    // vertex, so vertices alone would give a zero diagonal and tessellate at
+    // model tolerance (effectively forever).
+    let mut bounds: Option<plumb_math::Aabb> = None;
+    let include = |bounds: &mut Option<plumb_math::Aabb>, point: Vec3| match bounds {
+        Some(existing) => {
+            existing.min = existing.min.min(point);
+            existing.max = existing.max.max(point);
+        }
+        None => {
+            *bounds = Some(plumb_math::Aabb::new(point, point));
+        }
+    };
+    for vertex in &brep.vertices {
+        include(&mut bounds, vertex.point);
+    }
+    for curve in &brep.curves {
+        if let Some(bb) = curve.bounds() {
+            include(&mut bounds, bb.min);
+            include(&mut bounds, bb.max);
         }
     }
-    let diagonal = max.distance(min);
+    for surface in &brep.surfaces {
+        if let Some(bb) = surface.bounds() {
+            include(&mut bounds, bb.min);
+            include(&mut bounds, bb.max);
+        }
+    }
+    let diagonal = bounds.map_or(0.0, |bb| bb.min.distance(bb.max));
     Tol::new(tol.len.max(diagonal * 1e-4), TOL_ANG) // numeric-const: relative mesh tolerance
 }
 

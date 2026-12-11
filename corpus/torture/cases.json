@@ -1,209 +1,12606 @@
 [
-  {
-    "id": "C2/coplanar-01",
-    "tags": ["coplanar"],
-    "notes": "Two 10 mm cubes overlap by half a face; coincident faces must merge exactly.",
-    "request": {
-      "op": "props",
-      "a": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "b": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
-            "transform": {"translation": [5, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "boolean": "union"
+ {
+  "id": "C2/coplanar-01",
+  "tags": [
+   "coplanar"
+  ],
+  "notes": "Two 10 mm cubes overlap by half a face; coincident faces must merge exactly.",
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 10,
+     "dy": 10,
+     "dz": 10
     },
-    "expected": {"volume": 1500.0, "valid": true, "solids": 1}
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10,
+     "dy": 10,
+     "dz": 10
+    },
+    "transform": {
+     "translation": [
+      5,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
   },
-  {
-    "id": "C2/coplanar-02",
-    "tags": ["coplanar"],
-    "notes": "Same pair, subtraction: the shared half must be removed without slivers.",
-    "request": {
-      "op": "props",
-      "a": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "b": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
-            "transform": {"translation": [5, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "boolean": "subtract"
-    },
-    "expected": {"volume": 500.0, "valid": true, "solids": 1}
-  },
-  {
-    "id": "C2/vertex-vertex-01",
-    "tags": ["vertex-vertex"],
-    "notes": "Cubes touching at exactly one corner; no shared edge, no overlap.",
-    "request": {
-      "op": "props",
-      "a": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "b": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
-            "transform": {"translation": [10, 10, 10], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "boolean": "union"
-    },
-    "expected": {"volume": 2000.0, "valid": true, "solids": 2}
-  },
-  {
-    "id": "C2/tangent-01",
-    "tags": ["tangent"],
-    "notes": "Spheres tangent at one point; the intersection must be empty, not a degenerate face.",
-    "request": {
-      "op": "props",
-      "a": {"type": "sphere", "params": {"r": 5},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "b": {"type": "sphere", "params": {"r": 5},
-            "transform": {"translation": [10, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "boolean": "intersect"
-    },
-    "expected": {"volume": 0.0, "valid": true}
-  },
-  {
-    "id": "C2/tangent-02",
-    "tags": ["tangent"],
-    "notes": "Tangent spheres, union: volume is the sum of the two spheres.",
-    "request": {
-      "op": "props",
-      "a": {"type": "sphere", "params": {"r": 5},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "b": {"type": "sphere", "params": {"r": 5},
-            "transform": {"translation": [10, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "boolean": "union"
-    },
-    "expected": {"volume": 1047.1975511965976, "valid": true, "solids": 2}
-  },
-  {
-    "id": "C2/coaxial-01",
-    "tags": ["coaxial"],
-    "notes": "Coaxial cylinders: outer 5 mm radius minus inner 3 mm radius.",
-    "request": {
-      "op": "props",
-      "a": {"type": "cylinder", "params": {"r": 5, "h": 10},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "b": {"type": "cylinder", "params": {"r": 3, "h": 10},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "boolean": "subtract"
-    },
-    "expected": {"volume": 502.6548245743669, "valid": true, "solids": 1}
-  },
-  {
-    "id": "C2/thin-wall-01",
-    "tags": ["thin-wall"],
-    "notes": "5 um wall on a 100 mm box, five times the linear tolerance.",
-    "request": {
-      "op": "props",
-      "a": {"type": "box", "params": {"dx": 100, "dy": 100, "dz": 10},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "b": {"type": "box", "params": {"dx": 99.99, "dy": 99.99, "dz": 10},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "boolean": "subtract"
-    },
-    "expected": {"volume": 19.999, "valid": true, "solids": 1}
-  },
-  {
-    "id": "C2/near-coincident-01",
-    "tags": ["near-coincident"],
-    "notes": "Faces separated by 1e-7 mm, below TOL_LEN; must weld into one solid.",
-    "request": {
-      "op": "props",
-      "a": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "b": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
-            "transform": {"translation": [10.0000001, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "boolean": "union"
-    },
-    "expected": {"volume": 2000.0, "valid": true, "solids": 1}
-  },
-  {
-    "id": "C2/near-coincident-02",
-    "tags": ["near-coincident"],
-    "notes": "Faces separated by 1e-5 mm, at TOL_LEN_MAX; must stay two solids.",
-    "request": {
-      "op": "props",
-      "a": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "b": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
-            "transform": {"translation": [10.00001, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "boolean": "union"
-    },
-    "expected": {"volume": 2000.0, "valid": true, "solids": 2}
-  },
-  {
-    "id": "C2/nested-01",
-    "tags": ["nested"],
-    "notes": "Sphere strictly inside a box; subtraction leaves a spherical void.",
-    "request": {
-      "op": "props",
-      "a": {"type": "box", "params": {"dx": 20, "dy": 20, "dz": 20},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "b": {"type": "sphere", "params": {"r": 5},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "boolean": "subtract"
-    },
-    "expected": {"volume": 7476.401224401701, "valid": true, "solids": 1}
-  },
-  {
-    "id": "C2/disjoint-01",
-    "tags": ["disjoint"],
-    "notes": "Two far-apart cubes; intersection is empty but must validate.",
-    "request": {
-      "op": "props",
-      "a": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "b": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
-            "transform": {"translation": [100, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "boolean": "intersect"
-    },
-    "expected": {"volume": 0.0, "valid": true}
-  },
-  {
-    "id": "C2/identical-01",
-    "tags": ["identical"],
-    "notes": "A solid minus itself; the result must be empty and valid.",
-    "request": {
-      "op": "props",
-      "a": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "b": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 10},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "boolean": "subtract"
-    },
-    "expected": {"volume": 0.0, "valid": true, "solids": 0}
-  },
-  {
-    "id": "C2/sliver-01",
-    "tags": ["sliver"],
-    "notes": "100 x 100 x 1e-4 mm box; long thin faces, volume preserved exactly.",
-    "request": {
-      "op": "props",
-      "a": {"type": "box", "params": {"dx": 100, "dy": 100, "dz": 0.0001},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "b": null,
-      "boolean": null
-    },
-    "expected": {"volume": 1.0, "valid": true, "solids": 1}
-  },
-  {
-    "id": "C2/must-reject-01",
-    "tags": ["must-reject"],
-    "notes": "Coordinate span of 1e9 mm is outside the supported range.",
-    "request": {
-      "op": "props",
-      "a": {"type": "box", "params": {"dx": 1000000000, "dy": 10, "dz": 10},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "b": null,
-      "boolean": null
-    },
-    "expected": {"error": "OutOfRange"}
-  },
-  {
-    "id": "C2/must-reject-02",
-    "tags": ["must-reject"],
-    "notes": "Zero-thickness box is degenerate and must be rejected.",
-    "request": {
-      "op": "props",
-      "a": {"type": "box", "params": {"dx": 10, "dy": 10, "dz": 0},
-            "transform": {"translation": [0, 0, 0], "axis": [0, 0, 1], "angle": 0.0, "scale": 1.0}},
-      "b": null,
-      "boolean": null
-    },
-    "expected": {"error": "Degenerate"}
+  "expected": {
+   "volume": 1500.0,
+   "valid": true,
+   "solids": 1
   }
+ },
+ {
+  "id": "C2/coplanar-02",
+  "tags": [
+   "coplanar"
+  ],
+  "notes": "Same pair, subtraction: the shared half must be removed without slivers.",
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 10,
+     "dy": 10,
+     "dz": 10
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10,
+     "dy": 10,
+     "dz": 10
+    },
+    "transform": {
+     "translation": [
+      5,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 500.0,
+   "valid": true,
+   "solids": 1
+  }
+ },
+ {
+  "id": "C2/vertex-vertex-01",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "notes": "Cubes touching at exactly one corner; no shared edge, no overlap.",
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 10,
+     "dy": 10,
+     "dz": 10
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10,
+     "dy": 10,
+     "dz": 10
+    },
+    "transform": {
+     "translation": [
+      10,
+      10,
+      10
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 2000.0,
+   "valid": true,
+   "solids": 2
+  }
+ },
+ {
+  "id": "C2/tangent-01",
+  "tags": [
+   "tangent"
+  ],
+  "notes": "Spheres tangent at one point; the intersection must be empty, not a degenerate face.",
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 5
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 5
+    },
+    "transform": {
+     "translation": [
+      10,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-02",
+  "tags": [
+   "tangent"
+  ],
+  "notes": "Tangent spheres, union: volume is the sum of the two spheres.",
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 5
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 5
+    },
+    "transform": {
+     "translation": [
+      10,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 1047.1975511965975,
+   "valid": true,
+   "solids": 2
+  }
+ },
+ {
+  "id": "C2/coaxial-01",
+  "tags": [
+   "coaxial"
+  ],
+  "notes": "Coaxial cylinders: outer 5 mm radius minus inner 3 mm radius.",
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 5,
+     "h": 10
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "cylinder",
+    "params": {
+     "r": 3,
+     "h": 10
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 502.6548245743669,
+   "valid": true,
+   "solids": 1
+  }
+ },
+ {
+  "id": "C2/thin-wall-01",
+  "tags": [
+   "thin-wall"
+  ],
+  "notes": "5 um wall on a 100 mm box, five times the linear tolerance.",
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 100,
+     "dy": 100,
+     "dz": 10
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 99.99,
+     "dy": 99.99,
+     "dz": 10
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 19.999,
+   "valid": true,
+   "solids": 1
+  }
+ },
+ {
+  "id": "C2/near-coincident-01",
+  "tags": [
+   "near-coincident"
+  ],
+  "notes": "Faces separated by 1e-7 mm, below TOL_LEN; must weld into one solid.",
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 10,
+     "dy": 10,
+     "dz": 10
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10,
+     "dy": 10,
+     "dz": 10
+    },
+    "transform": {
+     "translation": [
+      10.0000001,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 2000.0,
+   "valid": true,
+   "solids": 1
+  }
+ },
+ {
+  "id": "C2/near-coincident-02",
+  "tags": [
+   "near-coincident"
+  ],
+  "notes": "Faces separated by 1e-5 mm, at TOL_LEN_MAX; must stay two solids.",
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 10,
+     "dy": 10,
+     "dz": 10
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10,
+     "dy": 10,
+     "dz": 10
+    },
+    "transform": {
+     "translation": [
+      10.00001,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 2000.0,
+   "valid": true,
+   "solids": 2
+  }
+ },
+ {
+  "id": "C2/nested-01",
+  "tags": [
+   "nested"
+  ],
+  "notes": "Sphere strictly inside a box; subtraction leaves a spherical void.",
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 20,
+     "dy": 20,
+     "dz": 20
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 5
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 7476.401224401701,
+   "valid": true,
+   "solids": 1
+  }
+ },
+ {
+  "id": "C2/disjoint-01",
+  "tags": [
+   "disjoint"
+  ],
+  "notes": "Two far-apart cubes; intersection is empty but must validate.",
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 10,
+     "dy": 10,
+     "dz": 10
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10,
+     "dy": 10,
+     "dz": 10
+    },
+    "transform": {
+     "translation": [
+      100,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-01",
+  "tags": [
+   "identical"
+  ],
+  "notes": "A solid minus itself; the result must be empty and valid.",
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 10,
+     "dy": 10,
+     "dz": 10
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10,
+     "dy": 10,
+     "dz": 10
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true,
+   "solids": 0
+  }
+ },
+ {
+  "id": "C2/sliver-01",
+  "tags": [
+   "sliver"
+  ],
+  "notes": "100 x 100 x 1e-4 mm box; long thin faces, volume preserved exactly.",
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 100,
+     "dy": 100,
+     "dz": 0.0001
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": null,
+   "boolean": null
+  },
+  "expected": {
+   "volume": 1.0,
+   "valid": true,
+   "solids": 1
+  }
+ },
+ {
+  "id": "C2/must-reject-01",
+  "tags": [
+   "must-reject"
+  ],
+  "notes": "Coordinate span of 1e9 mm is outside the supported range.",
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 1000000000,
+     "dy": 10,
+     "dz": 10
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": null,
+   "boolean": null
+  },
+  "expected": {
+   "error": "OutOfRange"
+  }
+ },
+ {
+  "id": "C2/must-reject-02",
+  "tags": [
+   "must-reject"
+  ],
+  "notes": "Zero-thickness box is degenerate and must be rejected.",
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 10,
+     "dy": 10,
+     "dz": 0
+    },
+    "transform": {
+     "translation": [
+      0,
+      0,
+      0
+     ],
+     "axis": [
+      0,
+      0,
+      1
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": null,
+   "boolean": null
+  },
+  "expected": {
+   "error": "Degenerate"
+  }
+ },
+ {
+  "id": "C2/identical-0-union",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 15.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-0-intersect",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 15.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-0-subtract",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-1-union",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.3,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.4,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.3,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.4,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 17.25,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-1-intersect",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.3,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.4,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.3,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.4,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 17.25,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-1-subtract",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.3,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.4,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.3,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.4,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-2-union",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.6,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.8,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.6,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.8,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 19.5,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-2-intersect",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.6,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.8,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.6,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.8,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 19.5,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-2-subtract",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.6,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.8,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.6,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.8,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-3-union",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.9,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      1.2000000000000002,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.9,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      1.2000000000000002,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 21.75,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-3-intersect",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.9,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      1.2000000000000002,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.9,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      1.2000000000000002,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 21.75,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-3-subtract",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.9,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      1.2000000000000002,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.9,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      1.2000000000000002,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-4-union",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.2,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      1.6,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.2,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      1.6,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 24.000000000000004,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-4-intersect",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.2,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      1.6,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.2,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      1.6,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 24.000000000000004,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-4-subtract",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.2,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      1.6,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.2,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      1.6,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-5-union",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.5,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.5,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 26.25,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-5-intersect",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.5,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.5,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 26.25,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-5-subtract",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.5,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.5,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/identical-6-union",
+  "tags": [
+   "identical"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.8,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      2.4000000000000004,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.8,
+     "dy": 3.0,
+     "dz": 2.5
+    },
+    "transform": {
+     "translation": [
+      2.4000000000000004,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 28.499999999999996,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-0",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      12.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 16.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-1",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      13.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-2",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      14.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 8.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-3",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      15.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 16.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-4",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      16.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-5",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      17.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 8.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-6",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      18.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 16.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-7",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      19.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-8",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      20.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 8.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-9",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      21.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 16.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-10",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      22.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-11",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      23.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 8.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-12",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      24.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 16.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-13",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      25.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-14",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      26.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 8.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-15",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      27.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 16.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-16",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      28.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-17",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      29.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 8.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/disjoint-18",
+  "tags": [
+   "disjoint"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      30.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 16.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-0",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 189.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-1",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.25,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 27.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-2",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.5,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 216.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-3",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.75,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 189.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-4",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 27.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-5",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      1.25,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 216.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-6",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      1.5,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 189.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-7",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      1.75,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 24.75,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-8",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 220.5,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-9",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.25,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 195.75,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-10",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.5,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 18.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-11",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.75,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 227.25,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-12",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      3.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 202.5,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-13",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      3.25,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 11.25,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-14",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      3.5,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 234.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-15",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      3.75,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 209.25,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-16",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      4.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 4.5,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-17",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      4.25,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 240.75,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/nested-18",
+  "tags": [
+   "nested"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 6.0,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      4.5,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 216.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-0",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      -4.0,
+      -2.5,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-1",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      -3.7,
+      -2.3,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 62.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-2",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      -3.4,
+      -2.1,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 31.52,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-3",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      -3.1,
+      -1.9,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 2.0799999999999996,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-4",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      -2.8,
+      -1.7,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 58.08,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-5",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      -2.5,
+      -1.5,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 26.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-6",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      -2.2,
+      -1.2999999999999998,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 8.319999999999999,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-7",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      -1.9,
+      -1.0999999999999999,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 51.12,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-8",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      -1.6,
+      -0.8999999999999999,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 18.32,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-9",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      -1.3000000000000003,
+      -0.7,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 16.72,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-10",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      -1.0,
+      -0.5,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 42.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-11",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      -0.7000000000000002,
+      -0.2999999999999998,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 9.600000000000001,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-12",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      -0.40000000000000036,
+      -0.09999999999999964,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 24.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-13",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      -0.10000000000000009,
+      0.10000000000000009,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 38.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-14",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.20000000000000018,
+      0.30000000000000027,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 8.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-15",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.5,
+      0.5,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 24.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-16",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.7999999999999998,
+      0.7000000000000002,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 41.480000000000004,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-17",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      1.0999999999999996,
+      0.9000000000000004,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 14.719999999999999,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-18",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      1.3999999999999995,
+      1.1,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 14.280000000000003,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-19",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      1.7000000000000002,
+      1.3000000000000003,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 50.480000000000004,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-20",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      1.5,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 23.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-21",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.3,
+      1.7000000000000002,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 6.720000000000001,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-22",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.5999999999999996,
+      1.9000000000000004,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 57.32,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-23",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.8999999999999995,
+      2.1000000000000005,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 29.119999999999997,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-24",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      3.1999999999999993,
+      2.3000000000000007,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 1.3200000000000027,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-25",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      3.5,
+      2.5,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 62.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-26",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      3.8,
+      2.7,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 32.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coplanar-27",
+  "tags": [
+   "coplanar"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 5.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      4.1,
+      2.9000000000000004,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-0",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-1",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 48.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-2",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 24.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-3",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-4",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 48.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-5",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 24.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-6",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-7",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 48.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-8",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 24.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-9",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-10",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 48.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-11",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 24.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-12",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-13",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 48.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-14",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 24.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-15",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-16",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 48.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-17",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 24.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/vertex-18",
+  "tags": [
+   "vertex-vertex"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 3.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      2.0,
+      3.0,
+      4.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-0",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 1.5
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 1.5
+    },
+    "transform": {
+     "translation": [
+      3.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 28.274333882308134,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-1",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 1.6
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 1.6
+    },
+    "transform": {
+     "translation": [
+      3.2,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-2",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 1.7
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 1.7
+    },
+    "transform": {
+     "translation": [
+      3.4,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 20.579526276115534,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-3",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 1.8
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 1.8
+    },
+    "transform": {
+     "translation": [
+      3.6,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 48.858048948628465,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-4",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 1.9
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 1.9
+    },
+    "transform": {
+     "translation": [
+      3.8,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-5",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 2.0
+    },
+    "transform": {
+     "translation": [
+      4.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 33.510321638291124,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-6",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 2.1
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 2.1
+    },
+    "transform": {
+     "translation": [
+      4.2,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 77.58477217305354,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-7",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 2.2
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 2.2
+    },
+    "transform": {
+     "translation": [
+      4.4,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-8",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 2.3
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 2.3
+    },
+    "transform": {
+     "translation": [
+      4.6,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 50.965010421636,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-9",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 2.4
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 2.4
+    },
+    "transform": {
+     "translation": [
+      4.8,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 115.8116715819341,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-10",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 2.5
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 2.5
+    },
+    "transform": {
+     "translation": [
+      5.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-11",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 2.6
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 2.6
+    },
+    "transform": {
+     "translation": [
+      5.2,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 73.6221766393256,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-12",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 2.7
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 2.7
+    },
+    "transform": {
+     "translation": [
+      5.4,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 164.89591520162108,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-13",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 2.8
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 2.8
+    },
+    "transform": {
+     "translation": [
+      5.6,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-14",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 2.9000000000000004
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 2.9000000000000004
+    },
+    "transform": {
+     "translation": [
+      5.800000000000001,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 102.16040430453532,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-15",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 3.0
+    },
+    "transform": {
+     "translation": [
+      6.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 226.19467105846508,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-16",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 3.1
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 3.1
+    },
+    "transform": {
+     "translation": [
+      6.2,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/tangent-17",
+  "tags": [
+   "tangent"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 3.2
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "sphere",
+    "params": {
+     "r": 3.2
+    },
+    "transform": {
+     "translation": [
+      6.4,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 137.25827743044047,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-0",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 25.132741228718345,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-1",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 2.4
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 45.23893421169302,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-2",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 2.8
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 320.21238596594935,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-3",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 3.2
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 40.21238596594935,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-4",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 3.6
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 30.159289474462014,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-5",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 250.26548245743666,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-6",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 2.4
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 30.159289474462014,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-7",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 2.8
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 40.21238596594935,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-8",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 3.2
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 355.18583772020565,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-9",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 3.6
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 45.23893421169302,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-10",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 50.26548245743669,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-11",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 2.4
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 285.238934211693,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-12",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 2.8
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 35.18583772020568,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-13",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 3.2
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 35.18583772020568,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-14",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 3.6
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 390.15928947446196,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-15",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 25.132741228718345,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-16",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 2.4
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 45.23893421169302,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-17",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 2.8
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 320.21238596594935,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/coaxial-18",
+  "tags": [
+   "coaxial"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": 6.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 10.0,
+     "dy": 10.0,
+     "dz": 3.2
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 40.21238596594935,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-0",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.05,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 63.2,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-1",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.1,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 1.6000000000000014,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-2",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.15000000000000002,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 67.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-3",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.2,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 60.8,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-4",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.05,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.7999999999999989,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-5",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.1,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 66.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-6",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.15000000000000002,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 61.6,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-7",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.2,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 3.200000000000001,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-8",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.05,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 65.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-9",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.1,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 62.4,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-10",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.15000000000000002,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 2.3999999999999986,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-11",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.2,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 68.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-12",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.05,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 63.2,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-13",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.1,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 1.6000000000000014,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-14",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.15000000000000002,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 67.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-15",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.2,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 60.8,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-16",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.05,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.7999999999999989,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-17",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.1,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 66.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/thin-wall-18",
+  "tags": [
+   "thin-wall"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 4.0,
+     "dy": 4.0,
+     "dz": 4.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 0.15000000000000002,
+     "dy": 6.0,
+     "dz": 6.0
+    },
+    "transform": {
+     "translation": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 61.6,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-0",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.000001,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 16.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-1",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.000005,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-2",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.00001,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 8.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-3",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.0001,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 16.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-4",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.000001,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-5",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.000005,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 8.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-6",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.00001,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 16.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-7",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.0001,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-8",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.000001,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 8.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-9",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.000005,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 16.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-10",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.00001,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-11",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.0001,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 8.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-12",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.000001,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 16.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-13",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.000005,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-14",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.00001,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 8.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-15",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.0001,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 16.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-16",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.000001,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/near-coincident-17",
+  "tags": [
+   "near-coincident"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      2.000005,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "subtract"
+  },
+  "expected": {
+   "volume": 8.0,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-0",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.9999,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0009000000000018993,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-1",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.999,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 53.991,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-2",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.99,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.08999999999999808,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-3",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.9999,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 53.9991,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-4",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.999,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.008999999999999009,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-5",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.99,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 53.910000000000004,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-6",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.9999,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0009000000000018993,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-7",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.999,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 53.991,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-8",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.99,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.08999999999999808,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-9",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.9999,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 53.9991,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-10",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.999,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.008999999999999009,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-11",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.99,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 53.910000000000004,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-12",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.9999,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0009000000000018993,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-13",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.999,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 53.991,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-14",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.99,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.08999999999999808,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-15",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.9999,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 53.9991,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-16",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.999,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.008999999999999009,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-17",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.99,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "volume": 53.910000000000004,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/sliver-18",
+  "tags": [
+   "sliver"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 3.0,
+     "dy": 3.0,
+     "dz": 3.0
+    },
+    "transform": {
+     "translation": [
+      2.9999,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "intersect"
+  },
+  "expected": {
+   "volume": 0.0009000000000018993,
+   "valid": true
+  }
+ },
+ {
+  "id": "C2/must-reject-0",
+  "tags": [
+   "must-reject"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 0.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "error": "invalid dimension"
+  }
+ },
+ {
+  "id": "C2/must-reject-1",
+  "tags": [
+   "must-reject"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": -1.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "error": "invalid dimension"
+  }
+ },
+ {
+  "id": "C2/must-reject-2",
+  "tags": [
+   "must-reject"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 0.0,
+     "h": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "error": "invalid dimension"
+  }
+ },
+ {
+  "id": "C2/must-reject-3",
+  "tags": [
+   "must-reject"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cylinder",
+    "params": {
+     "r": 2.0,
+     "h": -1.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "error": "invalid dimension"
+  }
+ },
+ {
+  "id": "C2/must-reject-4",
+  "tags": [
+   "must-reject"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cone",
+    "params": {
+     "r1": 0.0,
+     "r2": 1.0,
+     "h": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "error": "invalid dimension"
+  }
+ },
+ {
+  "id": "C2/must-reject-5",
+  "tags": [
+   "must-reject"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "cone",
+    "params": {
+     "r1": 1.0,
+     "r2": 2.0,
+     "h": 0.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "error": "invalid dimension"
+  }
+ },
+ {
+  "id": "C2/must-reject-6",
+  "tags": [
+   "must-reject"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": 0.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "error": "invalid dimension"
+  }
+ },
+ {
+  "id": "C2/must-reject-7",
+  "tags": [
+   "must-reject"
+  ],
+  "request": {
+   "op": "props",
+   "a": {
+    "type": "sphere",
+    "params": {
+     "r": -2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "b": {
+    "type": "box",
+    "params": {
+     "dx": 2.0,
+     "dy": 2.0,
+     "dz": 2.0
+    },
+    "transform": {
+     "translation": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "angle": 0.0,
+     "scale": 1.0
+    }
+   },
+   "boolean": "union"
+  },
+  "expected": {
+   "error": "invalid dimension"
+  }
+ }
 ]

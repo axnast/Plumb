@@ -303,6 +303,12 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
             if !a.overlaps(b, tol.len) {
                 continue;
             }
+            // Coincident surfaces have no intersection curve: the signed
+            // distance field is identically zero and marching degenerates.
+            // Classification against the other solid decides such faces.
+            if a.surface == b.surface {
+                continue;
+            }
             let periods_a = a.surface.periods();
             let periods_b = b.surface.periods();
             let intersection =
@@ -633,9 +639,19 @@ pub(crate) fn boolean_arrangement(
     op: BooleanOp,
     tol: Tol,
 ) -> Result<Brep, BooleanError> {
+    // Identical inputs are their own arrangement: coincident faces have no
+    // seam to march and would be kept twice by classification.
+    if a == b {
+        plumb_topo::validate(a).map_err(BooleanError::InvalidResult)?;
+        return match op {
+            BooleanOp::Union | BooleanOp::Intersection => Ok(a.clone()),
+            BooleanOp::Difference => Err(BooleanError::Empty),
+        };
+    }
     let faces_a = prepare(a, 0, tol)?;
     let faces_b = prepare(b, 1, tol)?;
     let seams = seams(&faces_a, &faces_b, tol)?;
+    let mut classifiers = Classifiers::new();
 
     let mut pieces: Vec<Polygon> = Vec::new();
     for face in faces_a.iter().chain(faces_b.iter()) {
@@ -681,7 +697,7 @@ pub(crate) fn boolean_arrangement(
                 .copied();
             if let Some(sample) = sample {
                 let sample3d = face.surface.eval(sample);
-                let location = locate_against(face.solid, sample3d, a, b, tol)?;
+                let location = locate_against(face.solid, sample3d, a, b, tol, &mut classifiers)?;
                 if keep(op, face.solid == 0, location).is_some() {
                     return Err(BooleanError::UnsupportedHole);
                 }
@@ -724,7 +740,7 @@ pub(crate) fn boolean_arrangement(
                 return Err(BooleanError::UnsupportedArrangement);
             };
             let sample = region.surface.eval(sample_uv);
-            let location = locate_against(region.solid, sample, a, b, tol)?;
+            let location = locate_against(region.solid, sample, a, b, tol, &mut classifiers)?;
             let Some(flip) = keep(op, region.solid == 0, location) else {
                 continue;
             };
@@ -764,15 +780,58 @@ fn base_region(face: &FaceData, uv: Vec<Vec2>) -> Region {
     }
 }
 
+/// Per-boolean classification cache: a curved solid's tessellation is built
+/// once and reused for every region tested against it.
+struct Classifiers {
+    prepared: [Option<plumb_topo::PreparedSolid>; 2],
+}
+
+impl Classifiers {
+    fn new() -> Self {
+        Self {
+            prepared: [None, None],
+        }
+    }
+
+    fn locate(
+        &mut self,
+        solid: usize,
+        point: Vec3,
+        solids: [&Brep; 2],
+        tol: Tol,
+    ) -> Result<PointLocation, BooleanError> {
+        let other_index = 1 - solid;
+        let other = solids[other_index];
+        let planar = other.faces.iter().all(|face| {
+            other
+                .surface(face.surface)
+                .is_some_and(|surface| surface.as_plane().is_some())
+        });
+        if planar {
+            return locate_point(other, point, tol).map_err(BooleanError::Classify);
+        }
+        let prepared = match &mut self.prepared[other_index] {
+            Some(prepared) => prepared,
+            slot @ None => {
+                let built =
+                    plumb_topo::PreparedSolid::new(other, tol).map_err(BooleanError::Classify)?;
+                *slot = Some(built);
+                slot.as_mut().expect("just built")
+            }
+        };
+        prepared.locate(point).map_err(BooleanError::Classify)
+    }
+}
+
 fn locate_against(
     solid: usize,
     point: Vec3,
     a: &Brep,
     b: &Brep,
     tol: Tol,
+    classifiers: &mut Classifiers,
 ) -> Result<PointLocation, BooleanError> {
-    let other = if solid == 0 { b } else { a };
-    locate_point(other, point, tol).map_err(BooleanError::Classify)
+    classifiers.locate(solid, point, [a, b], tol)
 }
 
 /// Replace a chain end that sits on the boundary by a point just outside, so
