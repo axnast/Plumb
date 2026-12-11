@@ -17,6 +17,10 @@ use plumb_topo::{Brep, EdgeId, FaceId, ValidateError, validate};
 
 use crate::bsp::{Polygon, stitch};
 
+/// On-plane collection threshold for clipped vertices, far below model
+/// tolerance: clipped intersection points lie on the plane exactly.
+const ON_PLANE_TOL: f64 = 1e-7; // numeric-const: on-plane collection threshold
+
 /// Why a chamfer failed.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChamferError {
@@ -299,8 +303,7 @@ pub fn chamfer_edge(
             continue;
         }
         for &point in &clipped {
-            if chamfer_normal.dot(point - on_first).abs() <= 1e-7 {
-                // numeric-const: on-plane collection threshold for clipped vertices
+            if chamfer_normal.dot(point - on_first).abs() <= ON_PLANE_TOL {
                 cap_points.push(Vec2::new(
                     (point - on_first).dot(u_axis),
                     (point - on_first).dot(v_axis),
