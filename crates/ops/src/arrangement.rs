@@ -308,7 +308,7 @@ fn recut_to_loop(uv: &[Vec2], loop_uv: &[Vec2], periods: (Option<f64>, Option<f6
         if hi - lo < period * 0.999 {
             continue;
         }
-        let loop_lo = loop_uv.iter().map(|p| get(p)).fold(f64::INFINITY, f64::min);
+        let loop_lo = loop_uv.iter().map(&get).fold(f64::INFINITY, f64::min);
         // Rotate at the point just above the loop minimum: the sequence then
         // spans [loop_lo, loop_lo + period] in the loop's own frame.
         let start = (0..out.len())
@@ -1258,7 +1258,7 @@ fn extend_to_outside(
             return;
         }
         let direction = (out[index] - neighbor) / segment;
-        out[index] = out[index] + direction * (distance + segment * 0.1 + tol.len);
+        out[index] += direction * (distance + segment * 0.1 + tol.len);
     };
     extend_end(&mut out, false);
     extend_end(&mut out, true);
