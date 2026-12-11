@@ -42,6 +42,7 @@ struct FaceData {
     surface: SurfaceGeom,
     same_sense: bool,
     loop_uv: Vec<Vec2>,
+    loop_xyz: Vec<Vec3>,
     range: (Vec2, Vec2),
     min: Vec3,
     max: Vec3,
@@ -164,6 +165,7 @@ fn prepare(brep: &Brep, solid: usize, tol: Tol) -> Result<Vec<FaceData>, Boolean
             surface,
             same_sense: face.same_sense,
             loop_uv,
+            loop_xyz,
             range,
             min,
             max,
@@ -194,17 +196,18 @@ fn align(points: Vec<Vec2>, loop_uv: &[Vec2], periods: (Option<f64>, Option<f64>
     }
     let centroid =
         loop_uv.iter().fold(Vec2::ZERO, |sum, &point| sum + point) / loop_uv.len() as f64;
+    // Align by centroid, not by the first point: for a closed chain the
+    // start point is arbitrary on the circle, and anchoring on it can shift
+    // the whole chain a full period away from the loop's copy.
+    let chain_centroid =
+        points.iter().fold(Vec2::ZERO, |sum, &point| sum + point) / points.len() as f64;
     let shift_component = |value: f64, reference: f64, period: Option<f64>| match period {
-        Some(period) => {
-            let k = ((reference - value) / period).round();
-            value + k * period
-        }
-        None => value,
+        Some(period) => ((reference - value) / period).round() * period,
+        None => 0.0,
     };
-    let anchor = points[0];
     let shift = Vec2::new(
-        shift_component(anchor.x, centroid.x, periods.0) - anchor.x,
-        shift_component(anchor.y, centroid.y, periods.1) - anchor.y,
+        shift_component(chain_centroid.x, centroid.x, periods.0),
+        shift_component(chain_centroid.y, centroid.y, periods.1),
     );
     points.into_iter().map(|point| point + shift).collect()
 }
@@ -250,6 +253,30 @@ fn closest_on_loop(point: Vec2, polygon: &[Vec2]) -> (f64, Vec2) {
         if distance < best.0 {
             best = (distance, candidate);
         }
+    }
+    best
+}
+
+/// Distance from `point` to a closed polyline, modulo the surface periods:
+/// the point is shifted by whole periods to the copy nearest each segment.
+fn distance_to_loop_periodic(
+    point: Vec2,
+    polygon: &[Vec2],
+    periods: (Option<f64>, Option<f64>),
+) -> f64 {
+    let mut best = f64::INFINITY;
+    for index in 0..polygon.len() {
+        let a = polygon[index];
+        let b = polygon[(index + 1) % polygon.len()];
+        let shifted = a + plumb_geom::wrap_delta(point - a, periods);
+        let ab = b - a;
+        let length_squared = ab.dot(ab);
+        let t = if length_squared == 0.0 {
+            0.0
+        } else {
+            ((shifted - a).dot(ab) / length_squared).clamp(0.0, 1.0)
+        };
+        best = best.min(shifted.distance(a + ab * t));
     }
     best
 }
@@ -311,8 +338,36 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
             }
             let periods_a = a.surface.periods();
             let periods_b = b.surface.periods();
-            let intersection =
-                intersect_surfaces(&a.surface, a.range, &b.surface, b.range, &settings, tol);
+            // The intersector tests second-surface parameters in the surface's
+            // own (wrapped) range, while our ranges are seam-unwrapped copies:
+            // widen by one period so wrapped parameters (e.g. azimuth in
+            // [-π, π] against a [0, 2π] loop range) are not rejected at the
+            // seam, which would truncate closed branches to arcs.
+            let widen = |range: (Vec2, Vec2), periods: (Option<f64>, Option<f64>)| {
+                let expand = |lo: f64, period: Option<f64>| match period {
+                    Some(period) => lo - period,
+                    None => lo,
+                };
+                let expand_hi = |hi: f64, period: Option<f64>| match period {
+                    Some(period) => hi + period,
+                    None => hi,
+                };
+                (
+                    Vec2::new(expand(range.0.x, periods.0), expand(range.0.y, periods.1)),
+                    Vec2::new(
+                        expand_hi(range.1.x, periods.0),
+                        expand_hi(range.1.y, periods.1),
+                    ),
+                )
+            };
+            let intersection = intersect_surfaces(
+                &a.surface,
+                a.range,
+                &b.surface,
+                widen(b.range, periods_b),
+                &settings,
+                tol,
+            );
             for branch in &intersection.branches {
                 if branch.points.len() < 2 {
                     continue;
@@ -321,12 +376,31 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                 let uv_b = align(unwrap(&branch.st, periods_b), &b.loop_uv, periods_b);
                 let n = branch.points.len();
                 let mut cuts: Vec<f64> = vec![0.0, (n - 1) as f64];
+                // Bbox-prefiltered crossing search: most segment pairs are
+                // disjoint and never reach the exact predicate.
                 let crossings = |uv: &[Vec2], loop_uv: &[Vec2], cuts: &mut Vec<f64>| {
+                    let mut edge_min: Vec<Vec2> = Vec::with_capacity(loop_uv.len());
+                    let mut edge_max: Vec<Vec2> = Vec::with_capacity(loop_uv.len());
+                    for edge in 0..loop_uv.len() {
+                        let c = loop_uv[edge];
+                        let d = loop_uv[(edge + 1) % loop_uv.len()];
+                        edge_min.push(c.min(d));
+                        edge_max.push(c.max(d));
+                    }
                     for k in 0..uv.len().saturating_sub(1) {
+                        let (p, q) = (uv[k], uv[k + 1]);
+                        let (lo, hi) = (p.min(q), p.max(q));
                         for edge in 0..loop_uv.len() {
+                            if edge_max[edge].x < lo.x
+                                || edge_min[edge].x > hi.x
+                                || edge_max[edge].y < lo.y
+                                || edge_min[edge].y > hi.y
+                            {
+                                continue;
+                            }
                             let c = loop_uv[edge];
                             let d = loop_uv[(edge + 1) % loop_uv.len()];
-                            if let Some((t, _, _)) = segment_intersection(uv[k], uv[k + 1], c, d)
+                            if let Some((t, _, _)) = segment_intersection(p, q, c, d)
                                 && t > 0.0
                                 && t < 1.0
                             {
@@ -350,8 +424,11 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                     let fraction = mid - k as f64;
                     let a_mid = uv_a[k].lerp(uv_a[k + 1], fraction);
                     let b_mid = uv_b[k].lerp(uv_b[k + 1], fraction);
-                    if inside(a_mid, &a.loop_uv) != Some(true)
-                        || inside(b_mid, &b.loop_uv) != Some(true)
+                    // Boundary counts as inside: a seam may run along a loop
+                    // edge (e.g. a cylinder rim), where the midpoint lies
+                    // exactly on the boundary.
+                    if inside(a_mid, &a.loop_uv) == Some(false)
+                        || inside(b_mid, &b.loop_uv) == Some(false)
                     {
                         continue;
                     }
@@ -412,6 +489,9 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                         let first = xyz[0];
                         *xyz.last_mut().expect("non-empty") = first;
                     }
+                    let (mut xyz, mut ua, mut ub) = (xyz, ua, ub);
+                    absorb_loop_points(&mut xyz, &mut ua, &mut ub, a, true, tol);
+                    absorb_loop_points(&mut xyz, &mut ua, &mut ub, b, false, tol);
                     result.push(Seam {
                         a: a.index,
                         b: b.index,
@@ -424,6 +504,159 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
         }
     }
     Ok(result)
+}
+
+/// Insert `face`'s loop sample points that lie on a seam piece into the piece.
+///
+/// Where a seam runs along a loop edge (for example a cylinder rim circle),
+/// both sides must share identical points: the neighbouring face's ring is
+/// sampled from its loop, so the seam has to carry those exact samples or the
+/// stitch cannot pair the two samplings of the same curve at model tolerance.
+fn absorb_loop_points(
+    xyz: &mut Vec<Vec3>,
+    uv_a: &mut Vec<Vec2>,
+    uv_b: &mut Vec<Vec2>,
+    face: &FaceData,
+    is_a: bool,
+    tol: Tol,
+) {
+    if xyz.len() < 2 {
+        return;
+    }
+    let mut lo = xyz[0];
+    let mut hi = xyz[0];
+    for &point in xyz.iter() {
+        lo = lo.min(point);
+        hi = hi.max(point);
+    }
+    // Precomputed segment bounds for the rejection prefilter.
+    let segment_bounds: Vec<(Vec3, f64)> = (0..xyz.len() - 1)
+        .map(|k| {
+            (
+                (xyz[k] + xyz[k + 1]) * 0.5,
+                xyz[k].distance(xyz[k + 1]) * 0.5,
+            )
+        })
+        .collect();
+    // (segment index, parameter along it, 3D point, exact uv in `face`)
+    let mut insertions: Vec<(usize, f64, Vec3, Vec2)> = Vec::new();
+    for (&point, &luv) in face.loop_xyz.iter().zip(&face.loop_uv) {
+        if point.x < lo.x - tol.len
+            || point.x > hi.x + tol.len
+            || point.y < lo.y - tol.len
+            || point.y > hi.y + tol.len
+            || point.z < lo.z - tol.len
+            || point.z > hi.z + tol.len
+        {
+            continue;
+        }
+        let chain_uv: &[Vec2] = if is_a { uv_a } else { uv_b };
+        let mut best: Option<(f64, usize, f64)> = None;
+        let mut best_uv: Option<(f64, usize, f64)> = None;
+        for k in 0..xyz.len() - 1 {
+            let (p0, p1) = (xyz[k], xyz[k + 1]);
+            let (midpoint, half) = segment_bounds[k];
+            let reach = half + tol.len;
+            if point.distance_squared(midpoint) > reach * reach {
+                continue;
+            }
+            let segment = p1 - p0;
+            let length2 = segment.length_squared();
+            let t = if length2 == 0.0 {
+                0.0
+            } else {
+                ((point - p0).dot(segment) / length2).clamp(0.0, 1.0)
+            };
+            let distance2 = point.distance_squared(p0 + segment * t);
+            if best.is_none_or(|(current, _, _)| distance2 < current) {
+                best = Some((distance2, k, t));
+            }
+            // Same test in this face's parameter space: a loop point on the
+            // seam's own curve lies on the chain there even when the 3D chord
+            // sagitta exceeds model tolerance. Wrap-aware: the chain's
+            // unwrapped copy may sit a full period away from the loop's copy.
+            let (q0, q1) = (chain_uv[k], chain_uv[k + 1]);
+            let qsegment = q1 - q0;
+            let qlength2 = qsegment.length_squared();
+            let delta = plumb_geom::wrap_delta(luv - q0, face.surface.periods());
+            let qt = if qlength2 == 0.0 {
+                0.0
+            } else {
+                (delta.dot(qsegment) / qlength2).clamp(0.0, 1.0)
+            };
+            let qdistance2 = (delta - qsegment * qt).length_squared();
+            if best_uv.is_none_or(|(current, _, _)| qdistance2 < current) {
+                best_uv = Some((qdistance2, k, qt));
+            }
+        }
+        let uv_tol = UV_ROUNDOFF * 100.0;
+        if let Some((distance2, k, t)) = best_uv
+            && distance2 <= uv_tol * uv_tol
+        {
+            insertions.push((k, t, point, luv));
+        } else if let Some((distance2, k, t)) = best
+            && distance2 <= tol.len * tol.len
+        {
+            insertions.push((k, t, point, luv));
+        }
+    }
+    if insertions.is_empty() {
+        return;
+    }
+    insertions.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)));
+    // Snap insertions that land on an existing chain point onto it.
+    let mut pure: Vec<(usize, f64, Vec3, Vec2)> = Vec::new();
+    for (k, t, point, luv) in insertions {
+        if t < 0.5 && point.distance(xyz[k]) <= tol.len {
+            xyz[k] = point;
+            if is_a {
+                uv_a[k] = luv;
+            } else {
+                uv_b[k] = luv;
+            }
+        } else if t >= 0.5 && point.distance(xyz[k + 1]) <= tol.len {
+            xyz[k + 1] = point;
+            if is_a {
+                uv_a[k + 1] = luv;
+            } else {
+                uv_b[k + 1] = luv;
+            }
+        } else {
+            pure.push((k, t, point, luv));
+        }
+    }
+    if pure.is_empty() {
+        return;
+    }
+    let mut new_xyz = Vec::with_capacity(xyz.len() + pure.len());
+    let mut new_a = Vec::with_capacity(uv_a.len() + pure.len());
+    let mut new_b = Vec::with_capacity(uv_b.len() + pure.len());
+    let mut pure_iter = pure.into_iter().peekable();
+    for k in 0..xyz.len() {
+        new_xyz.push(xyz[k]);
+        new_a.push(uv_a[k]);
+        new_b.push(uv_b[k]);
+        if k + 1 >= xyz.len() {
+            break;
+        }
+        while let Some(&(seg, t, point, luv)) = pure_iter.peek() {
+            if seg != k {
+                break;
+            }
+            pure_iter.next();
+            new_xyz.push(point);
+            if is_a {
+                new_a.push(luv);
+                new_b.push(uv_b[k].lerp(uv_b[k + 1], t));
+            } else {
+                new_b.push(luv);
+                new_a.push(uv_a[k].lerp(uv_a[k + 1], t));
+            }
+        }
+    }
+    *xyz = new_xyz;
+    *uv_a = new_a;
+    *uv_b = new_b;
 }
 
 /// A chain of seam pieces in one face's parameter space, with the 3D point of
@@ -533,9 +766,12 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
         // two ends are the same 3D point (the two sides of a periodic seam).
         // Otherwise it closes on itself when its ends meet within a marching
         // step.
-        let first_boundary = distance_to_loop(uv[0], &face.loop_uv) <= tol.len;
+        let band = tol.len * 10_000.0;
+        let periods = face.surface.periods();
+        let first_boundary = distance_to_loop_periodic(uv[0], &face.loop_uv, periods) <= band;
         let last_boundary =
-            distance_to_loop(*uv.last().expect("non-empty"), &face.loop_uv) <= tol.len;
+            distance_to_loop_periodic(*uv.last().expect("non-empty"), &face.loop_uv, periods)
+                <= band;
         let step = uv
             .windows(2)
             .map(|pair| pair[0].distance(pair[1]))
@@ -735,6 +971,21 @@ pub(crate) fn boolean_arrangement(
                 if chain.uv[0].distance(*chain.uv.last().expect("non-empty")) <= tol.len {
                     continue;
                 }
+                // A chain running along the face boundary does not partition
+                // the interior; splitting by it only creates sliver pieces.
+                // The band is at marching-step scale: a seam that coincides
+                // with a rim deviates from it by the trace step, not by model
+                // tolerance, and its parameter copy may sit a full period away
+                // from the loop's copy.
+                let band = tol.len * 10_000.0;
+                let periods = face.surface.periods();
+                if chain
+                    .uv
+                    .iter()
+                    .all(|&p| distance_to_loop_periodic(p, &face.loop_uv, periods) <= band)
+                {
+                    continue;
+                }
                 let extended = extend_to_outside(&chain.uv, &face.loop_uv, tol);
                 let mut next = Vec::new();
                 for piece in pieces_uv {
@@ -764,17 +1015,37 @@ pub(crate) fn boolean_arrangement(
                 return Err(BooleanError::UnsupportedArrangement);
             };
             let sample = region.surface.eval(sample_uv);
-            let location = locate_against(region.solid, sample, a, b, tol, &mut classifiers)?;
+            let mut location = locate_against(region.solid, sample, a, b, tol, &mut classifiers)?;
+            let mut normal = region.surface.normal(sample_uv).unwrap_or(Vec3::Z);
+            if !region.same_sense {
+                normal = -normal;
+            }
+            // A sample exactly on the other solid's boundary does not say
+            // which side the material is on. Reclassify a point offset to the
+            // side the operation cares about: into the source solid for
+            // intersection and for the first solid's difference wall, out of
+            // it for union contact and for the second solid's cavity wall.
+            if location == PointLocation::OnBoundary {
+                let from_first = region.solid == 0;
+                let outward = match op {
+                    BooleanOp::Intersection => false,
+                    BooleanOp::Union => from_first,
+                    BooleanOp::Difference => !from_first,
+                };
+                let offset = tol.len * 10.0;
+                let probe = if outward {
+                    sample + normal * offset
+                } else {
+                    sample - normal * offset
+                };
+                location = locate_against(region.solid, probe, a, b, tol, &mut classifiers)?;
+            }
             let Some(flip) = keep(op, region.solid == 0, location) else {
                 continue;
             };
             let mut vertices: Vec<Vec3> = region.uv.iter().map(|&p| region.resolve(p)).collect();
             if flip {
                 vertices.reverse();
-            }
-            let mut normal = region.surface.normal(sample_uv).unwrap_or(Vec3::Z);
-            if !region.same_sense {
-                normal = -normal;
             }
             if flip {
                 normal = -normal;

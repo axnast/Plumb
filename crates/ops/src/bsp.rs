@@ -657,6 +657,37 @@ fn ring_uses(
 
 /// Insert any welded vertex that lies strictly inside an edge, in order.
 fn resolve_t_junctions(ids: &[u32], all_ids: &[u32], points: &[Vec3], tol: f64) -> Vec<u32> {
+    // For large welded sets, gather candidates through a spatial grid instead
+    // of scanning every point for every edge. Candidates are sorted and
+    // deduplicated before use, so hash iteration order cannot leak into the
+    // output.
+    let cell = tol * 256.0;
+    let grid: Option<std::collections::HashMap<(i64, i64, i64), Vec<u32>>> = if all_ids.len() > 8192
+    {
+        let mut grid: std::collections::HashMap<(i64, i64, i64), Vec<u32>> =
+            std::collections::HashMap::new();
+        for &id in all_ids {
+            let p = points[id as usize];
+            grid.entry((
+                (p.x / cell).floor() as i64,
+                (p.y / cell).floor() as i64,
+                (p.z / cell).floor() as i64,
+            ))
+            .or_default()
+            .push(id);
+        }
+        Some(grid)
+    } else {
+        None
+    };
+    let cell_of = |p: Vec3| {
+        (
+            (p.x / cell).floor() as i64,
+            (p.y / cell).floor() as i64,
+            (p.z / cell).floor() as i64,
+        )
+    };
+
     let mut out = Vec::with_capacity(ids.len());
     for index in 0..ids.len() {
         let from = ids[index];
@@ -669,8 +700,47 @@ fn resolve_t_junctions(ids: &[u32], all_ids: &[u32], points: &[Vec3], tol: f64) 
         if length_squared == 0.0 {
             continue;
         }
+        // Candidate vertices: grid neighbourhood along the segment, or all.
+        let mut candidates: Vec<u32> = Vec::new();
+        let use_grid = match &grid {
+            Some(grid) => {
+                let steps = (length_squared.sqrt() / (cell * 0.5)).ceil() as i64;
+                if steps > all_ids.len() as i64 {
+                    false
+                } else {
+                    let mut seen: std::collections::BTreeSet<(i64, i64, i64)> =
+                        std::collections::BTreeSet::new();
+                    for step in 0..=steps {
+                        let sample = p0.lerp(p1, step as f64 / steps.max(1) as f64);
+                        let (cx, cy, cz) = cell_of(sample);
+                        for dx in -1..=1 {
+                            for dy in -1..=1 {
+                                for dz in -1..=1 {
+                                    let key = (cx + dx, cy + dy, cz + dz);
+                                    if !seen.insert(key) {
+                                        continue;
+                                    }
+                                    if let Some(ids_in_cell) = grid.get(&key) {
+                                        candidates.extend(ids_in_cell.iter().copied());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    true
+                }
+            }
+            None => false,
+        };
+        let candidate_ref: &[u32] = if use_grid {
+            candidates.sort_unstable();
+            candidates.dedup();
+            &candidates
+        } else {
+            all_ids
+        };
         let mut interior: Vec<(f64, u32)> = Vec::new();
-        for &candidate in all_ids {
+        for &candidate in candidate_ref {
             if candidate == from || candidate == to {
                 continue;
             }
@@ -701,6 +771,11 @@ fn resolve_t_junctions(ids: &[u32], all_ids: &[u32], points: &[Vec3], tol: f64) 
 struct Welder {
     points: Vec<Vec3>,
     tol: f64,
+    /// Spatial hash with cell size = tolerance: points within tolerance of
+    /// each other always lie in the same or a neighbouring cell. Lookup order
+    /// is fixed (cell offsets in a fixed sequence), so representative choice
+    /// is deterministic.
+    grid: std::collections::HashMap<(i64, i64, i64), Vec<u32>>,
 }
 
 impl Welder {
@@ -708,17 +783,37 @@ impl Welder {
         Self {
             points: Vec::new(),
             tol,
+            grid: std::collections::HashMap::new(),
         }
     }
 
+    fn cell(&self, point: Vec3) -> (i64, i64, i64) {
+        (
+            (point.x / self.tol).floor() as i64,
+            (point.y / self.tol).floor() as i64,
+            (point.z / self.tol).floor() as i64,
+        )
+    }
+
     fn weld(&mut self, point: Vec3) -> u32 {
-        for (index, &existing) in self.points.iter().enumerate() {
-            if existing.distance(point) <= self.tol {
-                return index as u32;
+        let (cx, cy, cz) = self.cell(point);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(candidates) = self.grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                        for &index in candidates {
+                            if self.points[index as usize].distance(point) <= self.tol {
+                                return index;
+                            }
+                        }
+                    }
+                }
             }
         }
+        let id = self.points.len() as u32;
         self.points.push(point);
-        (self.points.len() - 1) as u32
+        self.grid.entry((cx, cy, cz)).or_default().push(id);
+        id
     }
 }
 

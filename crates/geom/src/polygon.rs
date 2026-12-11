@@ -20,8 +20,24 @@ pub fn split_polygon(polygon: &[Vec2], curve: &[Vec2]) -> Option<(Vec<Vec2>, Vec
         return None;
     }
     let mut hits: Vec<(usize, usize, f64, f64, Vec2)> = Vec::new();
+    // Bbox prefilter: most curve/edge pairs are disjoint.
+    let mut edge_min: Vec<Vec2> = Vec::with_capacity(n);
+    let mut edge_max: Vec<Vec2> = Vec::with_capacity(n);
+    for edge in 0..n {
+        let (a, b) = (polygon[edge], polygon[(edge + 1) % n]);
+        edge_min.push(a.min(b));
+        edge_max.push(a.max(b));
+    }
     for (segment, pair) in curve.windows(2).enumerate() {
+        let (lo, hi) = (pair[0].min(pair[1]), pair[0].max(pair[1]));
         for edge in 0..n {
+            if edge_max[edge].x < lo.x
+                || edge_min[edge].x > hi.x
+                || edge_max[edge].y < lo.y
+                || edge_min[edge].y > hi.y
+            {
+                continue;
+            }
             let (a, b) = (polygon[edge], polygon[(edge + 1) % n]);
             if let Some((s, t, point)) = segment_intersection(pair[0], pair[1], a, b) {
                 hits.push((segment, edge, s, t, point));
