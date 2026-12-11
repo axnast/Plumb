@@ -25,3 +25,6 @@ Thumbs.db
 
 # Local scratch
 /.scratch
+
+gate.log
+*.log
