@@ -11,8 +11,10 @@ pub mod boolean;
 pub mod bsp;
 pub mod bvh;
 pub mod chamfer;
+pub mod features;
 
 pub use boolean::{BooleanError, intersect_solids};
 pub use bsp::{BooleanOp, boolean_solids};
 pub use bvh::Bvh;
 pub use chamfer::{ChamferError, chamfer_edge};
+pub use features::{FeatureError, extrude_wire};
