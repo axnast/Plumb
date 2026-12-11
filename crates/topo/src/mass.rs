@@ -152,7 +152,8 @@ pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
             .surface(face.surface)
             .ok_or(MassError::DanglingReference)?;
         let sign = if face.same_sense { 1.0 } else { -1.0 };
-        let samples = boundary_samples(brep, loop_id, surface)?;
+        let (samples, corner) = boundary_samples(brep, loop_id, surface)?;
+        let samples = with_pole_detour(samples, surface, corner);
         // The boundary integral is orientation-sensitive while the region is
         // not: normalize the loop to counter-clockwise in parameter space.
         let signed_area: f64 = (0..samples.len())
@@ -211,15 +212,77 @@ pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
     })
 }
 
+/// Add the seam detour a pole-containing sphere face needs.
+///
+/// A face whose loop winds once around the azimuth (net parameter change of
+/// one full period) contains a pole in its interior. Its parameter region is
+/// then bounded by the loop plus two seam segments at the starting/ending
+/// azimuths and the pole latitude segment between them (which contributes
+/// nothing, as `dv = 0` there). Appending Gauss samples for the seam segments
+/// makes the boundary integral cover the whole region. Which pole is enclosed
+/// is decided by the mean latitude of the loop: primitive faces are below a
+/// hemisphere, so the enclosed pole is the nearer one.
+fn with_pole_detour(
+    samples: Vec<BoundarySample>,
+    surface: &crate::geom::SurfaceGeom,
+    corner: Vec2,
+) -> Vec<BoundarySample> {
+    if !matches!(surface, crate::geom::SurfaceGeom::Sphere(_)) || samples.len() < 2 {
+        return samples;
+    }
+    let periods = surface.periods();
+    let Some(period) = periods.0 else {
+        return samples;
+    };
+    let mut total_dx = 0.0;
+    for index in 0..samples.len() {
+        let current = samples[index].uv;
+        let next = samples[(index + 1) % samples.len()].uv;
+        total_dx += plumb_geom::wrap_delta(next - current, periods).x;
+    }
+    if total_dx.abs() < period * 0.5 {
+        return samples;
+    }
+    let mean_v = samples.iter().map(|sample| sample.uv.y).sum::<f64>() / samples.len() as f64;
+    let pole_lat = if mean_v >= 0.0 {
+        std::f64::consts::FRAC_PI_2
+    } else {
+        -std::f64::consts::FRAC_PI_2
+    };
+    let winding = (total_dx / period).round();
+    let u_start = corner.x;
+    let u_end = corner.x + winding * period;
+    let mut out = samples;
+    let seam = |out: &mut Vec<BoundarySample>, u: f64, from: f64, to: f64| {
+        const PANELS: usize = 8;
+        let span = (to - from) / PANELS as f64;
+        for panel in 0..PANELS {
+            for &(node, weight) in &GAUSS {
+                out.push(BoundarySample {
+                    uv: Vec2::new(u, from + span * (panel as f64 + node)),
+                    dv_dt: 1.0,
+                    weight: weight * span,
+                });
+            }
+        }
+    };
+    // Up/down the ending azimuth to the pole, across (dv = 0, omitted), then
+    // back down/up the starting azimuth to close the loop at the corner.
+    seam(&mut out, u_end, corner.y, pole_lat);
+    seam(&mut out, u_start, pole_lat, corner.y);
+    out
+}
+
 /// Gauss samples of one loop, in parameter space and unwrapped at seams.
 fn boundary_samples(
     brep: &Brep,
     loop_id: LoopId,
     surface: &crate::geom::SurfaceGeom,
-) -> Result<Vec<BoundarySample>, MassError> {
+) -> Result<(Vec<BoundarySample>, Vec2), MassError> {
     const SEGMENTS: usize = 8;
     let loop_ = brep.loop_(loop_id).ok_or(MassError::DanglingReference)?;
     let mut samples = Vec::new();
+    let mut corner_raw: Option<Vec2> = None;
     let mut previous_raw: Option<Vec2> = None;
     let mut previous_uv: Option<Vec2> = None;
     let mut coedge_id = *loop_
@@ -242,6 +305,14 @@ fn boundary_samples(
             crate::geom::CurveGeom::Line(_) => 1,
             _ => SEGMENTS,
         };
+        if corner_raw.is_none() {
+            let point = curve.eval(t0);
+            corner_raw = Some(
+                surface
+                    .invert(point)
+                    .unwrap_or_else(|| surface.closest_point(point).0),
+            );
+        }
         let span = (t1 - t0) / segments as f64;
         let periods = surface.periods();
         for segment in 0..segments {
@@ -272,7 +343,23 @@ fn boundary_samples(
     if coedge_id != loop_.coedges[0] {
         return Err(MassError::OpenLoop { loop_: loop_id });
     }
-    Ok(samples)
+    // The loop's starting corner, period-shifted next to the first sample.
+    let first_uv = samples
+        .first()
+        .map(|sample| sample.uv)
+        .unwrap_or(Vec2::ZERO);
+    let periods = surface.periods();
+    let shift = |value: f64, reference: f64, period: Option<f64>| match period {
+        Some(period) => ((reference - value) / period).round() * period,
+        None => 0.0,
+    };
+    let corner_raw = corner_raw.unwrap_or(first_uv);
+    let corner = corner_raw
+        + Vec2::new(
+            shift(corner_raw.x, first_uv.x, periods.0),
+            shift(corner_raw.y, first_uv.y, periods.1),
+        );
+    Ok((samples, corner))
 }
 
 #[cfg(test)]

@@ -638,6 +638,29 @@ mod sphere_torus_tests {
     }
 
     #[test]
+    fn rotated_sphere_measures_exactly() {
+        // A rotated sphere has faces containing a pole in their interior;
+        // the mass boundary integral must still be exact.
+        let radius = 3.0;
+        let rotation = plumb_math::Quat::from_axis_angle(Vec3::new(0.3, -0.7, 0.64), 1.1);
+        let transform = plumb_math::Transform::from_parts(rotation, Vec3::new(5.0, -2.0, 7.0), 1.0);
+        let brep = sphere_brep(radius).unwrap().transformed(transform);
+        let validation = crate::validate::validate(&brep).unwrap();
+        let volume = 4.0 / 3.0 * PI * radius.powi(3);
+        let area = 4.0 * PI * radius * radius;
+        assert!(
+            (validation.mass.volume - volume).abs() / volume < 1e-9,
+            "{} vs {volume}",
+            validation.mass.volume
+        );
+        assert!(
+            (validation.mass.area - area).abs() / area < 1e-9,
+            "{} vs {area}",
+            validation.mass.area
+        );
+    }
+
+    #[test]
     fn sphere_and_torus_reject_bad_dimensions() {
         assert!(sphere_brep(0.0).is_err());
         assert!(sphere_brep(f64::NAN).is_err());

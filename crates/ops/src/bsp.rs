@@ -487,6 +487,7 @@ pub(crate) fn stitch(
     let mut edge_map: BTreeMap<(u32, u32), EdgeId> = BTreeMap::new();
     let mut vertex_map: BTreeMap<u32, VertexId> = BTreeMap::new();
     let mut face_ids: Vec<FaceId> = Vec::new();
+    let mut face_edges: Vec<Vec<EdgeId>> = Vec::new();
     let mut surface_map: BTreeMap<(usize, plumb_topo::SurfaceId), plumb_topo::SurfaceId> =
         BTreeMap::new();
 
@@ -564,13 +565,45 @@ pub(crate) fn stitch(
             continue;
         }
         let loop_ = builder.add_loop(&uses);
+        face_edges.push(uses.iter().map(|&(edge, _)| edge).collect());
         face_ids.push(builder.add_face(surface, same_sense, &[loop_], tol.len));
     }
 
     if face_ids.is_empty() {
         return Err(BooleanError::Empty);
     }
-    builder.add_shell(&face_ids, true);
+    // One shell per edge-connected component: solids that only touch at a
+    // vertex (or are disjoint, or form a cavity) are separate shells, which
+    // is what the Euler check expects.
+    let mut edge_faces: BTreeMap<plumb_topo::EdgeId, Vec<usize>> = BTreeMap::new();
+    for (slot, edges) in face_edges.iter().enumerate() {
+        for &edge in edges {
+            edge_faces.entry(edge).or_default().push(slot);
+        }
+    }
+    let mut visited = vec![false; face_ids.len()];
+    for start in 0..face_ids.len() {
+        if visited[start] {
+            continue;
+        }
+        let mut component = Vec::new();
+        let mut stack = vec![start];
+        visited[start] = true;
+        while let Some(slot) = stack.pop() {
+            component.push(face_ids[slot]);
+            for &edge in &face_edges[slot] {
+                if let Some(neighbours) = edge_faces.get(&edge) {
+                    for &neighbour in neighbours {
+                        if !visited[neighbour] {
+                            visited[neighbour] = true;
+                            stack.push(neighbour);
+                        }
+                    }
+                }
+            }
+        }
+        builder.add_shell(&component, true);
+    }
     let brep = builder.finish().map_err(|_| BooleanError::DegenerateEdge)?;
     validate(&brep).map_err(BooleanError::InvalidResult)?;
     Ok(brep)
