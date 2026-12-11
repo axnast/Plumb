@@ -307,7 +307,6 @@ fn recut_to_loop(uv: &[Vec2], loop_uv: &[Vec2], periods: (Option<f64>, Option<f6
         // The loop's own cut: its first sample's value in this dimension (the
         // unwrapped loop starts there and spans one full period).
         let loop_lo = get(&loop_uv[0]);
-        let loop_hi = loop_lo + period;
         // Rotate at the seam crossing: just above the loop minimum for an
         // increasing sequence, just below the loop maximum for a decreasing
         // one. The tail shifts by one period in the direction of travel so
