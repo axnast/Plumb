@@ -196,11 +196,7 @@ fn align(points: Vec<Vec2>, loop_uv: &[Vec2], periods: (Option<f64>, Option<f64>
     }
     let centroid =
         loop_uv.iter().fold(Vec2::ZERO, |sum, &point| sum + point) / loop_uv.len() as f64;
-    // Align by centroid, not by the first point: for a closed chain the
-    // start point is arbitrary on the circle, and anchoring on it can shift
-    // the whole chain a full period away from the loop's copy.
-    let chain_centroid =
-        points.iter().fold(Vec2::ZERO, |sum, &point| sum + point) / points.len() as f64;
+    let chain_centroid = points[0];
     let shift_component = |value: f64, reference: f64, period: Option<f64>| match period {
         Some(period) => ((reference - value) / period).round() * period,
         None => 0.0,
@@ -308,24 +304,40 @@ fn recut_to_loop(uv: &[Vec2], loop_uv: &[Vec2], periods: (Option<f64>, Option<f6
         if hi - lo < period * 0.999 {
             continue;
         }
-        let loop_lo = loop_uv.iter().map(&get).fold(f64::INFINITY, f64::min);
-        // Rotate at the point just above the loop minimum: the sequence then
-        // spans [loop_lo, loop_lo + period] in the loop's own frame.
-        let start = (0..out.len())
-            .min_by(|&a, &b| {
-                (get(&out[a]) - loop_lo)
-                    .rem_euclid(period)
-                    .total_cmp(&(get(&out[b]) - loop_lo).rem_euclid(period))
-            })
-            .expect("non-empty chain");
+        // The loop's own cut: its first sample's value in this dimension (the
+        // unwrapped loop starts there and spans one full period).
+        let loop_lo = get(&loop_uv[0]);
+        let loop_hi = loop_lo + period;
+        // Rotate at the seam crossing: just above the loop minimum for an
+        // increasing sequence, just below the loop maximum for a decreasing
+        // one. The tail shifts by one period in the direction of travel so
+        // the rotated sequence stays continuous.
+        let decreasing = get(&out[out.len() - 1]) < get(&out[0]);
+        let start = if decreasing {
+            // First point at or below the loop minimum, going down.
+            (0..out.len())
+                .find(|&i| get(&out[i]) < loop_lo)
+                .unwrap_or(0)
+        } else {
+            (0..out.len())
+                .min_by(|&a, &b| {
+                    (get(&out[a]) - loop_lo)
+                        .rem_euclid(period)
+                        .total_cmp(&(get(&out[b]) - loop_lo).rem_euclid(period))
+                })
+                .expect("non-empty chain")
+        };
+        let tail_shift = if decreasing { -period } else { period };
         let mut rotated: Vec<Vec2> = Vec::with_capacity(out.len());
         for k in 0..out.len() {
             let index = (start + k) % out.len();
             let mut point = out[index];
-            if dim == 0 {
-                point.x += if k + start >= out.len() { period } else { 0.0 };
-            } else {
-                point.y += if k + start >= out.len() { period } else { 0.0 };
+            if k + start >= out.len() {
+                if dim == 0 {
+                    point.x += tail_shift;
+                } else {
+                    point.y += tail_shift;
+                }
             }
             rotated.push(point);
         }
@@ -341,7 +353,18 @@ fn recut_to_loop(uv: &[Vec2], loop_uv: &[Vec2], periods: (Option<f64>, Option<f6
         }
         out = rotated;
     }
-    out
+    // Rotation can duplicate the seam point (the chain's two ends are the
+    // same physical point a period apart): drop consecutive duplicates.
+    let mut deduped: Vec<Vec2> = Vec::with_capacity(out.len());
+    for point in out {
+        if deduped
+            .last()
+            .is_none_or(|&prev: &Vec2| prev.distance(point) > UV_ROUNDOFF)
+        {
+            deduped.push(point);
+        }
+    }
+    deduped
 }
 
 /// Distance from `point` to a closed polyline, modulo the surface periods:
@@ -1246,6 +1269,8 @@ fn extend_to_outside(
     // across it, by its actual distance plus a margin, so the split sees a
     // clean entry/exit even when the endpoint stops a trace step short.
     let band = tol.len * 10_000.0;
+    // Insert a new point beyond the boundary; the original endpoint must
+    // stay, or the split loses it (it becomes the exit/entry interior point).
     let extend_end = |out: &mut Vec<Vec2>, last: bool| {
         let index = if last { out.len() - 1 } else { 0 };
         let neighbor = if last { out[index - 1] } else { out[index + 1] };
@@ -1258,7 +1283,12 @@ fn extend_to_outside(
             return;
         }
         let direction = (out[index] - neighbor) / segment;
-        out[index] += direction * (distance + segment * 0.1 + tol.len);
+        let extended = out[index] + direction * (distance + segment * 0.1 + tol.len);
+        if last {
+            out.push(extended);
+        } else {
+            out.insert(0, extended);
+        }
     };
     extend_end(&mut out, false);
     extend_end(&mut out, true);

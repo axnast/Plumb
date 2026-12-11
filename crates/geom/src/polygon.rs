@@ -48,6 +48,8 @@ pub fn split_polygon(polygon: &[Vec2], curve: &[Vec2]) -> Option<(Vec<Vec2>, Vec
         return None;
     }
     hits.sort_by(|a, b| (a.0 as f64 + a.2).total_cmp(&(b.0 as f64 + b.2)));
+    // Endpoint-touch hits duplicate at shared vertices; keep one per point.
+    hits.dedup_by(|next, current| next.4 == current.4);
     let (entry_segment, entry_edge, entry_s, _, entry) = hits[0];
     let (exit_segment, exit_edge, exit_s, _, exit) = *hits.last()?;
     if entry_segment == exit_segment && entry_s > exit_s {
@@ -102,6 +104,31 @@ fn segment_intersection(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<(f64, f64,
         (p == Sign::Positive && q == Sign::Negative) || (p == Sign::Negative && q == Sign::Positive)
     };
     if !crosses(o1, o2) || !crosses(o3, o4) {
+        // Endpoint touches: a vertex lying exactly on the other segment is a
+        // crossing for splitting purposes (a chain point on a slanted seam
+        // edge, for instance). Collinear overlaps stay rejected.
+        let on_segment = |p: Vec2, from: Vec2, to: Vec2| (p - from).dot(p - to) <= 0.0;
+        let param = |p: Vec2, from: Vec2, to: Vec2| {
+            let direction = to - from;
+            let length2 = direction.length_squared();
+            if length2 == 0.0 {
+                0.0
+            } else {
+                ((p - from).dot(direction) / length2).clamp(0.0, 1.0)
+            }
+        };
+        if o1 == Sign::Zero && on_segment(c, a, b) {
+            return Some((param(c, a, b), 0.0, c));
+        }
+        if o2 == Sign::Zero && on_segment(d, a, b) {
+            return Some((param(d, a, b), 1.0, d));
+        }
+        if o3 == Sign::Zero && on_segment(a, c, d) {
+            return Some((0.0, param(a, c, d), a));
+        }
+        if o4 == Sign::Zero && on_segment(b, c, d) {
+            return Some((1.0, param(b, c, d), b));
+        }
         return None;
     }
     let r = b - a;
