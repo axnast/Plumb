@@ -130,74 +130,74 @@ struct BoundarySample {
 ///
 /// # Errors
 ///
-/// Returns [`MassError`] for dangling references, open loops or faces with
-/// holes.
+/// Returns [`MassError`] for dangling references or open loops. Faces with
+/// holes are integrated loop by loop, holes subtracting.
 pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
     let mut volume = 0.0;
     let mut area = 0.0;
     let mut moment = Vec3::ZERO;
 
     for (face_index, face) in brep.faces.iter().enumerate() {
-        if face.loops.len() > 1 {
-            return Err(MassError::MultipleLoopsUnsupported {
-                face: FaceId(face_index as u32),
-            });
-        }
-        let Some(&loop_id) = face.loops.first() else {
+        if face.loops.is_empty() {
             return Err(MassError::DegenerateLoop {
                 face: FaceId(face_index as u32),
             });
-        };
+        }
         let surface = brep
             .surface(face.surface)
             .ok_or(MassError::DanglingReference)?;
         let sign = if face.same_sense { 1.0 } else { -1.0 };
-        let (samples, corner) = boundary_samples(brep, loop_id, surface)?;
-        let samples = with_pole_detour(samples, surface, corner);
-        // The boundary integral is orientation-sensitive while the region is
-        // not: normalize the loop to counter-clockwise in parameter space.
-        let signed_area: f64 = (0..samples.len())
-            .map(|i| samples[i].uv.cross(samples[(i + 1) % samples.len()].uv))
-            .sum();
-        let orientation = if signed_area < 0.0 { -1.0 } else { 1.0 };
-        let u0 = samples
-            .iter()
-            .map(|sample| sample.uv.x)
-            .fold(f64::INFINITY, f64::min);
-        let mut face_area = 0.0;
-        let mut face_volume = 0.0;
-        let mut face_moment = Vec3::ZERO;
+        // Outer loop first, then holes: each loop is normalized to
+        // counter-clockwise in parameter space and holes subtract.
+        for (loop_index, &loop_id) in face.loops.iter().enumerate() {
+            let loop_sign = if loop_index == 0 { 1.0 } else { -1.0 };
+            let (samples, corner) = boundary_samples(brep, loop_id, surface)?;
+            let samples = with_pole_detour(samples, surface, corner);
+            // The boundary integral is orientation-sensitive while the region is
+            // not: normalize the loop to counter-clockwise in parameter space.
+            let signed_area: f64 = (0..samples.len())
+                .map(|i| samples[i].uv.cross(samples[(i + 1) % samples.len()].uv))
+                .sum();
+            let orientation = if signed_area < 0.0 { -1.0 } else { 1.0 };
+            let u0 = samples
+                .iter()
+                .map(|sample| sample.uv.x)
+                .fold(f64::INFINITY, f64::min);
+            let mut face_area = 0.0;
+            let mut face_volume = 0.0;
+            let mut face_moment = Vec3::ZERO;
 
-        for sample in samples {
-            let v = sample.uv.y;
-            let measure = sample.dv_dt * sample.weight;
+            for sample in samples {
+                let v = sample.uv.y;
+                let measure = sample.dv_dt * sample.weight;
 
-            let h_volume: f64 = integrate(u0, sample.uv.x, |s| {
-                let uv = Vec2::new(s, v);
-                let p = surface.eval(uv);
-                let (ru, rv) = surface.d1(uv);
-                sign * p.dot(ru.cross(rv))
-            });
-            face_volume += h_volume * measure / 3.0;
+                let h_volume: f64 = integrate(u0, sample.uv.x, |s| {
+                    let uv = Vec2::new(s, v);
+                    let p = surface.eval(uv);
+                    let (ru, rv) = surface.d1(uv);
+                    sign * p.dot(ru.cross(rv))
+                });
+                face_volume += h_volume * measure / 3.0;
 
-            let h_area: f64 = integrate(u0, sample.uv.x, |s| {
-                let (ru, rv) = surface.d1(Vec2::new(s, v));
-                ru.cross(rv).length()
-            });
-            face_area += h_area * measure;
+                let h_area: f64 = integrate(u0, sample.uv.x, |s| {
+                    let (ru, rv) = surface.d1(Vec2::new(s, v));
+                    ru.cross(rv).length()
+                });
+                face_area += h_area * measure;
 
-            let h_moment: Vec3 = integrate(u0, sample.uv.x, |s| {
-                let uv = Vec2::new(s, v);
-                let p = surface.eval(uv);
-                let (ru, rv) = surface.d1(uv);
-                p * (sign * p.dot(ru.cross(rv)))
-            });
-            face_moment += h_moment * (measure * 0.5);
+                let h_moment: Vec3 = integrate(u0, sample.uv.x, |s| {
+                    let uv = Vec2::new(s, v);
+                    let p = surface.eval(uv);
+                    let (ru, rv) = surface.d1(uv);
+                    p * (sign * p.dot(ru.cross(rv)))
+                });
+                face_moment += h_moment * (measure * 0.5);
+            }
+            volume += loop_sign * orientation * face_volume;
+            moment += face_moment * (loop_sign * orientation);
+            // The area is a region property: independent of the loop's orientation.
+            area += loop_sign * face_area.abs();
         }
-        volume += orientation * face_volume;
-        moment += face_moment * orientation;
-        // The area is a region property: independent of the loop's orientation.
-        area += face_area.abs();
     }
 
     let centroid = if volume != 0.0 {

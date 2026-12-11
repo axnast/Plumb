@@ -37,6 +37,8 @@ pub(crate) struct Polygon {
     /// The face sense when the caller already knows it; the stitch otherwise
     /// derives it from the normal at the piece centroid.
     pub(crate) same_sense: Option<bool>,
+    /// Hole loops of this piece, each wound opposite to `vertices`.
+    pub(crate) holes: Vec<Vec<Vec3>>,
 }
 
 impl Polygon {
@@ -49,11 +51,15 @@ impl Polygon {
             normal,
             surface: None,
             same_sense: None,
+            holes: Vec::new(),
         })
     }
 
     fn flip(&mut self) {
         self.vertices.reverse();
+        for hole in &mut self.holes {
+            hole.reverse();
+        }
         self.normal = -self.normal;
     }
 
@@ -466,18 +472,18 @@ pub(crate) fn stitch(
     sources: &[&Brep],
 ) -> Result<Brep, BooleanError> {
     let mut welder = Welder::new(tol.len);
-    let welded: Vec<Vec<u32>> = polygons
+    // Welded vertex ids per polygon: outer ring first, then each hole ring.
+    let welded: Vec<Vec<Vec<u32>>> = polygons
         .iter()
         .map(|polygon| {
-            polygon
-                .vertices
-                .iter()
-                .map(|&point| welder.weld(point))
+            std::iter::once(&polygon.vertices)
+                .chain(polygon.holes.iter())
+                .map(|ring| ring.iter().map(|&point| welder.weld(point)).collect())
                 .collect()
         })
         .collect();
     let all_ids: Vec<u32> = {
-        let mut ids: Vec<u32> = welded.iter().flatten().copied().collect();
+        let mut ids: Vec<u32> = welded.iter().flatten().flatten().copied().collect();
         ids.sort_unstable();
         ids.dedup();
         ids
@@ -491,8 +497,8 @@ pub(crate) fn stitch(
     let mut surface_map: BTreeMap<(usize, plumb_topo::SurfaceId), plumb_topo::SurfaceId> =
         BTreeMap::new();
 
-    for (polygon, ids) in polygons.iter().zip(&welded) {
-        let ids = resolve_t_junctions(ids, &all_ids, &welder.points, tol.len);
+    for (polygon, rings) in polygons.iter().zip(&welded) {
+        let ids = resolve_t_junctions(&rings[0], &all_ids, &welder.points, tol.len);
         if ids.len() < 3 {
             continue;
         }
@@ -533,40 +539,39 @@ pub(crate) fn stitch(
                 (builder.add_surface(SurfaceGeom::Plane(plane)), true)
             }
         };
-        let mut uses = Vec::with_capacity(ids.len());
-        for index in 0..ids.len() {
-            let from = ids[index];
-            let to = ids[(index + 1) % ids.len()];
-            if from == to {
+        let mut loops = Vec::with_capacity(rings.len());
+        let mut all_edges = Vec::new();
+        for ring in rings {
+            let ring_ids = resolve_t_junctions(ring, &all_ids, &welder.points, tol.len);
+            if ring_ids.len() < 3 && loops.is_empty() {
+                // Degenerate outer ring: skip the whole piece.
+                loops.clear();
+                break;
+            }
+            let uses = ring_uses(
+                &mut builder,
+                &mut edge_map,
+                &mut vertex_map,
+                &welder.points,
+                &ring_ids,
+                tol,
+            )?;
+            if uses.len() < 3 {
+                if loops.is_empty() {
+                    // Degenerate outer ring: skip the whole piece.
+                    loops.clear();
+                    break;
+                }
                 continue;
             }
-            let key = (from.min(to), from.max(to));
-            let edge = match edge_map.get(&key) {
-                Some(&edge) => edge,
-                None => {
-                    let p0 = welder.points[key.0 as usize];
-                    let p1 = welder.points[key.1 as usize];
-                    let line = Line::new(p0, p1 - p0).ok_or(BooleanError::DegenerateEdge)?;
-                    let curve = builder.add_curve(plumb_topo::CurveGeom::Line(line));
-                    let v0 = *vertex_map
-                        .entry(key.0)
-                        .or_insert_with(|| builder.add_vertex(p0, tol.len));
-                    let v1 = *vertex_map
-                        .entry(key.1)
-                        .or_insert_with(|| builder.add_vertex(p1, tol.len));
-                    let edge = builder.add_edge(curve, v0, v1, 0.0, p0.distance(p1), tol.len);
-                    edge_map.insert(key, edge);
-                    edge
-                }
-            };
-            uses.push((edge, from < to));
+            all_edges.extend(uses.iter().map(|&(edge, _)| edge));
+            loops.push(builder.add_loop(&uses));
         }
-        if uses.len() < 3 {
+        if loops.is_empty() {
             continue;
         }
-        let loop_ = builder.add_loop(&uses);
-        face_edges.push(uses.iter().map(|&(edge, _)| edge).collect());
-        face_ids.push(builder.add_face(surface, same_sense, &[loop_], tol.len));
+        face_edges.push(all_edges);
+        face_ids.push(builder.add_face(surface, same_sense, &loops, tol.len));
     }
 
     if face_ids.is_empty() {
@@ -607,6 +612,47 @@ pub(crate) fn stitch(
     let brep = builder.finish().map_err(|_| BooleanError::DegenerateEdge)?;
     validate(&brep).map_err(BooleanError::InvalidResult)?;
     Ok(brep)
+}
+
+/// Build `(edge, sense)` uses for one welded ring, sharing edges through
+/// `edge_map` so neighbouring faces pair their coedges.
+fn ring_uses(
+    builder: &mut BrepBuilder,
+    edge_map: &mut BTreeMap<(u32, u32), EdgeId>,
+    vertex_map: &mut BTreeMap<u32, VertexId>,
+    points: &[Vec3],
+    ids: &[u32],
+    tol: Tol,
+) -> Result<Vec<(EdgeId, bool)>, BooleanError> {
+    let mut uses = Vec::with_capacity(ids.len());
+    for index in 0..ids.len() {
+        let from = ids[index];
+        let to = ids[(index + 1) % ids.len()];
+        if from == to {
+            continue;
+        }
+        let key = (from.min(to), from.max(to));
+        let edge = match edge_map.get(&key) {
+            Some(&edge) => edge,
+            None => {
+                let p0 = points[key.0 as usize];
+                let p1 = points[key.1 as usize];
+                let line = Line::new(p0, p1 - p0).ok_or(BooleanError::DegenerateEdge)?;
+                let curve = builder.add_curve(plumb_topo::CurveGeom::Line(line));
+                let v0 = *vertex_map
+                    .entry(key.0)
+                    .or_insert_with(|| builder.add_vertex(p0, tol.len));
+                let v1 = *vertex_map
+                    .entry(key.1)
+                    .or_insert_with(|| builder.add_vertex(p1, tol.len));
+                let edge = builder.add_edge(curve, v0, v1, 0.0, p0.distance(p1), tol.len);
+                edge_map.insert(key, edge);
+                edge
+            }
+        };
+        uses.push((edge, from < to));
+    }
+    Ok(uses)
 }
 
 /// Insert any welded vertex that lies strictly inside an edge, in order.

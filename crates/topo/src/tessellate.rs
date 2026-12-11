@@ -2,8 +2,9 @@
 //!
 //! Edge samples are computed once per edge and shared by both adjacent faces,
 //! so the output mesh is watertight by construction. Face interiors are
-//! triangulated in parameter space by ear clipping. Planar faces are supported
-//! today; curved-face refinement is the next increment.
+//! triangulated in parameter space by ear clipping; holes are bridged into
+//! the outer polygon first. Curved faces are refined within the sagitta bound
+//! with boundary segments held fixed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -67,8 +68,8 @@ pub fn tessellate(brep: &Brep, tol: Tol) -> Result<Mesh, TessError> {
         let surface = brep
             .surface(face.surface)
             .ok_or(TessError::DanglingReference)?;
-        if face.loops.len() != 1 {
-            return Err(TessError::MultipleLoopsUnsupported { face: face_id });
+        if face.loops.is_empty() {
+            return Err(TessError::DegenerateLoop { face: face_id });
         }
         let (points, uv) = loop_samples(brep, face.loops[0], surface, tol, &mut cache)?;
         if points.len() < 3 {
@@ -92,6 +93,23 @@ pub fn tessellate(brep: &Brep, tol: Tol) -> Result<Mesh, TessError> {
         }
         let polygon: Vec<Vec2> = order.iter().map(|&i| uv[i as usize]).collect();
         let ordered_points: Vec<Vec3> = order.iter().map(|&i| points[i as usize]).collect();
+        // Holes: bridge each hole loop into the outer polygon so the existing
+        // single-polygon triangulation paths apply unchanged.
+        let (polygon, ordered_points) = if face.loops.len() > 1 {
+            let mut holes = Vec::with_capacity(face.loops.len() - 1);
+            for &hole_loop in &face.loops[1..] {
+                let (hole_points, hole_uv) =
+                    loop_samples(brep, hole_loop, surface, tol, &mut cache)?;
+                if hole_points.len() < 3 {
+                    return Err(TessError::DegenerateLoop { face: face_id });
+                }
+                holes.push((hole_uv, hole_points));
+            }
+            bridge_holes(polygon, ordered_points, holes)
+                .ok_or(TessError::Untriangulable { face: face_id })?
+        } else {
+            (polygon, ordered_points)
+        };
         let triangles = triangulate(&polygon).ok_or(TessError::Untriangulable { face: face_id })?;
 
         if surface.as_plane().is_some() {
@@ -157,6 +175,138 @@ pub fn tessellate(brep: &Brep, tol: Tol) -> Result<Mesh, TessError> {
     // different parameter values (a pole, a seam) can differ in its last bits.
     snap_coincident(&mut positions);
     Ok(Mesh::with_normals(positions, normals, indices))
+}
+
+/// Whether `point` is strictly inside `polygon` (exact `orient2d` parity).
+fn point_in_polygon(point: Vec2, polygon: &[Vec2]) -> bool {
+    use plumb_math::Sign;
+    let mut inside = false;
+    let n = polygon.len();
+    for index in 0..n {
+        let a = polygon[index];
+        let b = polygon[(index + 1) % n];
+        let side = plumb_math::orient2d(a, b, point);
+        let crosses = (a.y > point.y) != (b.y > point.y);
+        if crosses {
+            match side {
+                Sign::Positive if b.y > a.y => inside = !inside,
+                Sign::Negative if b.y < a.y => inside = !inside,
+                _ => {}
+            }
+        }
+    }
+    inside
+}
+
+/// Whether segments `ab` and `cd` properly cross (exact `orient2d` test).
+fn segments_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    use plumb_math::Sign;
+    let opposite = |p: Sign, q: Sign| {
+        (p == Sign::Positive && q == Sign::Negative) || (p == Sign::Negative && q == Sign::Positive)
+    };
+    opposite(plumb_math::orient2d(a, b, c), plumb_math::orient2d(a, b, d))
+        && opposite(plumb_math::orient2d(c, d, a), plumb_math::orient2d(c, d, b))
+}
+
+/// Bridge every hole into the outer polygon, returning one weakly simple
+/// polygon (bridge vertices duplicated) and its matching 3D points.
+///
+/// Holes must be wound opposite to the outer polygon. Each hole is connected
+/// from its rightmost point to the nearest visible vertex of the growing
+/// polygon; visibility is decided with exact `orient2d` tests.
+fn bridge_holes(
+    outer_uv: Vec<Vec2>,
+    outer_points: Vec<Vec3>,
+    mut holes: Vec<(Vec<Vec2>, Vec<Vec3>)>,
+) -> Option<(Vec<Vec2>, Vec<Vec3>)> {
+    let signed_area = |polygon: &[Vec2]| -> f64 {
+        (0..polygon.len())
+            .map(|i| polygon[i].cross(polygon[(i + 1) % polygon.len()]))
+            .sum()
+    };
+    let outer_sign = signed_area(&outer_uv).signum();
+    for (hole_uv, hole_points) in &mut holes {
+        if signed_area(hole_uv).signum() == outer_sign {
+            hole_uv.reverse();
+            hole_points.reverse();
+        }
+    }
+    holes.sort_by(|a, b| {
+        let rightmost = |hole: &(Vec<Vec2>, Vec<Vec3>)| {
+            hole.0.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max)
+        };
+        rightmost(b).total_cmp(&rightmost(a))
+    });
+
+    let mut merged_uv = outer_uv;
+    let mut merged_points = outer_points;
+    for (hole_uv, hole_points) in holes {
+        let hole_start = (0..hole_uv.len())
+            .max_by(|&a, &b| {
+                hole_uv[a]
+                    .x
+                    .total_cmp(&hole_uv[b].x)
+                    .then(hole_uv[a].y.total_cmp(&hole_uv[b].y))
+            })
+            .expect("non-empty hole");
+        let anchor = hole_uv[hole_start];
+        let mut candidates: Vec<usize> = (0..merged_uv.len()).collect();
+        candidates.sort_by(|&a, &b| {
+            merged_uv[a]
+                .distance(anchor)
+                .total_cmp(&merged_uv[b].distance(anchor))
+        });
+        let mut bridge_at: Option<usize> = None;
+        'candidates: for candidate in candidates {
+            let target = merged_uv[candidate];
+            let midpoint = (anchor + target) * 0.5;
+            if !point_in_polygon(midpoint, &merged_uv) || point_in_polygon(midpoint, &hole_uv) {
+                continue;
+            }
+            let n = merged_uv.len();
+            for index in 0..n {
+                if index == candidate || (index + 1) % n == candidate {
+                    continue;
+                }
+                if segments_cross(anchor, target, merged_uv[index], merged_uv[(index + 1) % n]) {
+                    continue 'candidates;
+                }
+            }
+            let hn = hole_uv.len();
+            for index in 0..hn {
+                if index == hole_start || (index + 1) % hn == hole_start {
+                    continue;
+                }
+                if segments_cross(anchor, target, hole_uv[index], hole_uv[(index + 1) % hn]) {
+                    continue 'candidates;
+                }
+            }
+            bridge_at = Some(candidate);
+            break;
+        }
+        let candidate = bridge_at?;
+        // Splice: [0..=candidate] + hole rotated from `hole_start` + back
+        // through the bridge + (candidate+1..).
+        let rotated_uv: Vec<Vec2> = (0..hole_uv.len())
+            .map(|k| hole_uv[(hole_start + k) % hole_uv.len()])
+            .collect();
+        let rotated_points: Vec<Vec3> = (0..hole_points.len())
+            .map(|k| hole_points[(hole_start + k) % hole_points.len()])
+            .collect();
+        let mut new_uv: Vec<Vec2> = merged_uv[..=candidate].to_vec();
+        let mut new_points: Vec<Vec3> = merged_points[..=candidate].to_vec();
+        new_uv.extend(rotated_uv.iter().copied());
+        new_points.extend(rotated_points.iter().copied());
+        new_uv.push(hole_uv[hole_start]);
+        new_points.push(hole_points[hole_start]);
+        new_uv.push(merged_uv[candidate]);
+        new_points.push(merged_points[candidate]);
+        new_uv.extend(merged_uv[candidate + 1..].iter().copied());
+        new_points.extend(merged_points[candidate + 1..].iter().copied());
+        merged_uv = new_uv;
+        merged_points = new_points;
+    }
+    Some((merged_uv, merged_points))
 }
 
 fn loop_samples(
@@ -410,11 +560,17 @@ fn ear_clip(polygon: &[Vec2]) -> Option<Vec<[u32; 3]>> {
             if !is_convex(a, b, c) {
                 continue;
             }
+            // Bridge vertices duplicated by hole bridging coincide with a
+            // triangle vertex; they must not block ears.
             if indices.iter().any(|&other| {
+                let point = polygon[other as usize];
                 other != prev
                     && other != cur
                     && other != next
-                    && in_triangle(polygon[other as usize], a, b, c)
+                    && point != a
+                    && point != b
+                    && point != c
+                    && in_triangle(point, a, b, c)
             }) {
                 continue;
             }

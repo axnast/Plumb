@@ -555,6 +555,8 @@ struct Region {
     surface_id: SurfaceId,
     same_sense: bool,
     uv: Vec<Vec2>,
+    /// Hole loops in parameter space, wound opposite to `uv`.
+    holes_uv: Vec<Vec<Vec2>>,
     /// Every uv vertex with its 3D point, used to resolve the final polygon.
     known: Vec<(Vec2, Vec3)>,
 }
@@ -583,9 +585,17 @@ impl Region {
         self.surface.eval(point)
     }
 
+    fn contains(&self, point: Vec2) -> bool {
+        inside(point, &self.uv) == Some(true)
+            && self
+                .holes_uv
+                .iter()
+                .all(|hole| inside(point, hole) != Some(true))
+    }
+
     fn interior_point(&self) -> Option<Vec2> {
         let centroid = self.uv.iter().fold(Vec2::ZERO, |sum, &p| sum + p) / self.uv.len() as f64;
-        if inside(centroid, &self.uv) == Some(true) {
+        if self.contains(centroid) {
             return Some(centroid);
         }
         let n = self.uv.len();
@@ -594,8 +604,19 @@ impl Region {
             let b = self.uv[index];
             let c = self.uv[(index + 1) % n];
             let center = (a + b + c) / 3.0;
-            if inside(center, &self.uv) == Some(true) {
+            if self.contains(center) {
                 return Some(center);
+            }
+        }
+        // Fall back to points inset from edge midpoints toward the centroid,
+        // for regions whose centroid and vertex triangles land in a hole.
+        for index in 0..n {
+            let midpoint = (self.uv[index] + self.uv[(index + 1) % n]) * 0.5;
+            for t in [0.25, 0.5, 0.75] {
+                let candidate = midpoint.lerp(centroid, t);
+                if self.contains(candidate) {
+                    return Some(candidate);
+                }
             }
         }
         None
@@ -687,21 +708,24 @@ pub(crate) fn boolean_arrangement(
                 interior.known.push((*uv, *xyz));
             }
             regions.push(interior);
-            // The complement is a face with a hole, which the downstream mass
-            // and tessellation kernels do not support. Classify it first: it is
-            // only a problem when the operation keeps it.
-            let complement = face.loop_uv.clone();
-            let sample = complement
-                .iter()
-                .find(|&&p| inside(p, &interior_uv) != Some(true))
-                .copied();
-            if let Some(sample) = sample {
-                let sample3d = face.surface.eval(sample);
-                let location = locate_against(face.solid, sample3d, a, b, tol, &mut classifiers)?;
-                if keep(op, face.solid == 0, location).is_some() {
-                    return Err(BooleanError::UnsupportedHole);
-                }
+            // The complement is a face with a hole: the original loop with the
+            // closed curve as its hole, wound opposite to the outer loop.
+            let outer_area: f64 = (0..face.loop_uv.len())
+                .map(|i| face.loop_uv[i].cross(face.loop_uv[(i + 1) % face.loop_uv.len()]))
+                .sum();
+            let mut hole_uv = interior_uv.clone();
+            let hole_area: f64 = (0..hole_uv.len())
+                .map(|i| hole_uv[i].cross(hole_uv[(i + 1) % hole_uv.len()]))
+                .sum();
+            if hole_area * outer_area > 0.0 {
+                hole_uv.reverse();
             }
+            let mut complement = base_region(face, face.loop_uv.clone());
+            complement.holes_uv.push(hole_uv);
+            for (uv, xyz) in chain.uv.iter().zip(&chain.xyz) {
+                complement.known.push((*uv, *xyz));
+            }
+            regions.push(complement);
         } else {
             let mut pieces_uv = vec![face.loop_uv.clone()];
             for chain in &chains {
@@ -758,6 +782,13 @@ pub(crate) fn boolean_arrangement(
             if let Some(mut polygon) = Polygon::new(vertices, normal) {
                 polygon.surface = Some((region.solid, region.surface_id));
                 polygon.same_sense = Some(region.same_sense != flip);
+                for hole_uv in &region.holes_uv {
+                    let mut hole: Vec<Vec3> = hole_uv.iter().map(|&p| region.resolve(p)).collect();
+                    if flip {
+                        hole.reverse();
+                    }
+                    polygon.holes.push(hole);
+                }
                 pieces.push(polygon);
             }
         }
@@ -776,6 +807,7 @@ fn base_region(face: &FaceData, uv: Vec<Vec2>) -> Region {
         surface_id: face.surface_id,
         same_sense: face.same_sense,
         uv,
+        holes_uv: Vec::new(),
         known: Vec::new(),
     }
 }
@@ -881,6 +913,38 @@ mod tests {
             (mass.volume - expected).abs() / expected < 1e-6,
             "{} vs {expected}",
             mass.volume
+        );
+    }
+
+    #[test]
+    fn cylinder_through_box_union_leaves_holed_faces() {
+        let cylinder = cylinder_brep(1.0, 4.0).expect("cylinder").transformed(
+            plumb_math::Transform::from_parts(
+                plumb_math::Quat::IDENTITY,
+                Vec3::new(0.0, 0.0, -2.0),
+                1.0,
+            ),
+        );
+        let block = box_brep(Vec3::new(4.0, 4.0, 2.0)).expect("box");
+        let result = crate::bsp::boolean_solids(&cylinder, &block, BooleanOp::Union, Tol::STANDARD)
+            .unwrap_or_else(|error| panic!("{error}"));
+        // Box faces really are holed in the result.
+        assert!(
+            result.faces.iter().any(|face| face.loops.len() > 1),
+            "expected a face with a hole"
+        );
+        let mass = mass_properties(&result).expect("mass");
+        let expected = 32.0 + 2.0 * PI;
+        assert!(
+            (mass.volume - expected).abs() / expected < 1e-6,
+            "{} vs {expected}",
+            mass.volume
+        );
+        let tol = Tol::new(1e-3, plumb_math::TOL_ANG); // numeric-const: coarse tolerance keeps the test fast
+        let mesh = plumb_topo::tessellate(&result, tol).expect("tessellate");
+        assert!(
+            mesh.is_watertight(),
+            "union tessellation must be watertight"
         );
     }
 
