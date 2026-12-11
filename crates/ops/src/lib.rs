@@ -10,7 +10,9 @@ pub mod arrangement;
 pub mod boolean;
 pub mod bsp;
 pub mod bvh;
+pub mod chamfer;
 
 pub use boolean::{BooleanError, intersect_solids};
 pub use bsp::{BooleanOp, boolean_solids};
 pub use bvh::Bvh;
+pub use chamfer::{ChamferError, chamfer_edge};
