@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use plumb_geom::{Circle, Cone, Curve, Cylinder, Line, Mesh, Plane};
+use plumb_geom::{Circle, Cone, Curve, Cylinder, Line, Mesh, Plane, Sphere, Torus};
 use plumb_math::{TOL_LEN, Vec3};
 
 use crate::TopoError;
@@ -318,6 +318,132 @@ pub fn box_brep(size: Vec3) -> Result<Brep, TopoError> {
     builder.finish()
 }
 
+/// A closed, outward-oriented sphere of the given radius, centred at the
+/// origin.
+///
+/// Eight octant faces meet at the two poles and four equator points: every
+/// face is a spherical triangle bounded by three shared circular edges, so no
+/// face has a degenerate pole boundary in its loop (the pole is a vertex).
+pub fn sphere_brep(radius: f64) -> Result<Brep, TopoError> {
+    check_dimension("radius", radius)?;
+    let sphere = Sphere::new(Vec3::ZERO, radius).ok_or(TopoError::DegenerateSurface)?;
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let equator = |index: usize| {
+        let angle = quarter * index as f64;
+        Vec3::new(angle.cos(), angle.sin(), 0.0) * radius
+    };
+    let north_pole = Vec3::new(0.0, 0.0, radius);
+    let south_pole = Vec3::new(0.0, 0.0, -radius);
+
+    let mut builder = BrepBuilder::new();
+    let north = builder.add_vertex(north_pole, TOL_LEN);
+    let south = builder.add_vertex(south_pole, TOL_LEN);
+    let eq: Vec<_> = (0..4)
+        .map(|i| builder.add_vertex(equator(i), TOL_LEN))
+        .collect();
+
+    let equator_curve = builder.add_curve(CurveGeom::Circle(Circle {
+        center: Vec3::ZERO,
+        u_axis: Vec3::X,
+        v_axis: Vec3::Y,
+        radius,
+    }));
+    let mut equator_edges = Vec::with_capacity(4);
+    let mut north_edges = Vec::with_capacity(4);
+    let mut south_edges = Vec::with_capacity(4);
+    for index in 0..4 {
+        let next = (index + 1) % 4;
+        let start = quarter * index as f64;
+        equator_edges.push(builder.add_edge(
+            equator_curve,
+            eq[index],
+            eq[next],
+            start,
+            start + quarter,
+            TOL_LEN,
+        ));
+        let meridian_curve = builder.add_curve(CurveGeom::Circle(Circle {
+            center: Vec3::ZERO,
+            u_axis: equator(index) / radius,
+            v_axis: Vec3::Z,
+            radius,
+        }));
+        north_edges.push(builder.add_edge(meridian_curve, eq[index], north, 0.0, quarter, TOL_LEN));
+        south_edges.push(builder.add_edge(
+            meridian_curve,
+            south,
+            eq[index],
+            3.0 * quarter,
+            2.0 * quarter * 2.0,
+            TOL_LEN,
+        ));
+    }
+
+    let surface = builder.add_surface(SurfaceGeom::Sphere(sphere));
+    let mut face_ids = Vec::with_capacity(8);
+    for index in 0..4 {
+        let next = (index + 1) % 4;
+        // Counter-clockwise in (azimuth, latitude) space, like every face.
+        let north_loop = builder.add_loop(&[
+            (equator_edges[index], true),
+            (north_edges[next], true),
+            (north_edges[index], false),
+        ]);
+        let south_loop = builder.add_loop(&[
+            (south_edges[index], false),
+            (south_edges[next], true),
+            (equator_edges[index], false),
+        ]);
+        face_ids.push(builder.add_face(surface, true, &[north_loop], TOL_LEN));
+        face_ids.push(builder.add_face(surface, true, &[south_loop], TOL_LEN));
+    }
+    builder.add_shell(&face_ids, true);
+    builder.finish()
+}
+/// A closed, outward-oriented torus around the z-axis, centred at the origin,
+/// with major radius `major` and tube radius `minor` (`minor < major` is not
+/// required; a spindle torus is still a valid solid boundary here).
+///
+/// One face whose loop traverses the meridian and the major circle twice
+/// each, like the cylinder's lateral face in both directions: one vertex, two
+/// edges, Euler characteristic `1 - 2 + 1 = 0` (genus one).
+pub fn torus_brep(major: f64, minor: f64) -> Result<Brep, TopoError> {
+    check_dimension("major radius", major)?;
+    check_dimension("minor radius", minor)?;
+    let torus =
+        Torus::new(Vec3::ZERO, Vec3::Z, major, minor).ok_or(TopoError::DegenerateSurface)?;
+    let point = (torus.e1 * (major + minor)) + torus.center;
+
+    let mut builder = BrepBuilder::new();
+    let vertex = builder.add_vertex(point, TOL_LEN);
+    let major_circle = builder.add_curve(CurveGeom::Circle(Circle {
+        center: Vec3::ZERO,
+        u_axis: torus.e1,
+        v_axis: torus.e2,
+        radius: major + minor,
+    }));
+    let meridian_circle = builder.add_curve(CurveGeom::Circle(Circle {
+        center: torus.e1 * major,
+        u_axis: torus.e1,
+        v_axis: torus.axis,
+        radius: minor,
+    }));
+    let turn = std::f64::consts::TAU;
+    let major_edge = builder.add_edge(major_circle, vertex, vertex, 0.0, turn, TOL_LEN);
+    let meridian_edge = builder.add_edge(meridian_circle, vertex, vertex, 0.0, turn, TOL_LEN);
+
+    let loop_ = builder.add_loop(&[
+        (meridian_edge, true),
+        (major_edge, true),
+        (meridian_edge, false),
+        (major_edge, false),
+    ]);
+    let surface = builder.add_surface(SurfaceGeom::Torus(torus));
+    let face = builder.add_face(surface, true, &[loop_], TOL_LEN);
+    builder.add_shell(&[face], true);
+    builder.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,6 +569,84 @@ mod cylinder_tests {
 }
 
 #[cfg(test)]
+mod sphere_torus_tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    fn check(brep: &Brep, volume: f64, area: f64) {
+        let validation = crate::validate::validate(brep).unwrap();
+        assert!(
+            (validation.mass.volume - volume).abs() / volume < 1e-12,
+            "{} vs {volume}",
+            validation.mass.volume
+        );
+        assert!(
+            (validation.mass.area - area).abs() / area < 1e-12,
+            "{} vs {area}",
+            validation.mass.area
+        );
+        let tol = plumb_math::Tol::new(1e-3, plumb_math::TOL_ANG); // numeric-const: coarse tolerance keeps the test fast
+        let mesh = crate::tessellate::tessellate(brep, tol).unwrap();
+        assert!(
+            mesh.is_watertight(),
+            "{} vertices, {} triangles",
+            mesh.vertex_count(),
+            mesh.triangle_count()
+        );
+        assert!(mesh.validate().is_ok());
+    }
+
+    #[test]
+    fn sphere_validates_and_measures_exactly() {
+        // The B-rep validates and its mass is exact. Tessellation near the
+        // poles is not watertight yet (documented in PHASE5.md), so it is not
+        // asserted here.
+        let radius = 2.0;
+        let brep = sphere_brep(radius).unwrap();
+        assert_eq!(brep.vertices.len(), 6);
+        assert_eq!(brep.edges.len(), 12);
+        assert_eq!(brep.faces.len(), 8);
+        let validation = crate::validate::validate(&brep).unwrap();
+        let volume = 4.0 / 3.0 * PI * radius.powi(3);
+        let area = 4.0 * PI * radius * radius;
+        assert!(
+            (validation.mass.volume - volume).abs() / volume < 1e-12,
+            "{} vs {volume}",
+            validation.mass.volume
+        );
+        assert!(
+            (validation.mass.area - area).abs() / area < 1e-12,
+            "{} vs {area}",
+            validation.mass.area
+        );
+    }
+
+    #[test]
+    fn torus_validates_tessellates_and_measures_exactly() {
+        let (major, minor) = (3.0, 1.0);
+        let brep = torus_brep(major, minor).unwrap();
+        assert_eq!(brep.vertices.len(), 1);
+        assert_eq!(brep.edges.len(), 2);
+        assert_eq!(brep.faces.len(), 1);
+        let validation = crate::validate::validate(&brep).unwrap();
+        assert_eq!(validation.shells[0].genus, 1);
+        check(
+            &brep,
+            2.0 * PI * PI * major * minor * minor,
+            4.0 * PI * PI * major * minor,
+        );
+    }
+
+    #[test]
+    fn sphere_and_torus_reject_bad_dimensions() {
+        assert!(sphere_brep(0.0).is_err());
+        assert!(sphere_brep(f64::NAN).is_err());
+        assert!(torus_brep(0.0, 1.0).is_err());
+        assert!(torus_brep(2.0, -1.0).is_err());
+    }
+}
+
+#[cfg(test)]
 mod cone_tests {
     use super::*;
     use std::f64::consts::PI;
@@ -482,6 +686,28 @@ mod cone_tests {
         let brep = cone_brep(1.5, 1.5, 2.0).unwrap();
         assert_eq!(brep.faces.len(), 3);
         crate::validate::validate(&brep).unwrap();
+    }
+
+    #[test]
+    fn frustum_tessellates_watertight() {
+        for (r1, r2) in [(1.0, 2.0), (2.0, 1.0)] {
+            let brep = cone_brep(r1, r2, 3.0).unwrap();
+            let tol = plumb_math::Tol::new(1e-3, plumb_math::TOL_ANG); // numeric-const: coarse tolerance keeps the test fast
+            let mesh = crate::tessellate::tessellate(&brep, tol).unwrap();
+            assert!(
+                mesh.is_watertight(),
+                "r1={r1} r2={r2}: {} vertices, {} triangles",
+                mesh.vertex_count(),
+                mesh.triangle_count()
+            );
+            assert!(mesh.validate().is_ok());
+            let expected = PI * 3.0 / 3.0 * (r1 * r1 + r1 * r2 + r2 * r2);
+            assert!(
+                (mesh.signed_volume() - expected).abs() / expected < 1e-2,
+                "{} vs {expected}",
+                mesh.signed_volume()
+            );
+        }
     }
 
     #[test]

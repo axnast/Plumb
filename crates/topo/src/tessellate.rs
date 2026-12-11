@@ -111,6 +111,13 @@ pub fn tessellate(brep: &Brep, tol: Tol) -> Result<Mesh, TessError> {
         } else {
             let zip =
                 zip_triangulation(&polygon).ok_or(TessError::Untriangulable { face: face_id })?;
+            // The two copies of a periodic seam are the same point evaluated
+            // through different curves, so their last bits can differ. Snap
+            // coincident points to identical coordinates: seam-spanning
+            // triangles then collapse exactly and drop out, and their
+            // neighbours share the identified edge.
+            let mut ordered_points = ordered_points;
+            snap_coincident(&mut ordered_points);
             let mut refiner = Refiner::new(surface, &polygon, &ordered_points, tol.len / 4.0);
             if std::env::var_os("PLUMB_DEBUG").is_some() {
                 let worst = triangles
@@ -124,16 +131,21 @@ pub fn tessellate(brep: &Brep, tol: Tol) -> Result<Mesh, TessError> {
                 );
             }
             let refined = refiner.refine(zip);
+            let refined = make_conforming(&refined, &refiner.midpoints);
             let base = positions.len() as u32;
             for triangle in refined {
                 if refiner.is_degenerate(triangle) {
                     continue;
                 }
-                let [a, b, c] = triangle.map(|i| refiner.points[i as usize]);
-                let normal = (b - a).cross(c - a).normalized().unwrap_or(outward);
-                normals.extend_from_slice(&[normal; 3]);
                 indices.push(triangle.map(|i| base + i));
             }
+            // One normal per position, so normals stay aligned with positions.
+            normals.extend(refiner.uv.iter().map(|&uv| {
+                surface
+                    .normal(uv)
+                    .map(|normal| if face.same_sense { normal } else { -normal })
+                    .unwrap_or(outward)
+            }));
             positions.extend(refiner.points.iter().copied());
         }
     }
@@ -141,6 +153,9 @@ pub fn tessellate(brep: &Brep, tol: Tol) -> Result<Mesh, TessError> {
     if indices.is_empty() {
         return Err(TessError::Empty);
     }
+    // Weld coincident positions across faces: the same point reached through
+    // different parameter values (a pole, a seam) can differ in its last bits.
+    snap_coincident(&mut positions);
     Ok(Mesh::with_normals(positions, normals, indices))
 }
 
@@ -153,8 +168,7 @@ fn loop_samples(
 ) -> Result<(Vec<Vec3>, Vec<Vec2>), TessError> {
     let loop_ = brep.loop_(loop_id).ok_or(TessError::DanglingReference)?;
     let mut points: Vec<Vec3> = Vec::new();
-    let mut uv: Vec<Vec2> = Vec::new();
-    let mut previous_raw: Option<Vec2> = None;
+    let mut raws: Vec<Vec2> = Vec::new();
     let mut coedge_id = *loop_
         .coedges
         .first()
@@ -168,31 +182,96 @@ fn loop_samples(
         if !points.is_empty() {
             samples.remove(0);
         }
-        let periods = surface.periods();
         for point in samples {
             points.push(point);
-            let raw = surface
-                .invert(point)
-                .unwrap_or_else(|| surface.closest_point(point).0);
-            let sample = match (previous_raw, uv.last()) {
-                (Some(raw_previous), Some(&uv_previous)) => {
-                    uv_previous + plumb_geom::wrap_delta(raw - raw_previous, periods)
-                }
-                _ => raw,
-            };
-            previous_raw = Some(raw);
-            uv.push(sample);
+            raws.push(
+                surface
+                    .invert(point)
+                    .unwrap_or_else(|| surface.closest_point(point).0),
+            );
         }
         coedge_id = coedge.next;
+    }
+    // Unwrap across periodic seams. At a degenerate parameter point (a sphere
+    // pole, where the azimuth is undefined) the incoming azimuth is kept for
+    // that sample and unwrapping restarts afterwards, so the pole appears as
+    // two parameter points joined by a top edge instead of a spike.
+    let periods = surface.periods();
+    let max_metric = raws
+        .iter()
+        .map(|&raw| surface.param_metric(raw))
+        .fold(0.0_f64, f64::max);
+    let degenerate = |raw: Vec2| {
+        max_metric > 0.0 && surface.param_metric(raw) <= max_metric * 1e-9
+        // numeric-const: relative degeneracy threshold, not a model tolerance
+    };
+    let mut uv: Vec<Vec2> = Vec::with_capacity(raws.len());
+    let mut sampled_points: Vec<Vec3> = Vec::with_capacity(points.len());
+    let mut previous_raw: Option<Vec2> = None;
+    for index in 0..raws.len() {
+        let raw = raws[index];
+        if degenerate(raw) {
+            match uv.last() {
+                Some(&previous) => {
+                    // Duplicate the degenerate point: one copy with the
+                    // incoming azimuth, one with the outgoing azimuth. The
+                    // segment between them is the identified top edge, like a
+                    // cylinder seam, instead of a spike.
+                    uv.push(Vec2::new(previous.x, raw.y));
+                    sampled_points.push(points[index]);
+                    if index + 1 < raws.len() {
+                        let next = raws[index + 1];
+                        let anchored = match periods.0 {
+                            Some(period) => {
+                                next.x + ((previous.x - next.x) / period).round() * period
+                            }
+                            None => next.x,
+                        };
+                        uv.push(Vec2::new(anchored, raw.y));
+                        sampled_points.push(points[index]);
+                    }
+                }
+                None => {
+                    uv.push(raw);
+                    sampled_points.push(points[index]);
+                }
+            }
+            previous_raw = None;
+            continue;
+        }
+        let sample = match (previous_raw, uv.last()) {
+            (Some(raw_previous), Some(&uv_previous)) => {
+                uv_previous + plumb_geom::wrap_delta(raw - raw_previous, periods)
+            }
+            // Restarting after a degenerate sample: anchor this segment at the
+            // period copy nearest the previous point, so the polygon stays
+            // contiguous across seams.
+            (_, Some(&uv_previous)) => {
+                let shift = |value: f64, reference: f64, period: Option<f64>| match period {
+                    Some(period) => ((reference - value) / period).round() * period,
+                    None => 0.0,
+                };
+                raw + Vec2::new(
+                    shift(raw.x, uv_previous.x, periods.0),
+                    shift(raw.y, uv_previous.y, periods.1),
+                )
+            }
+            _ => raw,
+        };
+        previous_raw = Some(raw);
+        uv.push(sample);
+        sampled_points.push(points[index]);
     }
     if coedge_id != loop_.coedges[0] {
         return Err(TessError::OpenLoop { loop_: loop_id });
     }
-    if points.len() > 1 && points[0].distance(points[points.len() - 1]) <= tol.len {
-        points.pop();
+    if sampled_points.len() > 1
+        && sampled_points[0].distance(sampled_points[sampled_points.len() - 1]) <= tol.len
+    {
+        sampled_points.pop();
         uv.pop();
     }
-    Ok((points, uv))
+    Ok((sampled_points, uv))
 }
 
 fn edge_samples(
@@ -373,6 +452,96 @@ fn in_triangle(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
     o1 != Sign::Negative && o2 != Sign::Negative && o3 != Sign::Negative
 }
 
+/// Replace every point by the first point within round-off distance of it.
+///
+/// The cell size is a round-off scale, not a model tolerance: it only ever
+/// merges points that are the same point reached through different curves.
+fn snap_coincident(points: &mut [Vec3]) {
+    const CELL: f64 = 1e-9; // numeric-const: round-off weld scale for coincident points
+    let cell = |p: Vec3| {
+        (
+            (p.x / CELL).floor() as i64,
+            (p.y / CELL).floor() as i64,
+            (p.z / CELL).floor() as i64,
+        )
+    };
+    let mut grid: BTreeMap<(i64, i64, i64), Vec<usize>> = BTreeMap::new();
+    let original = points.to_vec();
+    for index in 0..original.len() {
+        let point = original[index];
+        let (cx, cy, cz) = cell(point);
+        let mut representative = None;
+        'search: for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(list) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                        for &candidate in list {
+                            if original[candidate].distance(point) <= CELL {
+                                representative = Some(candidate);
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match representative {
+            Some(candidate) => points[index] = original[candidate],
+            None => grid.entry((cx, cy, cz)).or_default().push(index),
+        }
+    }
+}
+
+/// Remove T-junctions left by longest-edge refinement.
+///
+/// Refinement splits an edge only in the triangles still pending, so a
+/// neighbour that was accepted earlier keeps the whole edge. Every split is
+/// recorded in `midpoints`; expanding each triangle edge by the points
+/// recorded on it (recursively) and fanning the result restores conformity.
+fn make_conforming(triangles: &[[u32; 3]], midpoints: &BTreeMap<(u32, u32), u32>) -> Vec<[u32; 3]> {
+    fn expand(from: u32, to: u32, midpoints: &BTreeMap<(u32, u32), u32>, out: &mut Vec<u32>) {
+        let key = (from.min(to), from.max(to));
+        if let Some(&midpoint) = midpoints.get(&key) {
+            expand(from, midpoint, midpoints, out);
+            expand(midpoint, to, midpoints, out);
+        } else {
+            out.push(to);
+        }
+    }
+
+    let mut result = Vec::with_capacity(triangles.len());
+    for &triangle in triangles {
+        let mut polygon = vec![triangle[0]];
+        for edge in 0..3 {
+            expand(
+                triangle[edge],
+                triangle[(edge + 1) % 3],
+                midpoints,
+                &mut polygon,
+            );
+        }
+        polygon.pop();
+        if polygon.len() < 3 {
+            continue;
+        }
+        for index in 1..polygon.len() - 1 {
+            result.push([polygon[0], polygon[index], polygon[index + 1]]);
+        }
+    }
+    result
+}
+
+fn uv_key(uv: Vec2) -> (u64, u64) {
+    let bits = |value: f64| {
+        if value == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            value.to_bits()
+        }
+    };
+    (bits(uv.x), bits(uv.y))
+}
+
 /// Refines an initial uv triangulation of a curved face until every triangle
 /// is within the sagitta bound.
 ///
@@ -385,6 +554,9 @@ struct Refiner<'a> {
     points: Vec<Vec3>,
     boundary: BTreeSet<(u32, u32)>,
     midpoints: BTreeMap<(u32, u32), u32>,
+    /// Original boundary vertices by exact uv, so a midpoint that lands on a
+    /// boundary sample reuses it instead of duplicating the point.
+    by_uv: BTreeMap<(u64, u64), u32>,
     max_error: f64,
 }
 
@@ -397,12 +569,17 @@ impl<'a> Refiner<'a> {
                 (a.min(b), a.max(b))
             })
             .collect();
+        let mut by_uv: BTreeMap<(u64, u64), u32> = BTreeMap::new();
+        for (index, uv) in polygon.iter().enumerate() {
+            by_uv.entry(uv_key(*uv)).or_insert(index as u32);
+        }
         Self {
             surface,
             uv: polygon.to_vec(),
             points: points.to_vec(),
             boundary,
             midpoints: BTreeMap::new(),
+            by_uv,
             max_error,
         }
     }
@@ -417,7 +594,9 @@ impl<'a> Refiner<'a> {
     }
 
     /// Largest deviation of the surface from the flat triangle, sampled at the
-    /// three edge midpoints.
+    /// interior edge midpoints. Boundary edges are excluded: their segments
+    /// are sampled to the same bound by construction and are never split, so
+    /// including them would chase a fixed sagitta forever.
     fn error(&self, triangle: [u32; 3]) -> f64 {
         let edges = [
             (triangle[0], triangle[1]),
@@ -426,6 +605,7 @@ impl<'a> Refiner<'a> {
         ];
         edges
             .iter()
+            .filter(|&&(a, b)| !self.boundary.contains(&(a.min(b), a.max(b))))
             .map(|&(a, b)| {
                 let uv = (self.uv[a as usize] + self.uv[b as usize]) * 0.5;
                 let chord = self.points[a as usize].lerp(self.points[b as usize], 0.5);
@@ -435,6 +615,10 @@ impl<'a> Refiner<'a> {
     }
 
     /// The midpoint vertex of an interior edge, created once and shared.
+    ///
+    /// Boundary samples lie on straight uv chains, so an edge spanning two
+    /// segments has its midpoint exactly on the sample in between; reuse that
+    /// vertex rather than duplicating the point.
     fn midpoint(&mut self, a: u32, b: u32) -> Option<u32> {
         let key = (a.min(b), a.max(b));
         if self.boundary.contains(&key) {
@@ -444,9 +628,16 @@ impl<'a> Refiner<'a> {
             return Some(midpoint);
         }
         let uv = (self.uv[a as usize] + self.uv[b as usize]) * 0.5;
+        if let Some(&existing) = self.by_uv.get(&uv_key(uv)) {
+            self.midpoints.insert(key, existing);
+            return Some(existing);
+        }
         let id = self.uv.len() as u32;
         self.uv.push(uv);
         self.points.push(self.surface.eval(uv));
+        // Created midpoints are deliberately not registered in `by_uv`: reusing
+        // one as another edge's midpoint can regenerate the same triangle
+        // forever near a pole. Only original boundary vertices are reused.
         self.midpoints.insert(key, id);
         Some(id)
     }

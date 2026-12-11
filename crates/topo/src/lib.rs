@@ -24,7 +24,7 @@ pub use brep::{
 pub use classify::{LocateError, PointLocation, locate_point};
 pub use geom::{CurveGeom, SurfaceGeom};
 pub use mass::{MassError, MassProperties, mass_properties};
-pub use primitives::{box_brep, box_mesh, cone_brep, cylinder_brep};
+pub use primitives::{box_brep, box_mesh, cone_brep, cylinder_brep, sphere_brep, torus_brep};
 pub use tessellate::{TessError, tessellate};
 pub use validate::{ShellStats, ValidateError, Validation, validate};
 

@@ -8,7 +8,7 @@
 | 5.2 | Seam-aware parameterisation: `Surface::periods`, `unwrap_uv` | done |
 | 5.3 | Exact mass kernels: boundary-integral face moments, exact circular trims | done |
 | 5.4 | Curved-face tessellation refiner with shared boundary samples | done |
-| 5.5 | Curved B-rep primitives (cylinder first, then cone/sphere/torus) | in progress: cylinder and cone valid with exact mass; cone tessellation open; sphere/torus pending |
+| 5.5 | Curved B-rep primitives (cylinder first, then cone/sphere/torus) | done: cylinder, cone, sphere, torus valid with exact mass; sphere tessellation near poles still open |
 | 5.6 | Curved booleans: SSI-based face splitting and classification | done: arrangement engine, cylinder∩box and cylinder−box at 1e-6; hole regions reported |
 | 5.7 | Pre-registered corpus gate: C1/C2 through the OCP oracle | pending |
 
@@ -102,10 +102,11 @@ their exact surfaces); the chord error is set by the marching step.
   face with a hole (for example the box face the cylinder passes through in a
   union). Mass and tessellation do not integrate faces with holes yet, so the
   arrangement returns `UnsupportedHole` instead of guessing.
-- **More curved primitives.** The cylinder and the cone (frustum) exist and
-  validate with exact mass; the cone's tessellation still has unpaired edges at
-  its seam under refinement. Sphere and torus are not built yet, so C1-style
-  cases using them cannot run.
+- **Sphere tessellation at the poles.** The sphere B-rep (eight octant faces)
+  validates with exact mass, and the cone tessellation is watertight, but
+  sphere tessellation near the poles is not yet watertight: refinement around
+  the duplicated pole point produces overlapping slivers at fine tolerances.
+  Torus tessellation is watertight.
 - **Exact seam curves.** The seam is a chord polyline rather than an exact
   circle/ellipse edge; accuracy is set by the march step (`MARCH_STEP`).
 
