@@ -9,7 +9,7 @@
 | 5.3 | Exact mass kernels: boundary-integral face moments, exact circular trims | done |
 | 5.4 | Curved-face tessellation refiner with shared boundary samples | done |
 | 5.5 | Curved B-rep primitives (cylinder first, then cone/sphere/torus) | done: cylinder, cone, sphere, torus valid with exact mass; sphere tessellation near poles still open |
-| 5.6 | Curved booleans: SSI-based face splitting and classification | done: arrangement engine, cylinder∩box and cylinder−box at 1e-6; hole regions reported |
+| 5.6 | Curved booleans: SSI-based face splitting and classification | done: arrangement engine, cylinder∩box and cylinder−box at 1e-6; faces with holes supported |
 | 5.7 | Pre-registered corpus gate: C1/C2 through the OCP oracle | executed (see below): gate criteria **not met**, no `v0.5.0` tag |
 
 ## What is implemented
@@ -98,10 +98,12 @@ their exact surfaces); the chord error is set by the marching step.
 
 ## Not done yet
 
-- **Holes in a face.** A closed intersection curve can leave a region that is a
-  face with a hole (for example the box face the cylinder passes through in a
-  union). Mass and tessellation do not integrate faces with holes yet, so the
-  arrangement returns `UnsupportedHole` instead of guessing.
+- **Holes in a face (done).** A closed intersection curve inside a face now
+  emits the complement as a multi-loop face; stitch, mass (holes subtract)
+  and tessellation (bridged holes) all support it. Regression test:
+  cylinder-through-box union. Remaining hole-adjacent limit: a face with more
+  than one closed intersection curve at once still returns
+  `UnsupportedArrangement`.
 - **Sphere tessellation at the poles.** The sphere B-rep (eight octant faces)
   validates with exact mass, and the cone tessellation is watertight, but
   sphere tessellation near the poles is not yet watertight: refinement around
