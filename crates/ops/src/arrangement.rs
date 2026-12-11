@@ -898,6 +898,8 @@ struct Region {
     surface_id: SurfaceId,
     same_sense: bool,
     uv: Vec<Vec2>,
+    /// Range of `uv` per component, for side-aware snapping in `resolve`.
+    uv_range: (Vec2, Vec2),
     /// Hole loops in parameter space, wound opposite to `uv`.
     holes_uv: Vec<Vec<Vec2>>,
     /// Every uv vertex with its 3D point, used to resolve the final polygon.
@@ -917,15 +919,34 @@ impl Region {
         // frame may be a full period away from its known copy in the chain's
         // unwrapped frame, yet be the same surface point.
         let periods = self.surface.periods();
+        // Side-aware snapping at the loop seam: an entry point at the loop
+        // minimum must snap to the first known point above it, an exit at the
+        // maximum to the last known point below it, so the two faces sharing
+        // the seam traverse identical point sequences in opposite directions.
+        const RESOLVE_SNAP: f64 = 1e-2; // numeric-const: uv snap band at marching scale
         let mut best: Option<(f64, Vec3)> = None;
         for &(uv, xyz) in &self.known {
-            let distance = plumb_geom::wrap_delta(point - uv, periods).length();
+            let delta = plumb_geom::wrap_delta(point - uv, periods);
+            let mut distance = delta.length();
+            for dim in 0..2 {
+                let (value, lo, hi, periodic) = match dim {
+                    0 => (point.x, self.uv_range.0.x, self.uv_range.1.x, periods.0),
+                    _ => (point.y, self.uv_range.0.y, self.uv_range.1.y, periods.1),
+                };
+                if periodic.is_none() {
+                    continue;
+                }
+                let d = if dim == 0 { delta.x } else { delta.y };
+                if value - lo <= RESOLVE_SNAP && d > 0.0 {
+                    distance += 1e6;
+                } else if hi - value <= RESOLVE_SNAP && d < 0.0 {
+                    distance += 1e6;
+                }
+            }
             if best.is_none_or(|(current, _)| distance < current) {
                 best = Some((distance, xyz));
             }
         }
-        // Marching-band scale, like the boundary-coincidence band elsewhere.
-        const RESOLVE_SNAP: f64 = 1e-2; // numeric-const: uv snap band at marching scale
         if let Some((distance, xyz)) = best
             && distance <= RESOLVE_SNAP
         {
@@ -1186,12 +1207,18 @@ pub(crate) fn boolean_arrangement(
 }
 
 fn base_region(face: &FaceData, uv: Vec<Vec2>) -> Region {
+    let mut range = (Vec2::splat(f64::INFINITY), Vec2::splat(f64::NEG_INFINITY));
+    for &point in &uv {
+        range.0 = range.0.min(point);
+        range.1 = range.1.max(point);
+    }
     Region {
         solid: face.solid,
         surface: face.surface,
         surface_id: face.surface_id,
         same_sense: face.same_sense,
         uv,
+        uv_range: range,
         holes_uv: Vec::new(),
         known: Vec::new(),
     }

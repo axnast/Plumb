@@ -610,6 +610,33 @@ pub(crate) fn stitch(
         builder.add_shell(&component, true);
     }
     let brep = builder.finish().map_err(|_| BooleanError::DegenerateEdge)?;
+    if std::env::var_os("PLUMB_DEBUG").is_some() {
+        for (index, polygon) in polygons.iter().enumerate() {
+            eprintln!(
+                "poly {index}: verts {} holes {:?} first {:?} last {:?}",
+                polygon.vertices.len(),
+                polygon.holes.iter().map(|h| h.len()).collect::<Vec<_>>(),
+                polygon.vertices.first(),
+                polygon.vertices.last()
+            );
+            for hole in &polygon.holes {
+                eprintln!("  hole first {:?} last {:?}", hole.first(), hole.last());
+            }
+        }
+        let mut uses: BTreeMap<EdgeId, usize> = BTreeMap::new();
+        for coedge in &brep.coedges {
+            *uses.entry(coedge.edge).or_default() += 1;
+        }
+        for (edge, count) in uses.iter().filter(|entry| *entry.1 != 2).take(4) {
+            let e = &brep.edges[edge.index()];
+            eprintln!(
+                "unpaired edge {} x{count}: {:?} -> {:?}",
+                edge.0,
+                brep.vertices[e.v0.index()].point,
+                brep.vertices[e.v1.index()].point
+            );
+        }
+    }
     validate(&brep).map_err(BooleanError::InvalidResult)?;
     Ok(brep)
 }
