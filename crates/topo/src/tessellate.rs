@@ -201,10 +201,11 @@ fn loop_samples(
         .iter()
         .map(|&raw| surface.param_metric(raw))
         .fold(0.0_f64, f64::max);
-    let degenerate = |raw: Vec2| {
-        max_metric > 0.0 && surface.param_metric(raw) <= max_metric * 1e-9
-        // numeric-const: relative degeneracy threshold, not a model tolerance
-    };
+    // Relative degeneracy threshold, not a model tolerance: a parameter point
+    // whose metric is this far below the loop maximum is a pole-like point.
+    const DEGENERATE_METRIC: f64 = 1e-9; // numeric-const: relative degeneracy threshold
+    let degenerate =
+        |raw: Vec2| max_metric > 0.0 && surface.param_metric(raw) <= max_metric * DEGENERATE_METRIC;
     let mut uv: Vec<Vec2> = Vec::with_capacity(raws.len());
     let mut sampled_points: Vec<Vec3> = Vec::with_capacity(points.len());
     let mut previous_raw: Option<Vec2> = None;

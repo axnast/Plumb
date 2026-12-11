@@ -10,7 +10,7 @@
 | 5.4 | Curved-face tessellation refiner with shared boundary samples | done |
 | 5.5 | Curved B-rep primitives (cylinder first, then cone/sphere/torus) | done: cylinder, cone, sphere, torus valid with exact mass; sphere tessellation near poles still open |
 | 5.6 | Curved booleans: SSI-based face splitting and classification | done: arrangement engine, cylinder∩box and cylinder−box at 1e-6; hole regions reported |
-| 5.7 | Pre-registered corpus gate: C1/C2 through the OCP oracle | pending |
+| 5.7 | Pre-registered corpus gate: C1/C2 through the OCP oracle | executed (see below): gate criteria **not met**, no `v0.5.0` tag |
 
 ## What is implemented
 
@@ -110,9 +110,30 @@ their exact surfaces); the chord error is set by the marching step.
 - **Exact seam curves.** The seam is a chord polyline rather than an exact
   circle/ellipse edge; accuracy is set by the march step (`MARCH_STEP`).
 
-- **Corpus gate.** The pre-registered Phase 5 gate (C1 ≥ 99%, C2 100%, OCC
-  volume agreement within 1e-6) needs the C1/C2 solid corpus and the OCP
-  oracle in the loop; it is not claimed here.
+## Corpus gate (5.7, executed 2026-12-11)
+
+The gate driver (`eval/run_gate.py`, OCP oracle installed locally) ran Plumb
+against OpenCascade over a stride-25 C1 sample (80 of 2000 cases, all 12 modes)
+and the full C2 torture corpus (210 runnable analytic cases + 10 must-reject),
+comparing volumes at relative tolerance 1e-6. Full tables and per-case records
+are in `eval/results/gate-45ae2d5d0c38.{json,md}` (earlier runs:
+`gate-b7769e9aca73.*`, `gate-22862ac90de8.*`).
+
+- **C1 sample: 64 pass, 15 Plumb errors, 1 volume mismatch (80%).**
+  Required: ≥ 99%. **Not met.**
+- **C2: 203/210 pass (96.7%), must-reject 10/10 rejected.**
+  Required: 100%. **Not met.**
+
+Failure classes in the C1 sample: 11 invalid stitched results (singly-used
+seam edges in the arrangement), 2 classification tessellation failures, 1
+unsupported hole, 1 unsupported region shape, 1 volume mismatch (a nested
+case where the oracle reports empty and Plumb returns a solid). Coaxial mode
+is the weakest (1/7): coincident curved surfaces. In C2: 6 unsupported holes
+(coaxial cylinder/box unions) and 1 invalid coaxial stitch. The
+pre-registered gate is therefore **not passed** and no `v0.5.0` tag is cut.
+Closing it needs face-with-hole support (multi-loop faces through stitch,
+mass and tessellation) and arrangement seam robustness work; both are
+recorded above as open items rather than tuned around.
 - **Performance.** The BSP path is O(n log n)-ish per tree but the welding and
   T-junction passes are quadratic; fine for primitives, not yet for large
   models.

@@ -133,9 +133,17 @@ impl PreparedSolid {
     /// Returns [`LocateError::Tessellation`] when the solid cannot be
     /// tessellated.
     pub fn new(brep: &Brep, tol: Tol) -> Result<Self, LocateError> {
-        let mesh = tessellate(brep, tessellation_tolerance(brep, tol))
-            .map_err(|_| LocateError::Tessellation)?;
-        Ok(Self { mesh, tol })
+        // Classification only needs the correct side of the surface, so a
+        // tessellation failure at the preferred resolution retries coarser
+        // instead of failing the whole boolean.
+        let mut mesh_tol = tessellation_tolerance(brep, tol);
+        for _ in 0..3 {
+            if let Ok(mesh) = tessellate(brep, mesh_tol) {
+                return Ok(Self { mesh, tol });
+            }
+            mesh_tol = Tol::new(mesh_tol.len * 10.0, mesh_tol.ang);
+        }
+        Err(LocateError::Tessellation)
     }
 
     /// Locate `point` against the prepared solid.
