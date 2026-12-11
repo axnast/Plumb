@@ -23,8 +23,8 @@ pub mod torus;
 
 pub use circle::Circle;
 pub use closed_form::{
-    IntersectionSet, line_cone, line_cylinder, line_plane, line_sphere, plane_cylinder,
-    plane_plane, plane_sphere,
+    IntersectionSet, line_cone, line_cylinder, line_plane, line_sphere, plane_cone, plane_cylinder,
+    plane_plane, plane_sphere, plane_torus,
 };
 pub use cone::Cone;
 pub use curve::Curve;

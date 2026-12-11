@@ -17,6 +17,7 @@ use crate::ellipse::Ellipse;
 use crate::line::Line;
 use crate::plane::Plane;
 use crate::sphere::Sphere;
+use crate::torus::Torus;
 
 /// The result of an analytic intersection.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,8 +36,14 @@ pub enum IntersectionSet {
     Lines(Vec<Line>),
     /// A circle.
     Circle(Circle),
+    /// Two concentric or separated circles (plane–torus sections).
+    Circles(Vec<Circle>),
     /// An ellipse.
     Ellipse(Ellipse),
+    /// The intersection exists but has no representation here (a hyperbola, a
+    /// partial nappe, or a quartic plane–torus section); the caller must fall
+    /// back to the marching intersector.
+    Unsupported,
 }
 
 fn line_points(line: &Line, mut ts: Vec<f64>) -> IntersectionSet {
@@ -335,6 +342,207 @@ pub fn plane_cylinder(plane: &Plane, cylinder: &Cylinder) -> IntersectionSet {
     }
 }
 
+/// Plane ∩ cone (one nappe).
+///
+/// The section is a conic in the plane frame. Ellipses and the degenerate
+/// apex cases (a point, or generatrix lines when the plane passes through the
+/// apex) are returned directly; hyperbolas and ellipses only partly inside
+/// the nappe are [`IntersectionSet::Unsupported`].
+#[must_use]
+pub fn plane_cone(plane: &Plane, cone: &Cone) -> IntersectionSet {
+    let cos_h = cone.half_angle.cos();
+    let cos2 = cos_h * cos_h;
+    let u_axis = plane.u_axis;
+    let v_axis = plane.v_axis;
+    let q0 = plane.origin - cone.apex;
+    let qa0 = q0.dot(cone.axis);
+    let ua = u_axis.dot(cone.axis);
+    let va = v_axis.dot(cone.axis);
+
+    if plane.signed_distance(cone.apex) == 0.0 {
+        // Generatrix lines through the apex in the plane: unit directions
+        // d(θ) = cos θ·u + sin θ·v with d·axis = cos h.
+        let amp = (ua * ua + va * va).sqrt();
+        if amp < cos_h {
+            return IntersectionSet::Point(cone.apex);
+        }
+        let alpha = va.atan2(ua);
+        let beta = (cos_h / amp).clamp(-1.0, 1.0).acos();
+        let direction = |theta: f64| u_axis * theta.cos() + v_axis * theta.sin();
+        let one = direction(alpha + beta);
+        if beta == 0.0 {
+            return match Line::new(cone.apex, one) {
+                Some(line) => IntersectionSet::Line(line),
+                None => IntersectionSet::Empty,
+            };
+        }
+        let two = direction(alpha - beta);
+        return match (Line::new(cone.apex, one), Line::new(cone.apex, two)) {
+            (Some(first), Some(second)) => IntersectionSet::Lines(vec![first, second]),
+            _ => IntersectionSet::Empty,
+        };
+    }
+
+    let uq = u_axis.dot(q0);
+    let vq = v_axis.dot(q0);
+    // (q·axis)² − cos²h·|q|² = A x² + 2B xy + C y² + D x + E y + F0.
+    let a = ua * ua - cos2;
+    let b = ua * va;
+    let c = va * va - cos2;
+    let d = 2.0 * (qa0 * ua - cos2 * uq);
+    let e = 2.0 * (qa0 * va - cos2 * vq);
+    let f0 = qa0 * qa0 - cos2 * q0.length_squared();
+    let det = a * c - b * b;
+    if det <= 0.0 {
+        // Hyperbola, parabola, or degenerate: not representable here.
+        return IntersectionSet::Unsupported;
+    }
+    // Normalize the quadratic form to positive definite.
+    let (a, b, c, d, e, f0) = if a + c < 0.0 {
+        (-a, -b, -c, -d, -e, -f0)
+    } else {
+        (a, b, c, d, e, f0)
+    };
+    let center = [-0.5 * (c * d - b * e) / det, -0.5 * (a * e - b * d) / det];
+    let f_center = center[0] * (a * center[0] + b * center[1])
+        + center[1] * (b * center[0] + c * center[1])
+        + d * center[0]
+        + e * center[1]
+        + f0;
+    let kappa = -f_center;
+    let center_3d = plane.origin + u_axis * center[0] + v_axis * center[1];
+    if kappa < 0.0 {
+        return IntersectionSet::Empty;
+    }
+    // Axial coordinate q·axis over the ellipse: centre value ± spread.
+    let qa_center = qa0 + ua * center[0] + va * center[1];
+    if kappa == 0.0 {
+        return if qa_center >= 0.0 {
+            IntersectionSet::Point(center_3d)
+        } else {
+            IntersectionSet::Empty
+        };
+    }
+    let w = (c * ua * ua - 2.0 * b * ua * va + a * va * va) / det;
+    let spread = (kappa * w).max(0.0).sqrt();
+    if qa_center + spread < 0.0 {
+        return IntersectionSet::Empty;
+    }
+    if qa_center - spread < 0.0 {
+        return IntersectionSet::Unsupported;
+    }
+    let normal = plane.normal();
+    let trace = a + c;
+    let root = ((a - c) * (a - c) + 4.0 * b * b).sqrt();
+    let lambda1 = 0.5 * (trace + root);
+    let lambda2 = 0.5 * (trace - root);
+    if !(lambda1 > 0.0 && lambda2 > 0.0) {
+        return IntersectionSet::Unsupported;
+    }
+    let direction = |lambda: f64| {
+        if b != 0.0 {
+            Vec3::new(b, lambda - a, 0.0)
+        } else if (a - lambda).abs() <= (c - lambda).abs() {
+            Vec3::X
+        } else {
+            Vec3::Y
+        }
+    };
+    let (axis1, axis2) = if root == 0.0 {
+        // Circular section: eigenvalues coincide, any orthonormal frame works.
+        (u_axis, v_axis)
+    } else {
+        (
+            u_axis * direction(lambda1).x + v_axis * direction(lambda1).y,
+            u_axis * direction(lambda2).x + v_axis * direction(lambda2).y,
+        )
+    };
+    match (
+        axis1.normalized(),
+        axis2.normalized(),
+        Ellipse::new(
+            center_3d,
+            normal,
+            (kappa / lambda1).sqrt(),
+            (kappa / lambda2).sqrt(),
+        ),
+    ) {
+        (Some(u), Some(v), Some(mut ellipse)) => {
+            if u.cross(v).dot(normal) < 0.0 {
+                std::mem::swap(&mut ellipse.a, &mut ellipse.b);
+                ellipse.u_axis = v;
+                ellipse.v_axis = u;
+            } else {
+                ellipse.u_axis = u;
+                ellipse.v_axis = v;
+            }
+            IntersectionSet::Ellipse(ellipse)
+        }
+        _ => IntersectionSet::Unsupported,
+    }
+}
+
+/// Plane ∩ torus.
+///
+/// Only the representable sections are returned: planes perpendicular to the
+/// axis (one or two concentric circles) and planes containing the axis (the
+/// two tube circles). Oblique sections are quartics and return
+/// [`IntersectionSet::Unsupported`].
+#[must_use]
+pub fn plane_torus(plane: &Plane, torus: &Torus) -> IntersectionSet {
+    let normal = plane.normal();
+    let along = normal.dot(torus.axis);
+    if along.abs() == 1.0 {
+        let h = (plane.origin - torus.center).dot(normal) / along;
+        let center = torus.center + torus.axis * h;
+        let disc = torus.minor * torus.minor - h * h;
+        if disc < 0.0 {
+            return IntersectionSet::Empty;
+        }
+        if disc == 0.0 {
+            return match Circle::new(center, normal, torus.major) {
+                Some(circle) => IntersectionSet::Circle(circle),
+                None => IntersectionSet::Empty,
+            };
+        }
+        let shift = disc.sqrt();
+        let mut circles = Vec::new();
+        for radius in [torus.major - shift, torus.major + shift] {
+            if radius > 0.0 {
+                if let Some(circle) = Circle::new(center, normal, radius) {
+                    circles.push(circle);
+                }
+            }
+        }
+        return match circles.len() {
+            1 => IntersectionSet::Circle(circles.pop().expect("one circle")),
+            2 => IntersectionSet::Circles(circles),
+            _ => IntersectionSet::Empty,
+        };
+    }
+    if along == 0.0 && plane.signed_distance(torus.center) == 0.0 {
+        let side = match torus.axis.cross(normal).normalized() {
+            Some(side) => side,
+            None => return IntersectionSet::Unsupported,
+        };
+        let circles: Vec<Circle> = [1.0, -1.0]
+            .iter()
+            .filter_map(|&sign| {
+                Circle::new(
+                    torus.center + side * (sign * torus.major),
+                    normal,
+                    torus.minor,
+                )
+            })
+            .collect();
+        if circles.len() == 2 {
+            return IntersectionSet::Circles(circles);
+        }
+        return IntersectionSet::Unsupported;
+    }
+    IntersectionSet::Unsupported
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,5 +766,114 @@ mod tests {
             plane.signed_distance(worst_point),
             cylinder.closest_point(worst_point).1
         );
+    }
+
+    #[test]
+    fn plane_cone_cases() {
+        use std::f64::consts::FRAC_PI_4;
+        let cone = Cone::new(Vec3::ZERO, Vec3::Z, FRAC_PI_4).expect("cone");
+        // Perpendicular to the axis: an ellipse (a circle) at radius 2.
+        let horizontal = Plane::from_normal(Vec3::new(0.0, 0.0, 2.0), Vec3::Z).expect("plane");
+        match plane_cone(&horizontal, &cone) {
+            IntersectionSet::Ellipse(ellipse) => {
+                assert!((ellipse.a - 2.0).abs() < 1e-12, "{}", ellipse.a);
+                assert!((ellipse.b - 2.0).abs() < 1e-12, "{}", ellipse.b);
+                for i in 0..16 {
+                    let point = ellipse.eval(TAU * f64::from(i) / 16.0);
+                    assert_point_on_surface(point, &cone, 1e-12);
+                    assert!(horizontal.signed_distance(point).abs() < 1e-12);
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        // Oblique: an ellipse lying on the cone and in the plane.
+        let oblique =
+            Plane::from_normal(Vec3::new(0.0, 0.0, 3.0), Vec3::new(0.2, 0.1, 1.0)).expect("plane");
+        match plane_cone(&oblique, &cone) {
+            IntersectionSet::Ellipse(ellipse) => {
+                for i in 0..32 {
+                    let point = ellipse.eval(TAU * f64::from(i) / 32.0);
+                    assert_point_on_surface(point, &cone, 1e-11);
+                    assert!(oblique.signed_distance(point).abs() < 1e-11);
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        // Below the apex: the double-cone section lies on the empty nappe.
+        let below = Plane::from_normal(Vec3::new(0.0, 0.0, -1.0), Vec3::Z).expect("plane");
+        assert_eq!(plane_cone(&below, &cone), IntersectionSet::Empty);
+        // Vertical offset plane: hyperbola, not representable here.
+        let vertical = Plane::from_normal(Vec3::new(2.0, 0.0, 0.0), Vec3::X).expect("plane");
+        assert_eq!(plane_cone(&vertical, &cone), IntersectionSet::Unsupported);
+        // Through the apex: two generatrix lines.
+        let through = Plane::from_normal(Vec3::ZERO, Vec3::Y).expect("plane");
+        match plane_cone(&through, &cone) {
+            IntersectionSet::Lines(lines) => {
+                assert_eq!(lines.len(), 2);
+                for line in &lines {
+                    assert_point_on_surface(line.eval(1.5), &cone, 1e-12);
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        // Tangent plane through the apex: one generatrix line.
+        let tangent = Plane::from_normal(Vec3::ZERO, Vec3::new(1.0, 0.0, -1.0)).expect("plane");
+        match plane_cone(&tangent, &cone) {
+            IntersectionSet::Line(line) => {
+                assert_point_on_surface(line.eval(1.5), &cone, 1e-12);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn plane_torus_cases() {
+        let torus = Torus::new(Vec3::ZERO, Vec3::Z, 3.0, 1.0).expect("torus");
+        // Perpendicular through the centre: two concentric circles, radii 2, 4.
+        let equator = Plane::from_normal(Vec3::ZERO, Vec3::Z).expect("plane");
+        match plane_torus(&equator, &torus) {
+            IntersectionSet::Circles(circles) => {
+                assert_eq!(circles.len(), 2);
+                let mut radii: Vec<f64> = circles.iter().map(|c| c.radius).collect();
+                radii.sort_by(f64::total_cmp);
+                assert!((radii[0] - 2.0).abs() < 1e-14);
+                assert!((radii[1] - 4.0).abs() < 1e-14);
+                for circle in &circles {
+                    for i in 0..8 {
+                        let point = circle.eval(TAU * f64::from(i) / 8.0);
+                        assert_point_on_surface(point, &torus, 1e-12);
+                    }
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        // Tangent perpendicular plane: one circle of the major radius.
+        let tangent = Plane::from_normal(Vec3::new(0.0, 0.0, 1.0), Vec3::Z).expect("plane");
+        match plane_torus(&tangent, &torus) {
+            IntersectionSet::Circle(circle) => {
+                assert!((circle.radius - 3.0).abs() < 1e-14);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Beyond the tube: empty. Oblique: quartic, unsupported.
+        let miss = Plane::from_normal(Vec3::new(0.0, 0.0, 2.0), Vec3::Z).expect("plane");
+        assert_eq!(plane_torus(&miss, &torus), IntersectionSet::Empty);
+        let oblique = Plane::from_normal(Vec3::ZERO, Vec3::new(0.3, 0.2, 1.0)).expect("plane");
+        assert_eq!(plane_torus(&oblique, &torus), IntersectionSet::Unsupported);
+        // Through the axis: the two tube circles.
+        let axial = Plane::from_normal(Vec3::ZERO, Vec3::Y).expect("plane");
+        match plane_torus(&axial, &torus) {
+            IntersectionSet::Circles(circles) => {
+                assert_eq!(circles.len(), 2);
+                for circle in &circles {
+                    assert!((circle.radius - 1.0).abs() < 1e-14);
+                    for i in 0..8 {
+                        let point = circle.eval(TAU * f64::from(i) / 8.0);
+                        assert_point_on_surface(point, &torus, 1e-12);
+                    }
+                }
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
