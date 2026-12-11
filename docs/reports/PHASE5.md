@@ -10,7 +10,7 @@
 | 5.4 | Curved-face tessellation refiner with shared boundary samples | done |
 | 5.5 | Curved B-rep primitives (cylinder first, then cone/sphere/torus) | done: cylinder, cone, sphere, torus valid with exact mass; sphere tessellation near poles still open |
 | 5.6 | Curved booleans: SSI-based face splitting and classification | done: arrangement engine, cylinder∩box and cylinder−box at 1e-6; faces with holes supported |
-| 5.7 | Pre-registered corpus gate: C1/C2 through the OCP oracle | executed (see below): gate criteria **not met**, no `v0.5.0` tag |
+| 5.7 | Pre-registered corpus gate: C1/C2 through the OCP oracle | executed (see below): C2 criterion met, C1 criterion **not met**, no `v0.5.0` tag |
 
 ## What is implemented
 
@@ -118,28 +118,27 @@ The gate driver (`eval/run_gate.py`, OCP oracle installed locally) ran Plumb
 against OpenCascade over a stride-25 C1 sample (80 of 2000 cases, all 12 modes)
 and the full C2 torture corpus (210 runnable analytic cases + 10 must-reject),
 comparing volumes at relative tolerance 1e-6. Full tables and per-case records
-are in `eval/results/gate-9bf313cad6df.{json,md}` (earlier runs:
-`gate-45ae2d5d0c38.*`, `gate-b7769e9aca73.*`, `gate-22862ac90de8.*`).
-Face-with-hole support landed between the second and third runs, taking C2
-from 203 to 209/210.
+are in `eval/results/gate-c1c1ca9cbda5.{json,md}` (earlier runs:
+`gate-9bf313cad6df.*`, `gate-45ae2d5d0c38.*`, `gate-b7769e9aca73.*`,
+`gate-22862ac90de8.*`). Face-with-hole support and the seam/loop sampling
+alignment landed between runs, taking C2 from 203 to 210/210.
 
-- **C1 sample: 64 pass, 15 Plumb errors, 1 volume mismatch (80%).**
+- **C1 sample: 67 pass, 11 Plumb errors, 2 volume mismatches (83.8%).**
   Required: ≥ 99%. **Not met.**
-- **C2: 209/210 pass (99.5%), must-reject 10/10 rejected.**
-  Required: 100%. **Not met** — one case short.
+- **C2: 210/210 pass (100%), must-reject 10/10 rejected.** **Met.**
 
-Failure classes in the C1 sample: 11 invalid stitched results (singly-used
-seam edges in the arrangement), 2 classification tessellation failures, 1
-unsupported region shape, 1 volume mismatch (a nested case where the oracle
-reports empty and Plumb returns a solid). Coaxial mode is the weakest (1/7):
-coincident curved surfaces. The single remaining C2 failure is the seed
-coaxial case (concentric cylinders): the cap annulus hole ring is built from
-marching seam points while the neighbouring rim is sampled from the loop, and
-at model tolerance the T-junction pass cannot pair the two samplings of the
-same circle. The pre-registered gate is therefore **not passed** and no
-`v0.5.0` tag is cut. Closing it needs seam chains to absorb loop sample
-points where a seam runs along a loop edge (shared boundaries must share
-identical points), plus the sphere-pole tessellation work recorded above.
+Failure classes in the C1 sample: coaxial mode fails entirely (0/7, invalid
+stitches at rim seams in cylinder–cylinder/cone pairs even after seam-point
+absorption), 3 rotated-mode invalid stitches, 2 unsupported region shapes,
+2 classification ambiguities (every ray grazes), and 2 nested volume
+mismatches (concentric sphere/torus shells: classification keeps a wrong
+subset of faces). The pre-registered gate is therefore **not passed** (C1
+criterion) and no `v0.5.0` tag is cut. Closing it needs the coaxial seam
+closure fixed (entry/exit points at rim seams still leave a handful of
+unpaired edges), classification ambiguity fallbacks, and the sphere-pole
+tessellation work recorded above. The full 2,000-case C1 run also remains:
+at current speed (seconds per curved case in release) it is a multi-hour
+job, and the remaining defects above must close first.
 - **Performance.** The BSP path is O(n log n)-ish per tree but the welding and
   T-junction passes are quadratic; fine for primitives, not yet for large
   models.
