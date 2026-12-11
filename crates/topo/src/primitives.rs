@@ -9,8 +9,13 @@ use crate::TopoError;
 use crate::brep::{Brep, BrepBuilder, EdgeId, FaceId};
 use crate::geom::{CurveGeom, SurfaceGeom};
 
+/// Largest supported primitive dimension in millimetres (the Phase 3 gate
+/// range is 1e-3…1e7 mm; beyond it, filtered predicates and quadrature lose
+/// the headroom the tolerances assume).
+const MAX_DIMENSION: f64 = 10_000_000.0;
+
 fn check_dimension(name: &'static str, value: f64) -> Result<(), TopoError> {
-    if value.is_finite() && value > 0.0 {
+    if value.is_finite() && value > 0.0 && value <= MAX_DIMENSION {
         Ok(())
     } else {
         Err(TopoError::InvalidDimension { name, value })
@@ -486,6 +491,7 @@ mod tests {
     fn box_brep_rejects_bad_dimensions() {
         assert!(box_brep(Vec3::new(1.0, -1.0, 1.0)).is_err());
         assert!(box_brep(Vec3::new(1.0, 1.0, f64::INFINITY)).is_err());
+        assert!(box_brep(Vec3::new(1.0e9, 1.0, 1.0)).is_err());
     }
 
     #[test]

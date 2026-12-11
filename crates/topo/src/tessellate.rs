@@ -309,7 +309,7 @@ fn bridge_holes(
     Some((merged_uv, merged_points))
 }
 
-fn loop_samples(
+pub(crate) fn loop_samples(
     brep: &Brep,
     loop_id: LoopId,
     surface: &SurfaceGeom,
@@ -741,10 +741,6 @@ impl<'a> Refiner<'a> {
         }
     }
 
-    fn length(&self, a: u32, b: u32) -> f64 {
-        self.uv[a as usize].distance(self.uv[b as usize])
-    }
-
     fn is_degenerate(&self, triangle: [u32; 3]) -> bool {
         let p = triangle.map(|i| self.points[i as usize]);
         p[0].distance(p[1]) == 0.0 || p[1].distance(p[2]) == 0.0 || p[2].distance(p[0]) == 0.0
@@ -763,12 +759,15 @@ impl<'a> Refiner<'a> {
         edges
             .iter()
             .filter(|&&(a, b)| !self.boundary.contains(&(a.min(b), a.max(b))))
-            .map(|&(a, b)| {
-                let uv = (self.uv[a as usize] + self.uv[b as usize]) * 0.5;
-                let chord = self.points[a as usize].lerp(self.points[b as usize], 0.5);
-                self.surface.eval(uv).distance(chord)
-            })
+            .map(|&(a, b)| self.edge_error(a, b))
             .fold(0.0, f64::max)
+    }
+
+    /// Deviation of the surface from the chord at this edge's uv midpoint.
+    fn edge_error(&self, a: u32, b: u32) -> f64 {
+        let uv = (self.uv[a as usize] + self.uv[b as usize]) * 0.5;
+        let chord = self.points[a as usize].lerp(self.points[b as usize], 0.5);
+        self.surface.eval(uv).distance(chord)
     }
 
     /// The midpoint vertex of an interior edge, created once and shared.
@@ -814,22 +813,26 @@ impl<'a> Refiner<'a> {
                 done.push(triangle);
                 continue;
             }
+            // Split the edge whose midpoint deviates most, not the longest:
+            // on high-aspect triangles (a tall cylinder face) the long straight
+            // edge has zero sagitta, and splitting it never reduces the error
+            // of the diagonal edges that carry it.
             let candidates = [
-                (triangle[0], triangle[1], triangle[2]),
-                (triangle[1], triangle[2], triangle[0]),
-                (triangle[2], triangle[0], triangle[1]),
+                (triangle[0], triangle[1]),
+                (triangle[1], triangle[2]),
+                (triangle[2], triangle[0]),
             ];
-            let mut longest: Option<(u32, u32, f64)> = None;
-            for (a, b, _) in candidates {
+            let mut worst: Option<(u32, u32, f64)> = None;
+            for (a, b) in candidates {
                 if self.boundary.contains(&(a.min(b), a.max(b))) {
                     continue;
                 }
-                let length = self.length(a, b);
-                if longest.is_none_or(|(_, _, best)| length > best) {
-                    longest = Some((a, b, length));
+                let deviation = self.edge_error(a, b);
+                if worst.is_none_or(|(_, _, best)| deviation > best) {
+                    worst = Some((a, b, deviation));
                 }
             }
-            if let Some((a, b, _)) = longest
+            if let Some((a, b, _)) = worst
                 && let Some(midpoint) = self.midpoint(a, b)
             {
                 let c = triangle

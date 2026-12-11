@@ -257,6 +257,93 @@ fn closest_on_loop(point: Vec2, polygon: &[Vec2]) -> (f64, Vec2) {
     best
 }
 
+/// `inside()` over all period copies of `point`: inside if any copy is,
+/// boundary if none is inside but one is on the boundary, else outside.
+fn inside_shifted(
+    point: Vec2,
+    polygon: &[Vec2],
+    periods: (Option<f64>, Option<f64>),
+) -> Option<bool> {
+    let xs: Vec<f64> = match periods.0 {
+        Some(period) => vec![0.0, period, -period],
+        None => vec![0.0],
+    };
+    let ys: Vec<f64> = match periods.1 {
+        Some(period) => vec![0.0, period, -period],
+        None => vec![0.0],
+    };
+    let mut boundary = false;
+    for &dx in &xs {
+        for &dy in &ys {
+            match inside(point + Vec2::new(dx, dy), polygon) {
+                Some(true) => return Some(true),
+                None => boundary = true,
+                Some(false) => {}
+            }
+        }
+    }
+    if boundary { None } else { Some(false) }
+}
+
+/// Re-cut an unwrapped chain polyline into the loop's period frame.
+///
+/// A chain that spans a full period (a closed seam circle) may be unwrapped
+/// from any starting angle; rotating the sequence so it starts at the loop's
+/// minimum in each periodic dimension (and shifting by whole periods) puts a
+/// copy in the loop frame for splitting, without disturbing point pairing in
+/// the stored chain (callers use the returned copy only).
+fn recut_to_loop(uv: &[Vec2], loop_uv: &[Vec2], periods: (Option<f64>, Option<f64>)) -> Vec<Vec2> {
+    let mut out: Vec<Vec2> = uv.to_vec();
+    for dim in 0..2 {
+        let period = match if dim == 0 { periods.0 } else { periods.1 } {
+            Some(period) => period,
+            None => continue,
+        };
+        let get = |p: &Vec2| if dim == 0 { p.x } else { p.y };
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for point in &out {
+            lo = lo.min(get(point));
+            hi = hi.max(get(point));
+        }
+        if hi - lo < period * 0.999 {
+            continue;
+        }
+        let loop_lo = loop_uv.iter().map(|p| get(p)).fold(f64::INFINITY, f64::min);
+        // Rotate at the point just above the loop minimum: the sequence then
+        // spans [loop_lo, loop_lo + period] in the loop's own frame.
+        let start = (0..out.len())
+            .min_by(|&a, &b| {
+                (get(&out[a]) - loop_lo)
+                    .rem_euclid(period)
+                    .total_cmp(&(get(&out[b]) - loop_lo).rem_euclid(period))
+            })
+            .expect("non-empty chain");
+        let mut rotated: Vec<Vec2> = Vec::with_capacity(out.len());
+        for k in 0..out.len() {
+            let index = (start + k) % out.len();
+            let mut point = out[index];
+            if dim == 0 {
+                point.x += if k + start >= out.len() { period } else { 0.0 };
+            } else {
+                point.y += if k + start >= out.len() { period } else { 0.0 };
+            }
+            rotated.push(point);
+        }
+        // Shift by whole periods so the start lands in [loop_lo, loop_lo+period).
+        let first = get(&rotated[0]);
+        let shift = loop_lo + (first - loop_lo).rem_euclid(period) - first;
+        for point in &mut rotated {
+            if dim == 0 {
+                point.x += shift;
+            } else {
+                point.y += shift;
+            }
+        }
+        out = rotated;
+    }
+    out
+}
+
 /// Distance from `point` to a closed polyline, modulo the surface periods:
 /// the point is shifted by whole periods to the copy nearest each segment.
 fn distance_to_loop_periodic(
@@ -279,10 +366,6 @@ fn distance_to_loop_periodic(
         best = best.min(shifted.distance(a + ab * t));
     }
     best
-}
-
-fn distance_to_loop(point: Vec2, polygon: &[Vec2]) -> f64 {
-    closest_on_loop(point, polygon).0
 }
 
 /// Strictly inside a simple polygon by crossing parity (`None` on the boundary).
@@ -426,9 +509,11 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                     let b_mid = uv_b[k].lerp(uv_b[k + 1], fraction);
                     // Boundary counts as inside: a seam may run along a loop
                     // edge (e.g. a cylinder rim), where the midpoint lies
-                    // exactly on the boundary.
-                    if inside(a_mid, &a.loop_uv) == Some(false)
-                        || inside(b_mid, &b.loop_uv) == Some(false)
+                    // exactly on the boundary. The chain's unwrapped copy may
+                    // sit a full period away from the loop's copy, so the test
+                    // is shift-aware.
+                    if inside_shifted(a_mid, &a.loop_uv, periods_a) == Some(false)
+                        || inside_shifted(b_mid, &b.loop_uv, periods_b) == Some(false)
                     {
                         continue;
                     }
@@ -806,15 +891,21 @@ impl Region {
         }
         // Crossing points are recomputed by the split with the same formula but
         // can differ in the last bits: snap to a known point when very close.
+        // The distance is period-wrapped: a split entry point in the loop's
+        // frame may be a full period away from its known copy in the chain's
+        // unwrapped frame, yet be the same surface point.
+        let periods = self.surface.periods();
         let mut best: Option<(f64, Vec3)> = None;
         for &(uv, xyz) in &self.known {
-            let distance = uv.distance(point);
+            let distance = plumb_geom::wrap_delta(point - uv, periods).length();
             if best.is_none_or(|(current, _)| distance < current) {
                 best = Some((distance, xyz));
             }
         }
+        // Marching-band scale, like the boundary-coincidence band elsewhere.
+        const RESOLVE_SNAP: f64 = 1e-2; // numeric-const: uv snap band at marching scale
         if let Some((distance, xyz)) = best
-            && distance <= UV_ROUNDOFF
+            && distance <= RESOLVE_SNAP
         {
             return xyz;
         }
@@ -986,7 +1077,8 @@ pub(crate) fn boolean_arrangement(
                 {
                     continue;
                 }
-                let extended = extend_to_outside(&chain.uv, &face.loop_uv, tol);
+                let chain_in_loop = recut_to_loop(&chain.uv, &face.loop_uv, face.surface.periods());
+                let extended = extend_to_outside(&chain_in_loop, &face.loop_uv, tol, periods);
                 let mut next = Vec::new();
                 for piece in pieces_uv {
                     match split_polygon(&piece, &extended) {
@@ -1139,21 +1231,37 @@ fn locate_against(
 
 /// Replace a chain end that sits on the boundary by a point just outside, so
 /// the split's strict crossing test sees the entry and exit.
-fn extend_to_outside(chain: &[Vec2], loop_uv: &[Vec2], tol: Tol) -> Vec<Vec2> {
+fn extend_to_outside(
+    chain: &[Vec2],
+    loop_uv: &[Vec2],
+    tol: Tol,
+    periods: (Option<f64>, Option<f64>),
+) -> Vec<Vec2> {
     let mut out = chain.to_vec();
     let n = out.len();
     if n < 2 {
         return out;
     }
-    // numeric-const: relative extension fraction, not a model tolerance
-    const EXTENSION: f64 = 0.01;
-    if distance_to_loop(out[0], loop_uv) <= tol.len {
-        out[0] = out[0] + (out[0] - out[1]) * EXTENSION;
-    }
-    let last = out.len() - 1;
-    if distance_to_loop(out[last], loop_uv) <= tol.len {
-        out[last] = out[last] + (out[last] - out[last - 1]) * EXTENSION;
-    }
+    // Push an endpoint that sits within the marching band of the boundary
+    // across it, by its actual distance plus a margin, so the split sees a
+    // clean entry/exit even when the endpoint stops a trace step short.
+    let band = tol.len * 10_000.0;
+    let extend_end = |out: &mut Vec<Vec2>, last: bool| {
+        let index = if last { out.len() - 1 } else { 0 };
+        let neighbor = if last { out[index - 1] } else { out[index + 1] };
+        let distance = distance_to_loop_periodic(out[index], loop_uv, periods);
+        if distance > band {
+            return;
+        }
+        let segment = (out[index] - neighbor).length();
+        if segment == 0.0 {
+            return;
+        }
+        let direction = (out[index] - neighbor) / segment;
+        out[index] = out[index] + direction * (distance + segment * 0.1 + tol.len);
+    };
+    extend_end(&mut out, false);
+    extend_end(&mut out, true);
     out
 }
 

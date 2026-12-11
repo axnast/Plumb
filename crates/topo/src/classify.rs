@@ -117,33 +117,82 @@ pub fn locate_point(brep: &Brep, point: Vec3, tol: Tol) -> Result<PointLocation,
     PreparedSolid::new(brep, tol)?.locate(point)
 }
 
-/// A curved solid prepared for repeated classification: its tessellation is
-/// built once and reused for every tested point.
+/// A curved solid prepared for repeated classification.
+///
+/// Plane, cylinder, cone and sphere faces are classified analytically: the
+/// test ray is intersected with each face's exact surface in closed form and
+/// the hit is tested against the face's loops in parameter space. Solids
+/// containing torus faces (whose ray intersection is quartic) fall back to
+/// ray casting against their tessellation.
 #[derive(Debug)]
 pub struct PreparedSolid {
-    mesh: Mesh,
+    faces: Vec<PreparedFace>,
+    mesh: Option<Mesh>,
     tol: Tol,
 }
 
+#[derive(Debug)]
+struct PreparedFace {
+    surface: crate::geom::SurfaceGeom,
+    /// Loop polygons in parameter space (outer first, then holes) and the
+    /// matching 3D loop polylines for boundary proximity tests.
+    loops_uv: Vec<Vec<Vec2>>,
+    loops_xyz: Vec<Vec<Vec3>>,
+}
+
 impl PreparedSolid {
-    /// Tessellate `brep` for classification.
+    /// Prepare `brep` for classification.
     ///
     /// # Errors
     ///
-    /// Returns [`LocateError::Tessellation`] when the solid cannot be
-    /// tessellated.
+    /// Returns [`LocateError::Tessellation`] when a torus-containing solid
+    /// cannot be tessellated, [`LocateError::DanglingReference`] for broken
+    /// references, or [`LocateError::OpenLoop`] for open loops.
     pub fn new(brep: &Brep, tol: Tol) -> Result<Self, LocateError> {
-        // Classification only needs the correct side of the surface, so a
-        // tessellation failure at the preferred resolution retries coarser
-        // instead of failing the whole boolean.
-        let mut mesh_tol = tessellation_tolerance(brep, tol);
-        for _ in 0..3 {
-            if let Ok(mesh) = tessellate(brep, mesh_tol) {
-                return Ok(Self { mesh, tol });
+        let mut cache: std::collections::BTreeMap<crate::brep::EdgeId, Vec<Vec3>> =
+            std::collections::BTreeMap::new();
+        let mut faces = Vec::with_capacity(brep.faces.len());
+        let mut has_torus = false;
+        for face in &brep.faces {
+            let surface = *brep
+                .surface(face.surface)
+                .ok_or(LocateError::DanglingReference)?;
+            if matches!(surface, crate::geom::SurfaceGeom::Torus(_)) {
+                has_torus = true;
             }
-            mesh_tol = Tol::new(mesh_tol.len * 10.0, mesh_tol.ang);
+            if face.loops.is_empty() {
+                return Err(LocateError::OpenLoop);
+            }
+            let mut loops_uv = Vec::with_capacity(face.loops.len());
+            let mut loops_xyz = Vec::with_capacity(face.loops.len());
+            for &loop_id in &face.loops {
+                let (points, uv) =
+                    crate::tessellate::loop_samples(brep, loop_id, &surface, tol, &mut cache)
+                        .map_err(|_| LocateError::Tessellation)?;
+                loops_xyz.push(points);
+                loops_uv.push(uv);
+            }
+            faces.push(PreparedFace {
+                surface,
+                loops_uv,
+                loops_xyz,
+            });
         }
-        Err(LocateError::Tessellation)
+        let mesh = if has_torus {
+            let mut mesh_tol = tessellation_tolerance(brep, tol);
+            let mut built = None;
+            for _ in 0..3 {
+                if let Ok(mesh) = tessellate(brep, mesh_tol) {
+                    built = Some(mesh);
+                    break;
+                }
+                mesh_tol = Tol::new(mesh_tol.len * 10.0, mesh_tol.ang);
+            }
+            Some(built.ok_or(LocateError::Tessellation)?)
+        } else {
+            None
+        };
+        Ok(Self { faces, mesh, tol })
     }
 
     /// Locate `point` against the prepared solid.
@@ -153,14 +202,149 @@ impl PreparedSolid {
     /// Returns [`LocateError::Ambiguous`] when every ray direction grazes the
     /// boundary.
     pub fn locate(&self, point: Vec3) -> Result<PointLocation, LocateError> {
+        if let Some(mesh) = &self.mesh {
+            return self.locate_mesh(mesh, point);
+        }
         let tol = self.tol;
-        if mesh_touches(&self.mesh, point, tol) {
+        if self.touches(point, tol) {
             return Ok(PointLocation::OnBoundary);
         }
+        let (mut inside_votes, mut outside_votes) = (0_usize, 0_usize);
+        for direction in DIRECTIONS {
+            match self.crossings(point, direction, tol) {
+                CrossingCount::Ambiguous => {}
+                CrossingCount::Count(crossings) => {
+                    if crossings % 2 == 1 {
+                        inside_votes += 1;
+                    } else {
+                        outside_votes += 1;
+                    }
+                    if inside_votes >= 2 && outside_votes == 0 {
+                        return Ok(PointLocation::Inside);
+                    }
+                    if outside_votes >= 2 && inside_votes == 0 {
+                        return Ok(PointLocation::Outside);
+                    }
+                }
+            }
+        }
+        if inside_votes > outside_votes {
+            Ok(PointLocation::Inside)
+        } else if outside_votes > inside_votes {
+            Ok(PointLocation::Outside)
+        } else {
+            Err(LocateError::Ambiguous)
+        }
+    }
+
+    fn touches(&self, point: Vec3, tol: Tol) -> bool {
+        for face in &self.faces {
+            let (raw_uv, distance) = face.surface.closest_point(point);
+            if distance <= tol.len {
+                for shifted in period_shifts(raw_uv, face.surface.periods()) {
+                    if face_locate(shifted, &face.loops_uv, tol) != PolygonLocation::Outside {
+                        return true;
+                    }
+                }
+            }
+            // Proximity to a loop edge in 3D (covers boundary points whose
+            // closest surface parameter falls outside the trim).
+            for loop_xyz in &face.loops_xyz {
+                for window in loop_xyz.windows(2) {
+                    if point_segment_distance(point, window[0], window[1]) <= tol.len {
+                        return true;
+                    }
+                }
+                if loop_xyz.len() > 1 {
+                    let last = loop_xyz[loop_xyz.len() - 1];
+                    if point_segment_distance(point, last, loop_xyz[0]) <= tol.len {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn crossings(&self, point: Vec3, direction: Vec3, tol: Tol) -> CrossingCount {
+        use plumb_geom::{IntersectionSet, Line};
+        let Some(line) = Line::new(point, direction) else {
+            return CrossingCount::Ambiguous;
+        };
+        let mut crossings = 0_usize;
+        for face in &self.faces {
+            let hits: Vec<Vec3> = match &face.surface {
+                crate::geom::SurfaceGeom::Plane(surface) => {
+                    match plumb_geom::line_plane(&line, surface) {
+                        IntersectionSet::Point(p) => vec![p],
+                        IntersectionSet::Empty => Vec::new(),
+                        _ => return CrossingCount::Ambiguous,
+                    }
+                }
+                crate::geom::SurfaceGeom::Cylinder(surface) => {
+                    match plumb_geom::line_cylinder(&line, surface) {
+                        IntersectionSet::Point(p) => vec![p],
+                        IntersectionSet::Points(points) => points,
+                        IntersectionSet::Empty => Vec::new(),
+                        _ => return CrossingCount::Ambiguous,
+                    }
+                }
+                crate::geom::SurfaceGeom::Cone(surface) => {
+                    match plumb_geom::line_cone(&line, surface) {
+                        IntersectionSet::Point(p) => vec![p],
+                        IntersectionSet::Points(points) => points,
+                        IntersectionSet::Empty => Vec::new(),
+                        _ => return CrossingCount::Ambiguous,
+                    }
+                }
+                crate::geom::SurfaceGeom::Sphere(surface) => {
+                    match plumb_geom::line_sphere(&line, surface) {
+                        IntersectionSet::Point(p) => vec![p],
+                        IntersectionSet::Points(points) => points,
+                        IntersectionSet::Empty => Vec::new(),
+                        _ => return CrossingCount::Ambiguous,
+                    }
+                }
+                crate::geom::SurfaceGeom::Torus(_) => {
+                    return CrossingCount::Ambiguous;
+                }
+            };
+            for hit in hits {
+                if (hit - point).dot(direction) <= 0.0 {
+                    continue;
+                }
+                let raw_uv = face
+                    .surface
+                    .invert(hit)
+                    .unwrap_or_else(|| face.surface.closest_point(hit).0);
+                let mut counted = false;
+                for shifted in period_shifts(raw_uv, face.surface.periods()) {
+                    match face_locate(shifted, &face.loops_uv, tol) {
+                        PolygonLocation::Inside => {
+                            crossings += 1;
+                            counted = true;
+                            break;
+                        }
+                        PolygonLocation::Boundary => return CrossingCount::Ambiguous,
+                        PolygonLocation::Outside => {}
+                    }
+                }
+                let _ = counted;
+            }
+        }
+        CrossingCount::Count(crossings)
+    }
+
+    fn locate_mesh(&self, mesh: &Mesh, point: Vec3) -> Result<PointLocation, LocateError> {
+        let tol = self.tol;
+        if mesh_touches(mesh, point, tol) {
+            return Ok(PointLocation::OnBoundary);
+        }
+        let (mut inside_votes, mut outside_votes) = (0_usize, 0_usize);
         for direction in DIRECTIONS {
             let mut crossings = 0_usize;
             let mut ambiguous = false;
-            for triangle in mesh_triangles(&self.mesh) {
+            for triangle in mesh_triangles(mesh) {
                 match triangle_ray(triangle, point, direction, tol) {
                     TriangleHit::Crossing => crossings += 1,
                     TriangleHit::Boundary => {
@@ -170,16 +354,83 @@ impl PreparedSolid {
                     TriangleHit::Miss => {}
                 }
             }
-            if !ambiguous {
-                return Ok(if crossings % 2 == 1 {
-                    PointLocation::Inside
-                } else {
-                    PointLocation::Outside
-                });
+            if ambiguous {
+                continue;
+            }
+            if crossings % 2 == 1 {
+                inside_votes += 1;
+            } else {
+                outside_votes += 1;
+            }
+            if inside_votes >= 2 && outside_votes == 0 {
+                return Ok(PointLocation::Inside);
+            }
+            if outside_votes >= 2 && inside_votes == 0 {
+                return Ok(PointLocation::Outside);
             }
         }
-        Err(LocateError::Ambiguous)
+        if inside_votes > outside_votes {
+            Ok(PointLocation::Inside)
+        } else if outside_votes > inside_votes {
+            Ok(PointLocation::Outside)
+        } else {
+            Err(LocateError::Ambiguous)
+        }
     }
+}
+
+enum CrossingCount {
+    Count(usize),
+    Ambiguous,
+}
+
+/// Locate a parameter point against a face's loops (outer, then holes).
+fn face_locate(point: Vec2, loops_uv: &[Vec<Vec2>], tol: Tol) -> PolygonLocation {
+    let mut result = PolygonLocation::Outside;
+    for (index, loop_uv) in loops_uv.iter().enumerate() {
+        match locate_2d(point, loop_uv, tol) {
+            PolygonLocation::Inside => {
+                if index == 0 {
+                    result = PolygonLocation::Inside;
+                } else {
+                    return PolygonLocation::Outside;
+                }
+            }
+            PolygonLocation::Boundary => return PolygonLocation::Boundary,
+            PolygonLocation::Outside => {}
+        }
+    }
+    result
+}
+
+/// The period copies of `uv` nearest the origin copy (the point itself first).
+fn period_shifts(uv: Vec2, periods: (Option<f64>, Option<f64>)) -> Vec<Vec2> {
+    let xs: Vec<f64> = match periods.0 {
+        Some(period) => vec![0.0, period, -period],
+        None => vec![0.0],
+    };
+    let ys: Vec<f64> = match periods.1 {
+        Some(period) => vec![0.0, period, -period],
+        None => vec![0.0],
+    };
+    let mut out = Vec::with_capacity(xs.len() * ys.len());
+    for &dx in &xs {
+        for &dy in &ys {
+            out.push(uv + Vec2::new(dx, dy));
+        }
+    }
+    out
+}
+
+fn point_segment_distance(point: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let ab = b - a;
+    let length2 = ab.length_squared();
+    let t = if length2 == 0.0 {
+        0.0
+    } else {
+        ((point - a).dot(ab) / length2).clamp(0.0, 1.0)
+    };
+    point.distance(a + ab * t)
 }
 
 /// Classification does not need the model tolerance: a mesh error relative to
@@ -341,6 +592,7 @@ fn planar_face_polygons(brep: &Brep) -> Result<Vec<(Vec3, Vec3, Vec<Vec3>)>, Loc
     Ok(faces)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PolygonLocation {
     Inside,
     Outside,
