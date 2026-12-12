@@ -1,16 +1,16 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
-import { loadKernel, type Kernel, type KernelMesh } from './kernel';
+import {
+  loadKernel,
+  type BooleanRequest,
+  type Kernel,
+  type KernelMesh,
+  type PrimitiveSpec,
+} from './kernel';
 import './style.css';
 
 const host = must<HTMLDivElement>('#viewport');
-const dxInput = must<HTMLInputElement>('#dx');
-const dyInput = must<HTMLInputElement>('#dy');
-const dzInput = must<HTMLInputElement>('#dz');
-const dxOut = must<HTMLOutputElement>('#dx-out');
-const dyOut = must<HTMLOutputElement>('#dy-out');
-const dzOut = must<HTMLOutputElement>('#dz-out');
 const wireframeInput = must<HTMLInputElement>('#wireframe');
 const downloadButton = must<HTMLButtonElement>('#download');
 const kernelLabel = must<HTMLElement>('#kernel');
@@ -116,50 +116,327 @@ function signedVolume(mesh: KernelMesh): number {
   return volume / 6;
 }
 
+// ---------------------------------------------------------------------------
+// Primitive / boolean controls.
+//
+// These are built in code (rather than in index.html) and inserted at the top
+// of the existing panel; the legacy box sliders are hidden and their section
+// becomes the "View" section (it still holds the wireframe checkbox).
+// ---------------------------------------------------------------------------
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string): HTMLElementTagNameMap[K] {
+  const element = document.createElement(tag);
+  if (text !== undefined) {
+    element.textContent = text;
+  }
+  return element;
+}
+
+const SELECT_STYLE =
+  'width:100%;padding:7px 9px;margin:0 0 12px;border-radius:8px;' +
+  'border:1px solid rgba(138,180,248,0.35);background:#0d1420;color:#dbe6f5;' +
+  'font:inherit;font-size:12px;';
+
+interface ParamDef {
+  name: string;
+  def: number;
+  min: number;
+  max: number;
+}
+
+interface PrimDef {
+  label: string;
+  params: ParamDef[];
+}
+
+const PRIM_DEFS: Record<string, PrimDef> = {
+  box: {
+    label: 'Box',
+    params: [
+      { name: 'Width', def: 60, min: 5, max: 200 },
+      { name: 'Depth', def: 40, min: 5, max: 200 },
+      { name: 'Height', def: 30, min: 5, max: 200 },
+    ],
+  },
+  cylinder: {
+    label: 'Cylinder',
+    params: [
+      { name: 'Radius', def: 25, min: 1, max: 100 },
+      { name: 'Height', def: 60, min: 5, max: 200 },
+    ],
+  },
+  cone: {
+    label: 'Cone (frustum)',
+    params: [
+      { name: 'Bottom radius', def: 35, min: 1, max: 120 },
+      { name: 'Top radius', def: 15, min: 1, max: 120 },
+      { name: 'Height', def: 60, min: 5, max: 200 },
+    ],
+  },
+  sphere: {
+    label: 'Sphere',
+    params: [{ name: 'Radius', def: 30, min: 2, max: 100 }],
+  },
+  torus: {
+    label: 'Torus',
+    params: [
+      { name: 'Major radius R', def: 40, min: 5, max: 120 },
+      { name: 'Minor radius r', def: 12, min: 1, max: 80 },
+    ],
+  },
+};
+
+/** One labelled range row: `Name <output>` over a slider. */
+function makeSliderRow(
+  name: string,
+  min: number,
+  max: number,
+  step: number,
+  value: number,
+  onInput: () => void,
+): { row: HTMLLabelElement; input: HTMLInputElement; output: HTMLOutputElement; nameSpan: HTMLSpanElement } {
+  const row = el('label');
+  const span = el('span');
+  const nameSpan = el('span', name);
+  const output = el('output');
+  output.textContent = String(value);
+  span.append(nameSpan, document.createTextNode(' '), output);
+  const input = el('input');
+  input.type = 'range';
+  input.min = String(min);
+  input.max = String(max);
+  input.step = String(step);
+  input.value = String(value);
+  input.addEventListener('input', () => {
+    output.textContent = input.value;
+    onInput();
+  });
+  row.append(span, input);
+  return { row, input, output, nameSpan };
+}
+
+interface PrimControls {
+  root: HTMLDivElement;
+  getSpec: () => PrimitiveSpec;
+}
+
+/** Type select + up to three parameter sliders, relabelled per type. */
+function createPrimControls(initialType: string, onChange: () => void): PrimControls {
+  const root = el('div');
+  const select = el('select');
+  select.style.cssText = SELECT_STYLE;
+  select.setAttribute('aria-label', 'primitive type');
+  for (const [kind, def] of Object.entries(PRIM_DEFS)) {
+    const option = el('option', def.label);
+    option.value = kind;
+    select.append(option);
+  }
+  select.value = initialType;
+
+  const rows = [0, 1, 2].map(() => makeSliderRow('', 1, 200, 1, 10, onChange));
+  for (const { row } of rows) {
+    root.append(row);
+  }
+
+  function refreshRows(resetValues: boolean): void {
+    const def = PRIM_DEFS[select.value]!;
+    rows.forEach((parts, index) => {
+      const param = def.params[index];
+      if (!param) {
+        parts.row.style.display = 'none';
+        return;
+      }
+      parts.row.style.display = '';
+      parts.nameSpan.textContent = param.name;
+      parts.input.min = String(param.min);
+      parts.input.max = String(param.max);
+      parts.input.step = '1';
+      if (resetValues) {
+        parts.input.value = String(param.def);
+      } else {
+        const current = Number(parts.input.value);
+        if (!Number.isFinite(current) || current < param.min || current > param.max) {
+          parts.input.value = String(param.def);
+        }
+      }
+      parts.output.textContent = parts.input.value;
+    });
+  }
+
+  select.addEventListener('change', () => {
+    refreshRows(true);
+    onChange();
+  });
+  root.prepend(select);
+  refreshRows(true);
+
+  return {
+    root,
+    getSpec: () => {
+      const def = PRIM_DEFS[select.value]!;
+      return {
+        type: select.value,
+        params: rows.slice(0, def.params.length).map((parts) => Number(parts.input.value)),
+      };
+    },
+  };
+}
+
+type BoolOpChoice = 'none' | BooleanRequest['op'];
+
+const panel = must<HTMLElement>('.panel');
+const primSection = el('section');
+primSection.append(el('h2', 'Primitive A'));
+const primHint = el('p', 'First solid.');
+primHint.className = 'hint';
+primSection.append(primHint);
+const aControls = createPrimControls('box', () => rebuild());
+primSection.append(aControls.root);
+
+const boolSection = el('section');
+boolSection.append(el('h2', 'Boolean'));
+const opSelect = el('select');
+opSelect.style.cssText = SELECT_STYLE;
+opSelect.setAttribute('aria-label', 'boolean operation');
+for (const [value, label] of [
+  ['none', 'Primitive A only'],
+  ['union', 'Union (A ∪ B)'],
+  ['subtract', 'Subtract (A − B)'],
+  ['intersect', 'Intersect (A ∩ B)'],
+] as const) {
+  const option = el('option', label);
+  option.value = value;
+  opSelect.append(option);
+}
+opSelect.value = 'union';
+boolSection.append(opSelect);
+
+const bWrap = el('div');
+const bHint = el('p', 'Second solid (B), placed by the transform below.');
+bHint.className = 'hint';
+bWrap.append(bHint);
+const bControls = createPrimControls('box', () => rebuild());
+bWrap.append(bControls.root);
+
+const translationX = makeSliderRow('B translation X', -100, 100, 1, 20, () => rebuild());
+const translationY = makeSliderRow('B translation Y', -100, 100, 1, 0, () => rebuild());
+const translationZ = makeSliderRow('B translation Z', -100, 100, 1, 0, () => rebuild());
+const rotationX = makeSliderRow('B rotation about X (°)', -180, 180, 1, 0, () => rebuild());
+bWrap.append(translationX.row, translationY.row, translationZ.row, rotationX.row);
+boolSection.append(bWrap);
+
+const renderButton = el('button', 'Render');
+renderButton.type = 'button';
+renderButton.addEventListener('click', () => rebuild());
+boolSection.append(renderButton);
+
+opSelect.addEventListener('change', () => {
+  bWrap.style.display = opSelect.value === 'none' ? 'none' : '';
+  rebuild();
+});
+
+panel.insertBefore(primSection, panel.firstElementChild);
+panel.insertBefore(boolSection, primSection.nextSibling);
+
+// Hide the legacy box sliders; their section keeps only the wireframe toggle.
+for (const id of ['#dx', '#dy', '#dz']) {
+  const legacy = document.querySelector<HTMLElement>(`${id}`)?.closest('label');
+  if (legacy) {
+    legacy.style.display = 'none';
+  }
+}
+const legacySection = document.querySelector<HTMLElement>('#dx')?.closest('section');
+if (legacySection) {
+  const heading = legacySection.querySelector('h2');
+  if (heading) {
+    heading.textContent = 'View';
+  }
+  const hint = legacySection.querySelector('.hint');
+  if (hint instanceof HTMLElement) {
+    hint.style.display = 'none';
+  }
+}
+
+// Error line in the status block.
+const statusBlock = must<HTMLElement>('.status-block');
+const errorLabel = el('p');
+errorLabel.style.cssText = 'color:#ff9d9d;font-size:12px;line-height:1.45;margin:10px 0 0;';
+errorLabel.setAttribute('role', 'alert');
+statusBlock.append(errorLabel);
+
+function currentOp(): BoolOpChoice {
+  return (opSelect.value as BoolOpChoice) ?? 'none';
+}
+
+function buildRequest(op: Exclude<BoolOpChoice, 'none'>): BooleanRequest {
+  return {
+    a: aControls.getSpec(),
+    b: bControls.getSpec(),
+    op,
+    b_translation: [
+      Number(translationX.input.value),
+      Number(translationY.input.value),
+      Number(translationZ.input.value),
+    ],
+    b_rotation_deg: [1, 0, 0, Number(rotationX.input.value)],
+  };
+}
+
 function rebuild(): void {
   if (!kernel) {
     return;
   }
-  const dx = Number(dxInput.value);
-  const dy = Number(dyInput.value);
-  const dz = Number(dzInput.value);
+  try {
+    const op = currentOp();
+    let data: KernelMesh;
+    let volumeText: string;
+    if (op === 'none') {
+      data = kernel.primitiveMesh(aControls.getSpec());
+      volumeText = `${signedVolume(data).toFixed(1)} mm³`;
+    } else {
+      const request = buildRequest(op);
+      data = kernel.booleanMesh(request);
+      let volume = Number.NaN;
+      try {
+        volume = kernel.booleanVolume(request);
+      } catch {
+        volume = Number.NaN;
+      }
+      volumeText = Number.isFinite(volume) ? `${volume.toFixed(1)} mm³` : '—';
+    }
+    errorLabel.textContent = '';
 
-  const data = kernel.boxMesh(dx, dy, dz);
-  const geometry = toGeometry(data);
+    const geometry = toGeometry(data);
+    if (solid) {
+      solid.geometry.dispose();
+      solid.geometry = geometry;
+    } else {
+      solid = new THREE.Mesh(geometry, material);
+      group.add(solid);
+    }
 
-  if (solid) {
-    solid.geometry.dispose();
-    solid.geometry = geometry;
-  } else {
-    solid = new THREE.Mesh(geometry, material);
-    group.add(solid);
+    const edgeGeometry = new THREE.EdgesGeometry(geometry, 20);
+    if (edgeLines) {
+      edgeLines.geometry.dispose();
+      edgeLines.geometry = edgeGeometry;
+    } else {
+      edgeLines = new THREE.LineSegments(edgeGeometry, edgeMaterial);
+      group.add(edgeLines);
+    }
+
+    group.position.set(0, 0, 0);
+    geometry.computeBoundingBox();
+    if (geometry.boundingBox) {
+      controls.target.copy(geometry.boundingBox.getCenter(new THREE.Vector3()));
+    }
+
+    trianglesLabel.textContent = String(data.indices.length / 3);
+    volumeLabel.textContent = volumeText;
+  } catch (error: unknown) {
+    errorLabel.textContent = error instanceof Error ? error.message : String(error);
+    trianglesLabel.textContent = '—';
+    volumeLabel.textContent = '—';
   }
-
-  const edgeGeometry = new THREE.EdgesGeometry(geometry, 20);
-  if (edgeLines) {
-    edgeLines.geometry.dispose();
-    edgeLines.geometry = edgeGeometry;
-  } else {
-    edgeLines = new THREE.LineSegments(edgeGeometry, edgeMaterial);
-    group.add(edgeLines);
-  }
-
-  group.position.y = dz / 2;
-  controls.target.set(0, dz / 2, 0);
-
-  trianglesLabel.textContent = String(data.indices.length / 3);
-  volumeLabel.textContent = `${signedVolume(data).toFixed(1)} mm³`;
-}
-
-for (const [input, output] of [
-  [dxInput, dxOut],
-  [dyInput, dyOut],
-  [dzInput, dzOut],
-] as const) {
-  input.addEventListener('input', () => {
-    output.textContent = input.value;
-    rebuild();
-  });
 }
 
 wireframeInput.addEventListener('change', () => {
@@ -173,17 +450,23 @@ downloadButton.addEventListener('click', () => {
   if (!kernel) {
     return;
   }
-  const dx = Number(dxInput.value);
-  const dy = Number(dyInput.value);
-  const dz = Number(dzInput.value);
-  const bytes = kernel.boxStl(dx, dy, dz);
-  const blob = new Blob([bytes.slice().buffer as ArrayBuffer], { type: 'model/stl' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `plumb-box-${dx}x${dy}x${dz}.stl`;
-  link.click();
-  URL.revokeObjectURL(url);
+  try {
+    const op = currentOp();
+    const bytes =
+      op === 'none'
+        ? kernel.primitiveStl(aControls.getSpec())
+        : kernel.booleanStl(buildRequest(op));
+    errorLabel.textContent = '';
+    const blob = new Blob([bytes.slice().buffer as ArrayBuffer], { type: 'model/stl' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `plumb-${op}.stl`;
+    link.click();
+    URL.revokeObjectURL(url);
+  } catch (error: unknown) {
+    errorLabel.textContent = error instanceof Error ? error.message : String(error);
+  }
 });
 
 function resize(): void {

@@ -4,23 +4,69 @@ export interface KernelMesh {
   indices: Uint32Array;
 }
 
+/** A primitive request, e.g. `{ type: 'cylinder', params: [25, 60] }`. */
+export interface PrimitiveSpec {
+  type: string;
+  params: number[];
+}
+
+/** A boolean request between two primitives; B is placed by translation/rotation. */
+export interface BooleanRequest {
+  a: PrimitiveSpec;
+  b: PrimitiveSpec;
+  op: 'union' | 'subtract' | 'intersect';
+  b_translation: [number, number, number];
+  /** [axisX, axisY, axisZ, angleDegrees] */
+  b_rotation_deg: [number, number, number, number];
+}
+
 export interface Kernel {
   readonly version: string;
   readonly source: 'wasm' | 'fallback';
   boxMesh(dx: number, dy: number, dz: number): KernelMesh;
   boxStl(dx: number, dy: number, dz: number): Uint8Array;
+  primitiveMesh(spec: unknown): KernelMesh;
+  booleanMesh(req: unknown): KernelMesh;
+  booleanVolume(req: unknown): number;
+  booleanStl(req: unknown): Uint8Array;
+  primitiveStl(spec: unknown): Uint8Array;
+}
+
+interface WasmMesh {
+  positions: Float32Array;
+  normals: Float32Array;
+  indices: Uint32Array;
 }
 
 interface WasmModule {
   default: () => Promise<unknown>;
   version: () => string;
-  box_mesh: (dx: number, dy: number, dz: number) => KernelMesh;
+  box_mesh: (dx: number, dy: number, dz: number) => WasmMesh;
   box_stl: (dx: number, dy: number, dz: number) => Uint8Array;
+  // Optional: present only in wasm builds that export the primitive/boolean
+  // API. A stale `public/wasm` build lacks them and we fall back per-method.
+  primitive_mesh?: (spec: string) => WasmMesh;
+  primitive_stl?: (spec: string) => Uint8Array;
+  boolean_mesh?: (request: string) => WasmMesh;
+  boolean_stl?: (request: string) => Uint8Array;
+  boolean_volume?: (request: string) => number;
+}
+
+function toKernelMesh(mesh: WasmMesh): KernelMesh {
+  return {
+    positions: mesh.positions,
+    normals: mesh.normals,
+    indices: mesh.indices,
+  };
 }
 
 /**
  * Load the Rust/WASM kernel if it was built into `public/wasm`, otherwise fall
  * back to a TypeScript box generator so the viewer always runs.
+ *
+ * If the wasm build predates the primitive/boolean exports (the copy in
+ * `public/wasm` is stale until it is rebuilt with `wasm-pack`), the box calls
+ * still use WASM and only the new methods use the TypeScript fallback.
  */
 export async function loadKernel(): Promise<Kernel> {
   const url = `${import.meta.env.BASE_URL}wasm/plumb_wasm.js`;
@@ -31,18 +77,35 @@ export async function loadKernel(): Promise<Kernel> {
       throw new Error('wasm module does not export box_mesh');
     }
     const version = module.version();
+
+    const hasPrimitive = typeof module.primitive_mesh === 'function';
+    const hasBoolean =
+      typeof module.boolean_mesh === 'function' && typeof module.boolean_volume === 'function';
+    const fallback =
+      hasPrimitive && hasBoolean
+        ? null
+        : (await import('./fallback')).fallbackKernel();
+
     return {
       version,
       source: 'wasm',
-      boxMesh: (dx, dy, dz) => {
-        const mesh = module.box_mesh(dx, dy, dz);
-        return {
-          positions: mesh.positions,
-          normals: mesh.normals,
-          indices: mesh.indices,
-        };
-      },
+      boxMesh: (dx, dy, dz) => toKernelMesh(module.box_mesh(dx, dy, dz)),
       boxStl: (dx, dy, dz) => module.box_stl(dx, dy, dz),
+      primitiveMesh: hasPrimitive
+        ? (spec) => toKernelMesh(module.primitive_mesh!(JSON.stringify(spec)))
+        : (spec) => fallback!.primitiveMesh(spec),
+      primitiveStl: hasPrimitive && typeof module.primitive_stl === 'function'
+        ? (spec) => module.primitive_stl!(JSON.stringify(spec))
+        : (spec) => fallback!.primitiveStl(spec),
+      booleanMesh: hasBoolean
+        ? (req) => toKernelMesh(module.boolean_mesh!(JSON.stringify(req)))
+        : (req) => fallback!.booleanMesh(req),
+      booleanVolume: hasBoolean
+        ? (req) => module.boolean_volume!(JSON.stringify(req))
+        : (req) => fallback!.booleanVolume(req),
+      booleanStl: hasBoolean && typeof module.boolean_stl === 'function'
+        ? (req) => module.boolean_stl!(JSON.stringify(req))
+        : (req) => fallback!.booleanStl(req),
     };
   } catch (error) {
     console.warn('[plumb] wasm kernel unavailable, using the TypeScript fallback:', error);

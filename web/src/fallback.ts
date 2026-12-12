@@ -130,11 +130,175 @@ function boxStl(dx: number, dy: number, dz: number): Uint8Array {
   return new Uint8Array(buffer);
 }
 
+interface ParsedSpec {
+  type: string;
+  params: number[];
+}
+
+function parseSpec(spec: unknown): ParsedSpec {
+  if (typeof spec !== 'object' || spec === null) {
+    throw new Error('primitive spec must be an object');
+  }
+  const record = spec as Record<string, unknown>;
+  const type = typeof record.type === 'string' ? record.type : '';
+  const rawParams = Array.isArray(record.params) ? record.params : [];
+  const params = rawParams.map((value) => (typeof value === 'number' ? value : Number.NaN));
+  return { type, params };
+}
+
+function paramAt(spec: ParsedSpec, index: number, fallback: number): number {
+  const value = spec.params[index];
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+/**
+ * Box-only approximation of a primitive spec: returns box dimensions.
+ *
+ * The fallback renderer can only draw boxes, so non-box primitives are shown
+ * as their bounding box (cylinder/cone: diameter by height, sphere:
+ * diameter cube, torus: overall width by tube height). Missing or invalid
+ * params fall back to the same defaults the UI uses.
+ */
+function approxBoxDims(spec: ParsedSpec): [number, number, number] {
+  switch (spec.type) {
+    case 'box':
+      return [
+        paramAt(spec, 0, 60),
+        paramAt(spec, 1, 40),
+        paramAt(spec, 2, 30),
+      ];
+    case 'cylinder': {
+      const r = paramAt(spec, 0, 25);
+      const h = paramAt(spec, 1, 60);
+      return [2 * r, 2 * r, h];
+    }
+    case 'cone': {
+      const r = Math.max(paramAt(spec, 0, 35), paramAt(spec, 1, 15));
+      const h = paramAt(spec, 2, 60);
+      return [2 * r, 2 * r, h];
+    }
+    case 'sphere': {
+      const r = paramAt(spec, 0, 30);
+      return [2 * r, 2 * r, 2 * r];
+    }
+    case 'torus': {
+      const outer = paramAt(spec, 0, 40) + paramAt(spec, 1, 12);
+      return [2 * outer, 2 * outer, 2 * paramAt(spec, 1, 12)];
+    }
+    default:
+      throw new Error(`unknown primitive type: ${spec.type || '(missing)'}`);
+  }
+}
+
+function primitiveMesh(spec: unknown): KernelMesh {
+  const [dx, dy, dz] = approxBoxDims(parseSpec(spec));
+  return boxMesh(dx, dy, dz);
+}
+
+function primitiveStl(spec: unknown): Uint8Array {
+  const [dx, dy, dz] = approxBoxDims(parseSpec(spec));
+  return boxStl(dx, dy, dz);
+}
+
+function requestA(req: unknown): ParsedSpec {
+  if (typeof req !== 'object' || req === null) {
+    throw new Error('boolean request must be an object');
+  }
+  return parseSpec((req as Record<string, unknown>).a);
+}
+
+/**
+ * Boolean fallback geometry: just solid A (as its box approximation).
+ *
+ * A real CSG is not attempted in TypeScript; the viewer shows the fallback
+ * notice and the volume readout still gives the exact box/box answer below.
+ */
+function booleanMesh(req: unknown): KernelMesh {
+  return primitiveMesh(requestA(req));
+}
+
+function booleanStl(req: unknown): Uint8Array {
+  return primitiveStl(requestA(req));
+}
+
+/**
+ * Analytic box/box CSG volume for axis-aligned boxes, or NaN when it does not
+ * apply (non-box specs, a rotated B, or a malformed request) — the UI then
+ * shows '—'. Boxes are centred at the origin; B is offset by `b_translation`.
+ */
+function booleanVolume(req: unknown): number {
+  try {
+    if (typeof req !== 'object' || req === null) {
+      return Number.NaN;
+    }
+    const record = req as Record<string, unknown>;
+    const op = record.op;
+    if (op !== 'union' && op !== 'subtract' && op !== 'intersect') {
+      return Number.NaN;
+    }
+    const a = parseSpec(record.a);
+    const b = parseSpec(record.b);
+    if (a.type !== 'box' || b.type !== 'box') {
+      return Number.NaN;
+    }
+    const adims: [number, number, number] = [
+      paramAt(a, 0, 60),
+      paramAt(a, 1, 40),
+      paramAt(a, 2, 30),
+    ];
+    const bdims: [number, number, number] = [
+      paramAt(b, 0, 60),
+      paramAt(b, 1, 40),
+      paramAt(b, 2, 30),
+    ];
+
+    const rotation = record.b_rotation_deg;
+    if (Array.isArray(rotation)) {
+      const angle = typeof rotation[3] === 'number' ? rotation[3] : 0;
+      if (angle !== 0) {
+        return Number.NaN;
+      }
+    }
+
+    const translation = Array.isArray(record.b_translation) ? record.b_translation : [];
+    const offset = [0, 1, 2].map((axis) =>
+      typeof translation[axis] === 'number' ? (translation[axis] as number) : 0,
+    );
+
+    let overlap = 1;
+    for (let axis = 0; axis < 3; axis += 1) {
+      const aHalf = adims[axis]! / 2;
+      const bHalf = bdims[axis]! / 2;
+      const centre = offset[axis]!;
+      const lo = Math.max(-aHalf, centre - bHalf);
+      const hi = Math.min(aHalf, centre + bHalf);
+      overlap *= Math.max(0, hi - lo);
+    }
+    const volA = adims[0] * adims[1] * adims[2];
+    const volB = bdims[0] * bdims[1] * bdims[2];
+    switch (op) {
+      case 'union':
+        return volA + volB - overlap;
+      case 'subtract':
+        return volA - overlap;
+      default:
+        return overlap;
+    }
+  } catch {
+    return Number.NaN;
+  }
+}
+
 export function fallbackKernel(): Kernel {
   return {
     version: '0.4.0-ts',
     source: 'fallback',
     boxMesh,
     boxStl,
+    primitiveMesh,
+    booleanMesh,
+    booleanVolume,
+    booleanStl,
+    primitiveStl,
   };
 }

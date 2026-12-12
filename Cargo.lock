@@ -258,6 +258,7 @@ dependencies = [
  "plumb-geom",
  "plumb-io",
  "plumb-math",
+ "plumb-ops",
  "plumb-topo",
  "wasm-bindgen",
 ]
