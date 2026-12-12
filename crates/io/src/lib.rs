@@ -4,7 +4,9 @@
 #![forbid(unsafe_code)]
 
 pub mod obj;
+pub mod step;
 pub mod stl;
 
 pub use obj::write_obj;
+pub use step::{StepError, write_step};
 pub use stl::{StlError, write_stl_binary};

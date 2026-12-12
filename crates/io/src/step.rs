@@ -1,0 +1,776 @@
+//! STEP AP214 export for the analytic subset of the B-rep.
+//!
+//! The writer emits a single `MANIFOLD_SOLID_BREP` per shell for closed
+//! manifold solids whose faces are planes or circular cylinders and whose
+//! edges are lines or circles. Any other surface or curve reachable from a
+//! shell is rejected with [`StepError::Unsupported`] before anything is
+//! written. See `docs/STEP.md` for the entity mapping and limits.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::io::{self, Write};
+
+use plumb_math::{Tol, Vec3};
+use plumb_topo::{Brep, CurveGeom, SurfaceGeom};
+
+/// Errors produced by the STEP writer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StepError {
+    /// The B-rep has no shell, so there is no solid to export.
+    Empty,
+    /// The tolerance's linear component was zero, negative or non-finite.
+    InvalidTolerance {
+        /// The offending linear tolerance.
+        value: f64,
+    },
+    /// A reachable entity is outside the supported AP214 subset.
+    Unsupported {
+        /// The entity, e.g. `surface 0 (Sphere)` or `curve 2 (Ellipse)`.
+        entity: String,
+    },
+    /// An entity's geometry cannot be represented (zero radius, a zero
+    /// direction, a zero-length parameter range, non-finite coordinates).
+    Degenerate {
+        /// The entity, e.g. `surface 1 (Cylinder)`.
+        entity: String,
+    },
+    /// An index references an entity the B-rep does not contain, or a
+    /// face/loop/shell is structurally empty.
+    Invalid {
+        /// Kind of entity, e.g. `face`.
+        entity: &'static str,
+        /// Arena index of the offending entity.
+        index: usize,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// Writing to the destination failed.
+    Io {
+        /// Category of the underlying I/O failure.
+        kind: io::ErrorKind,
+        /// Message of the underlying I/O failure.
+        message: String,
+    },
+}
+
+impl fmt::Display for StepError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(f, "cannot export a B-rep with no shells"),
+            Self::InvalidTolerance { value } => {
+                write!(f, "invalid linear tolerance for STEP uncertainty: {value}")
+            }
+            Self::Unsupported { entity } => {
+                write!(f, "unsupported STEP geometry: {entity}")
+            }
+            Self::Degenerate { entity } => write!(f, "degenerate STEP geometry: {entity}"),
+            Self::Invalid {
+                entity,
+                index,
+                reason,
+            } => write!(f, "{entity} {index}: {reason}"),
+            Self::Io { message, .. } => write!(f, "failed to write STEP file: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for StepError {}
+
+/// The arena indices reachable from the shells, in scan order.
+#[derive(Default)]
+struct Used {
+    vertices: BTreeSet<usize>,
+    curves: BTreeSet<usize>,
+    surfaces: BTreeSet<usize>,
+    edges: BTreeSet<usize>,
+    coedges: BTreeSet<usize>,
+    loops: BTreeSet<usize>,
+    faces: BTreeSet<usize>,
+}
+
+fn invalid(entity: &'static str, index: usize, reason: &'static str) -> StepError {
+    StepError::Invalid {
+        entity,
+        index,
+        reason,
+    }
+}
+
+/// Collect every entity reachable from a shell, checking index ranges.
+fn collect_used(brep: &Brep) -> Result<Used, StepError> {
+    if brep.shells.is_empty() {
+        return Err(StepError::Empty);
+    }
+    let mut used = Used::default();
+    for (shell_index, shell) in brep.shells.iter().enumerate() {
+        if shell.faces.is_empty() {
+            return Err(invalid("shell", shell_index, "shell has no faces"));
+        }
+        for face in &shell.faces {
+            let index = face.index();
+            if index >= brep.faces.len() {
+                return Err(invalid("face", index, "shell references a missing face"));
+            }
+            used.faces.insert(index);
+        }
+    }
+    for &face_index in &used.faces.clone() {
+        let face = &brep.faces[face_index];
+        if face.surface.index() >= brep.surfaces.len() {
+            return Err(invalid(
+                "face",
+                face_index,
+                "face references a missing surface",
+            ));
+        }
+        used.surfaces.insert(face.surface.index());
+        if face.loops.is_empty() {
+            return Err(invalid("face", face_index, "face has no loops"));
+        }
+        for loop_id in &face.loops {
+            let index = loop_id.index();
+            if index >= brep.loops.len() {
+                return Err(invalid("loop", index, "face references a missing loop"));
+            }
+            used.loops.insert(index);
+        }
+    }
+    for &loop_index in &used.loops.clone() {
+        let loop_ = &brep.loops[loop_index];
+        if loop_.coedges.is_empty() {
+            return Err(invalid("loop", loop_index, "loop has no coedges"));
+        }
+        for coedge in &loop_.coedges {
+            let index = coedge.index();
+            if index >= brep.coedges.len() {
+                return Err(invalid("coedge", index, "loop references a missing coedge"));
+            }
+            used.coedges.insert(index);
+        }
+    }
+    for &coedge_index in &used.coedges.clone() {
+        let index = brep.coedges[coedge_index].edge.index();
+        if index >= brep.edges.len() {
+            return Err(invalid("edge", index, "coedge references a missing edge"));
+        }
+        used.edges.insert(index);
+    }
+    for &edge_index in &used.edges.clone() {
+        let edge = &brep.edges[edge_index];
+        let curve = edge.curve.index();
+        if curve >= brep.curves.len() {
+            return Err(invalid("curve", curve, "edge references a missing curve"));
+        }
+        used.curves.insert(curve);
+        for vertex in [edge.v0, edge.v1] {
+            let index = vertex.index();
+            if index >= brep.vertices.len() {
+                return Err(invalid("vertex", index, "edge references a missing vertex"));
+            }
+            used.vertices.insert(index);
+        }
+    }
+    Ok(used)
+}
+
+fn finite(v: Vec3) -> bool {
+    v.is_finite()
+}
+
+/// Reject reachable geometry outside the plane/cylinder + line/circle subset.
+fn validate_geometry(brep: &Brep, used: &Used) -> Result<(), StepError> {
+    for &index in &used.vertices {
+        if !finite(brep.vertices[index].point) {
+            return Err(StepError::Degenerate {
+                entity: format!("vertex {index}"),
+            });
+        }
+    }
+    for &index in &used.surfaces {
+        match &brep.surfaces[index] {
+            SurfaceGeom::Plane(plane) => {
+                let bad = !finite(plane.origin)
+                    || !finite(plane.u_axis)
+                    || !finite(plane.v_axis)
+                    || plane.u_axis.cross(plane.v_axis).normalized().is_none();
+                if bad {
+                    return Err(StepError::Degenerate {
+                        entity: format!("surface {index} (Plane)"),
+                    });
+                }
+            }
+            SurfaceGeom::Cylinder(cylinder) => {
+                let radius_ok = cylinder.radius.is_finite() && cylinder.radius > 0.0;
+                // e1 must have a component perpendicular to the axis, or no
+                // placement frame can be built from it.
+                let frame_ok = cylinder.axis.normalized().is_some()
+                    && (cylinder.e1 - cylinder.axis * cylinder.e1.dot(cylinder.axis))
+                        .normalized()
+                        .is_some();
+                let bad = !radius_ok
+                    || !frame_ok
+                    || !finite(cylinder.origin)
+                    || !finite(cylinder.axis)
+                    || !finite(cylinder.e1)
+                    || !finite(cylinder.e2);
+                if bad {
+                    return Err(StepError::Degenerate {
+                        entity: format!("surface {index} (Cylinder)"),
+                    });
+                }
+            }
+            SurfaceGeom::Cone(_) => {
+                return Err(StepError::Unsupported {
+                    entity: format!("surface {index} (Cone)"),
+                });
+            }
+            SurfaceGeom::Sphere(_) => {
+                return Err(StepError::Unsupported {
+                    entity: format!("surface {index} (Sphere)"),
+                });
+            }
+            SurfaceGeom::Torus(_) => {
+                return Err(StepError::Unsupported {
+                    entity: format!("surface {index} (Torus)"),
+                });
+            }
+        }
+    }
+    for &index in &used.curves {
+        match &brep.curves[index] {
+            CurveGeom::Line(line) => {
+                let bad = !finite(line.origin)
+                    || !finite(line.direction)
+                    || line.direction.normalized().is_none();
+                if bad {
+                    return Err(StepError::Degenerate {
+                        entity: format!("curve {index} (Line)"),
+                    });
+                }
+            }
+            CurveGeom::Circle(circle) => {
+                let radius_ok = circle.radius.is_finite() && circle.radius > 0.0;
+                let bad = !radius_ok
+                    || !finite(circle.center)
+                    || !finite(circle.u_axis)
+                    || !finite(circle.v_axis)
+                    || circle.u_axis.cross(circle.v_axis).normalized().is_none();
+                if bad {
+                    return Err(StepError::Degenerate {
+                        entity: format!("curve {index} (Circle)"),
+                    });
+                }
+            }
+            CurveGeom::Ellipse(_) => {
+                return Err(StepError::Unsupported {
+                    entity: format!("curve {index} (Ellipse)"),
+                });
+            }
+        }
+    }
+    for &index in &used.edges {
+        let edge = &brep.edges[index];
+        if !edge.t0.is_finite() || !edge.t1.is_finite() || edge.t0 == edge.t1 {
+            return Err(StepError::Degenerate {
+                entity: format!("edge {index}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Format a finite `f64` as a STEP Part 21 real: shortest round-trip decimal
+/// (Rust's `Display`) with a decimal point guaranteed.
+fn fmt_real(value: f64) -> String {
+    if value == 0.0 {
+        return "0.0".to_string();
+    }
+    let text = format!("{value}");
+    if text.contains('.') {
+        text
+    } else {
+        format!("{text}.0")
+    }
+}
+
+fn fmt_vec(p: Vec3) -> String {
+    format!("({},{},{})", fmt_real(p.x), fmt_real(p.y), fmt_real(p.z))
+}
+
+const fn fmt_bool(value: bool) -> &'static str {
+    if value { ".T." } else { ".F." }
+}
+
+fn fmt_refs(ids: &[usize]) -> String {
+    ids.iter()
+        .map(|id| format!("#{id}"))
+        .collect::<Vec<String>>()
+        .join(",")
+}
+
+/// Accumulates Part 21 entity bodies in allocation order; the body at
+/// position `i` is `#(i + 1)`.
+#[derive(Default)]
+struct Entities {
+    bodies: Vec<String>,
+}
+
+impl Entities {
+    fn push(&mut self, body: String) -> usize {
+        self.bodies.push(body);
+        self.bodies.len()
+    }
+
+    fn point(&mut self, p: Vec3) -> usize {
+        self.push(format!("CARTESIAN_POINT('',{})", fmt_vec(p)))
+    }
+
+    fn direction(&mut self, d: Vec3, entity: &str) -> Result<usize, StepError> {
+        let d = d.normalized().ok_or_else(|| StepError::Degenerate {
+            entity: entity.to_string(),
+        })?;
+        Ok(self.push(format!("DIRECTION('',{})", fmt_vec(d))))
+    }
+
+    /// `AXIS2_PLACEMENT_3D` with location `origin`, z-axis `z` and
+    /// ref-direction (local x-axis) `x`, orthonormalised against `z`.
+    fn placement(
+        &mut self,
+        origin: Vec3,
+        x: Vec3,
+        z: Vec3,
+        entity: &str,
+    ) -> Result<usize, StepError> {
+        let z_unit = z.normalized().ok_or_else(|| StepError::Degenerate {
+            entity: entity.to_string(),
+        })?;
+        // Rebuild a right-handed frame: drop the component of the stored
+        // x-direction along z, renormalise, and let STEP derive y = z x x.
+        // When the stored x is parallel to z, fall back to any basis vector.
+        let projected = x - z_unit * x.dot(z_unit);
+        let x_unit = match projected.normalized() {
+            Some(unit) => unit,
+            None => z_unit
+                .orthonormal_basis()
+                .map(|(u, _, _)| u)
+                .ok_or_else(|| StepError::Degenerate {
+                    entity: entity.to_string(),
+                })?,
+        };
+        let location = self.point(origin);
+        let axis = self.direction(z_unit, entity)?;
+        let reference = self.direction(x_unit, entity)?;
+        Ok(self.push(format!(
+            "AXIS2_PLACEMENT_3D('',#{location},#{axis},#{reference})"
+        )))
+    }
+}
+
+/// Write `brep` as a STEP AP214 (`AUTOMOTIVE_DESIGN`) file.
+///
+/// One `CLOSED_SHELL`/`MANIFOLD_SOLID_BREP` is emitted per shell, in shell
+/// order. Only entities reachable from a shell are written, in arena scan
+/// order, with deterministic entity numbers. The linear tolerance
+/// `tol.len` becomes the file's `DISTANCE_ACCURACY_VALUE` uncertainty
+/// (there is no per-file tolerance stored on the B-rep). Units are
+/// millimetres. The whole file is built in memory first, so a rejected
+/// B-rep writes nothing.
+pub fn write_step(brep: &Brep, tol: Tol, out: &mut impl Write) -> Result<(), StepError> {
+    if !tol.len.is_finite() || tol.len <= 0.0 {
+        return Err(StepError::InvalidTolerance { value: tol.len });
+    }
+    let used = collect_used(brep)?;
+    validate_geometry(brep, &used)?;
+
+    let mut entities = Entities::default();
+
+    // Vertices.
+    let mut vertex_ids: Vec<Option<usize>> = vec![None; brep.vertices.len()];
+    for &index in &used.vertices {
+        let point = entities.point(brep.vertices[index].point);
+        let vertex = entities.push(format!("VERTEX_POINT('',#{point})"));
+        vertex_ids[index] = Some(vertex);
+    }
+
+    // Curves.
+    let mut curve_ids: Vec<Option<usize>> = vec![None; brep.curves.len()];
+    for &index in &used.curves {
+        let entity = format!("curve {index}");
+        let id = match &brep.curves[index] {
+            CurveGeom::Line(line) => {
+                let point = entities.point(line.origin);
+                let direction = entities.direction(line.direction, &entity)?;
+                let vector = entities.push(format!("VECTOR('',#{direction},{})", fmt_real(1.0)));
+                entities.push(format!("LINE('',#{point},#{vector})"))
+            }
+            CurveGeom::Circle(circle) => {
+                let normal = circle.u_axis.cross(circle.v_axis);
+                let placement =
+                    entities.placement(circle.center, circle.u_axis, normal, &entity)?;
+                entities.push(format!(
+                    "CIRCLE('',#{placement},{})",
+                    fmt_real(circle.radius)
+                ))
+            }
+            CurveGeom::Ellipse(_) => {
+                return Err(StepError::Unsupported {
+                    entity: format!("curve {index} (Ellipse)"),
+                });
+            }
+        };
+        curve_ids[index] = Some(id);
+    }
+
+    // Surfaces.
+    let mut surface_ids: Vec<Option<usize>> = vec![None; brep.surfaces.len()];
+    for &index in &used.surfaces {
+        let entity = format!("surface {index}");
+        let id = match &brep.surfaces[index] {
+            SurfaceGeom::Plane(plane) => {
+                let normal = plane.u_axis.cross(plane.v_axis);
+                let placement = entities.placement(plane.origin, plane.u_axis, normal, &entity)?;
+                entities.push(format!("PLANE('',#{placement})"))
+            }
+            SurfaceGeom::Cylinder(cylinder) => {
+                let placement =
+                    entities.placement(cylinder.origin, cylinder.e1, cylinder.axis, &entity)?;
+                entities.push(format!(
+                    "CYLINDRICAL_SURFACE('',#{placement},{})",
+                    fmt_real(cylinder.radius)
+                ))
+            }
+            SurfaceGeom::Cone(_) => {
+                return Err(StepError::Unsupported {
+                    entity: format!("surface {index} (Cone)"),
+                });
+            }
+            SurfaceGeom::Sphere(_) => {
+                return Err(StepError::Unsupported {
+                    entity: format!("surface {index} (Sphere)"),
+                });
+            }
+            SurfaceGeom::Torus(_) => {
+                return Err(StepError::Unsupported {
+                    entity: format!("surface {index} (Torus)"),
+                });
+            }
+        };
+        surface_ids[index] = Some(id);
+    }
+
+    // Edges. `t0` is the parameter of `v0` and `t1` of `v1`, so the edge
+    // direction (v0 to v1) agrees with the curve's parameter direction
+    // exactly when t1 > t0; that agreement is EDGE_CURVE's same_sense.
+    let mut edge_ids: Vec<Option<usize>> = vec![None; brep.edges.len()];
+    for &index in &used.edges {
+        let edge = &brep.edges[index];
+        let start = vertex_ids[edge.v0.index()];
+        let end = vertex_ids[edge.v1.index()];
+        let (Some(start), Some(end), Some(curve)) = (start, end, curve_ids[edge.curve.index()])
+        else {
+            return Err(invalid("edge", index, "edge entity was not emitted"));
+        };
+        let id = entities.push(format!(
+            "EDGE_CURVE('',#{start},#{end},#{curve},{})",
+            fmt_bool(edge.t1 > edge.t0)
+        ));
+        edge_ids[index] = Some(id);
+    }
+
+    // Coedges as oriented edges: sense true traverses the edge v0 to v1,
+    // which is the EDGE_CURVE direction, hence orientation = sense.
+    let mut coedge_ids: Vec<Option<usize>> = vec![None; brep.coedges.len()];
+    for &index in &used.coedges {
+        let coedge = &brep.coedges[index];
+        let Some(edge) = edge_ids[coedge.edge.index()] else {
+            return Err(invalid("coedge", index, "edge entity was not emitted"));
+        };
+        let id = entities.push(format!(
+            "ORIENTED_EDGE('',*,*,#{edge},{})",
+            fmt_bool(coedge.sense)
+        ));
+        coedge_ids[index] = Some(id);
+    }
+
+    // Loops.
+    let mut loop_ids: Vec<Option<usize>> = vec![None; brep.loops.len()];
+    for &index in &used.loops {
+        let mut oriented = Vec::with_capacity(brep.loops[index].coedges.len());
+        for coedge in &brep.loops[index].coedges {
+            let Some(id) = coedge_ids[coedge.index()] else {
+                return Err(invalid("loop", index, "coedge entity was not emitted"));
+            };
+            oriented.push(id);
+        }
+        let id = entities.push(format!("EDGE_LOOP('',({}))", fmt_refs(&oriented)));
+        loop_ids[index] = Some(id);
+    }
+
+    // Faces. The first loop of a face is its outer boundary. A bound's
+    // orientation records whether its loop agrees with the *surface*
+    // normal, so it follows the face's same_sense (B-rep loops are stored
+    // CCW/CW about the effective face normal, outer and holes alike).
+    let mut face_ids: Vec<Option<usize>> = vec![None; brep.faces.len()];
+    for &index in &used.faces {
+        let face = &brep.faces[index];
+        let Some(surface) = surface_ids[face.surface.index()] else {
+            return Err(invalid("face", index, "surface entity was not emitted"));
+        };
+        let mut bounds = Vec::with_capacity(face.loops.len());
+        for (position, loop_id) in face.loops.iter().enumerate() {
+            let Some(loop_ref) = loop_ids[loop_id.index()] else {
+                return Err(invalid("face", index, "loop entity was not emitted"));
+            };
+            let kind = if position == 0 {
+                "FACE_OUTER_BOUND"
+            } else {
+                "FACE_BOUND"
+            };
+            bounds.push(entities.push(format!(
+                "{kind}('',#{loop_ref},{})",
+                fmt_bool(face.same_sense)
+            )));
+        }
+        let id = entities.push(format!(
+            "ADVANCED_FACE('',({}),#{surface},{})",
+            fmt_refs(&bounds),
+            fmt_bool(face.same_sense)
+        ));
+        face_ids[index] = Some(id);
+    }
+
+    // Shells and solids, one MANIFOLD_SOLID_BREP per shell.
+    let mut solid_ids = Vec::with_capacity(brep.shells.len());
+    for (shell_index, shell) in brep.shells.iter().enumerate() {
+        let mut faces = Vec::with_capacity(shell.faces.len());
+        for face in &shell.faces {
+            let Some(id) = face_ids[face.index()] else {
+                return Err(invalid("shell", shell_index, "face entity was not emitted"));
+            };
+            faces.push(id);
+        }
+        let closed_shell = entities.push(format!("CLOSED_SHELL('',({}))", fmt_refs(&faces)));
+        solid_ids.push(entities.push(format!("MANIFOLD_SOLID_BREP('',#{closed_shell})")));
+    }
+
+    // Global placement, units and uncertainty context.
+    let global_placement = entities.placement(Vec3::ZERO, Vec3::X, Vec3::Z, "global placement")?;
+    let length_unit =
+        entities.push("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI., .METRE.) )".to_string());
+    let uncertainty = entities.push(format!(
+        "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),#{length_unit},'DISTANCE_ACCURACY_VALUE','Maximum Tolerance')",
+        fmt_real(tol.len)
+    ));
+    let plane_angle_unit =
+        entities.push("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($, .RADIAN.) )".to_string());
+    let solid_angle_unit =
+        entities.push("( NAMED_UNIT(*) SI_UNIT($, .STERADIAN.) SOLID_ANGLE_UNIT() )".to_string());
+    let context = entities.push(format!(
+        "( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_MEASUREMENT((#{length_unit},#{plane_angle_unit},#{solid_angle_unit})) GLOBAL_UNCERTAINTY_ASSIGNED_MEASUREMENT((#{uncertainty})) REPRESENTATION_CONTEXT('Context #1', '3D Context with UNIT and UNCERTAINTY') )"
+    ));
+
+    let mut items = solid_ids.clone();
+    items.push(global_placement);
+    let representation = entities.push(format!(
+        "ADVANCED_BREP_SHAPE_REPRESENTATION('',({}),#{context})",
+        fmt_refs(&items)
+    ));
+
+    // Product linkage: without a SHAPE_DEFINITION_REPRESENTATION tying the
+    // representation to a PRODUCT, STEP readers (verified against OCCT)
+    // find no root shape to transfer. One product carries every solid.
+    let application_context = entities.push(
+        "APPLICATION_CONTEXT('core data for automotive mechanical design processes')".to_string(),
+    );
+    entities.push(format!(
+        "APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#{application_context})"
+    ));
+    let product_context = entities.push(format!(
+        "PRODUCT_CONTEXT('',#{application_context},'mechanical')"
+    ));
+    let product = entities.push(format!(
+        "PRODUCT('plumb 1','plumb 1','',(#{product_context}))"
+    ));
+    let formation = entities.push(format!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
+    let definition_context = entities.push(format!(
+        "PRODUCT_DEFINITION_CONTEXT('part definition',#{application_context},'design')"
+    ));
+    let definition = entities.push(format!(
+        "PRODUCT_DEFINITION('design','',#{formation},#{definition_context})"
+    ));
+    let definition_shape = entities.push(format!("PRODUCT_DEFINITION_SHAPE('','',#{definition})"));
+    entities.push(format!(
+        "SHAPE_DEFINITION_REPRESENTATION(#{definition_shape},#{representation})"
+    ));
+
+    let mut text = String::with_capacity(entities.bodies.len() * 48 + 512);
+    text.push_str("ISO-10303-21;\nHEADER;\n");
+    text.push_str("FILE_DESCRIPTION(('Plumb STEP AP214 export'),'2;1');\n");
+    text.push_str(
+        "FILE_NAME('plumb','1970-01-01T00:00:00',(''),(''),'Plumb AP214 writer','Plumb','');\n",
+    );
+    text.push_str("FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n");
+    for (i, body) in entities.bodies.iter().enumerate() {
+        text.push_str(&format!("#{} = {};\n", i + 1, body));
+    }
+    text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|e| StepError::Io {
+            kind: e.kind(),
+            message: e.to_string(),
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plumb_geom::Ellipse;
+    use plumb_math::Vec3;
+    use plumb_topo::{box_brep, cylinder_brep, sphere_brep};
+
+    fn write(brep: &Brep) -> Result<String, StepError> {
+        let mut out = Vec::new();
+        write_step(brep, Tol::STANDARD, &mut out)?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    /// Every `#id` referenced on the right-hand side of an entity must be
+    /// defined, and definitions must be the contiguous range `1..=N`.
+    fn assert_references_resolve(text: &str) {
+        // First pass: the defined ids. Our emitter allocates in dependency
+        // order, so references only ever point backwards, but the checker
+        // does not rely on that (STEP allows forward references).
+        let mut defined = BTreeSet::new();
+        for line in text.lines() {
+            let Some((id, _)) = line.strip_prefix('#').and_then(|rest| rest.split_once('=')) else {
+                continue;
+            };
+            defined.insert(id.trim().parse::<usize>().unwrap());
+        }
+        let max = defined.iter().max().copied().unwrap_or(0);
+        assert_eq!(defined.len(), max, "entity ids must be contiguous from 1");
+
+        // Second pass: every reference on a right-hand side must resolve.
+        // The '#1' inside the 'Context #1' string parses as a reference to
+        // #1, which exists, so it does not disturb the check.
+        for line in text.lines() {
+            let Some(rhs) = line
+                .strip_prefix('#')
+                .and_then(|rest| rest.split_once('=').map(|(_, rhs)| rhs))
+            else {
+                continue;
+            };
+            let mut chars = rhs.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c != '#' {
+                    continue;
+                }
+                let mut digits = String::new();
+                while matches!(chars.peek(), Some(d) if d.is_ascii_digit()) {
+                    digits.push(chars.next().unwrap());
+                }
+                if digits.is_empty() {
+                    continue;
+                }
+                let reference: usize = digits.parse().unwrap();
+                assert!(
+                    defined.contains(&reference),
+                    "line {line:?} references undefined #{reference}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn box_step_has_header_faces_shell_and_solid() {
+        let brep = box_brep(Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let text = write(&brep).unwrap();
+
+        assert!(text.starts_with("ISO-10303-21;\nHEADER;\n"));
+        assert!(text.contains("FILE_DESCRIPTION(('Plumb STEP AP214 export'),'2;1');"));
+        assert!(text.contains("FILE_NAME('plumb',"));
+        assert!(text.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));"));
+        assert!(text.trim_end().ends_with("END-ISO-10303-21;"));
+
+        assert_eq!(text.matches("ADVANCED_FACE(").count(), 6);
+        assert_eq!(text.matches("FACE_OUTER_BOUND(").count(), 6);
+        assert_eq!(text.matches("PLANE(").count(), 6);
+        assert_eq!(text.matches("EDGE_CURVE(").count(), 12);
+        assert_eq!(text.matches("VERTEX_POINT(").count(), 8);
+        assert!(text.contains("CLOSED_SHELL("));
+        assert!(text.contains("MANIFOLD_SOLID_BREP("));
+        assert!(text.contains("ADVANCED_BREP_SHAPE_REPRESENTATION("));
+        assert!(text.contains("GLOBAL_UNCERTAINTY_ASSIGNED_MEASUREMENT"));
+        assert!(text.contains("GLOBAL_UNIT_ASSIGNED_MEASUREMENT"));
+        assert!(text.contains("SI_UNIT(.MILLI., .METRE.)"));
+        assert!(text.contains("'DISTANCE_ACCURACY_VALUE'"));
+        // The PRODUCT linkage is what makes STEP readers transfer a root.
+        assert!(text.contains("SHAPE_DEFINITION_REPRESENTATION("));
+        assert!(text.contains("PRODUCT_DEFINITION_SHAPE("));
+        assert!(text.contains("APPLICATION_PROTOCOL_DEFINITION("));
+        assert_references_resolve(&text);
+    }
+
+    #[test]
+    fn cylinder_step_has_cylindrical_surface_and_circles() {
+        let brep = cylinder_brep(2.0, 5.0).unwrap();
+        let text = write(&brep).unwrap();
+
+        assert_eq!(text.matches("ADVANCED_FACE(").count(), 3);
+        assert_eq!(text.matches("CYLINDRICAL_SURFACE(").count(), 1);
+        assert_eq!(text.matches("CIRCLE(").count(), 2);
+        assert_eq!(text.matches("LINE(").count(), 1);
+        assert!(text.contains("MANIFOLD_SOLID_BREP("));
+        assert_references_resolve(&text);
+    }
+
+    #[test]
+    fn sphere_surface_is_unsupported() {
+        let brep = sphere_brep(2.0).unwrap();
+        let err = write(&brep).unwrap_err();
+        assert!(
+            matches!(&err, StepError::Unsupported { entity } if entity.contains("Sphere")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn ellipse_curve_is_unsupported() {
+        let mut brep = box_brep(Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        brep.curves[0] = CurveGeom::Ellipse(Ellipse::new(Vec3::ZERO, Vec3::Z, 3.0, 1.5).unwrap());
+        let err = write(&brep).unwrap_err();
+        assert!(
+            matches!(&err, StepError::Unsupported { entity } if entity.contains("Ellipse")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn empty_brep_is_rejected_without_output() {
+        let mut out = Vec::new();
+        let err = write_step(&Brep::default(), Tol::STANDARD, &mut out).unwrap_err();
+        assert_eq!(err, StepError::Empty);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn invalid_tolerance_is_rejected_without_output() {
+        let brep = box_brep(Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let mut out = Vec::new();
+        // numeric-const: deliberately invalid tolerance values under test
+        let err = write_step(&brep, Tol::new(0.0, 0.0), &mut out).unwrap_err();
+        assert!(matches!(err, StepError::InvalidTolerance { .. }), "{err:?}");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn numbers_are_step_reals_with_decimal_points() {
+        assert_eq!(fmt_real(0.0), "0.0");
+        assert_eq!(fmt_real(-0.0), "0.0");
+        assert_eq!(fmt_real(1.0), "1.0");
+        assert_eq!(fmt_real(-2.5), "-2.5");
+        assert_eq!(fmt_real(0.000001), "0.000001");
+    }
+}

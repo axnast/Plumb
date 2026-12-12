@@ -1,0 +1,139 @@
+# STEP AP214 export — first slice
+
+`plumb_io::write_step` writes a STEP Part 21 file declaring the AP214
+schema (`AUTOMOTIVE_DESIGN`) for the analytic subset of the B-rep. A STEP
+*reader* is future work; this slice is export only.
+
+## Scope
+
+Supported input:
+
+- closed manifold solids: one or more shells reachable from
+  `Brep.shells`, each shell's faces forming its boundary;
+- faces whose surface is `SurfaceGeom::Plane` or
+  `SurfaceGeom::Cylinder`;
+- edges whose curve is `CurveGeom::Line` or `CurveGeom::Circle`
+  (including closed circle edges whose start and end vertex coincide).
+
+Anything else reachable from a shell — a cone, sphere or torus surface, or
+an ellipse curve — is rejected before anything is written with
+`StepError::Unsupported { entity }`, where `entity` names the arena entity
+and its kind, e.g. `surface 0 (Sphere)` or `curve 2 (Ellipse)`. Degenerate
+geometry (non-positive radius, zero direction, `t0 == t1`, non-finite
+coordinates), dangling indices, empty shells/faces/loops and a
+non-positive/non-finite tolerance are likewise rejected
+(`StepError::Degenerate`, `StepError::Invalid`, `StepError::Empty`,
+`StepError::InvalidTolerance`). The file is assembled fully in memory
+first, so a rejected B-rep writes nothing.
+
+API:
+
+```rust
+use std::io::Write;
+use plumb_io::write_step;
+use plumb_math::Tol;
+use plumb_topo::box_brep;
+
+let brep = box_brep(plumb_math::Vec3::new(20.0, 20.0, 20.0))?;
+let mut out: Vec<u8> = Vec::new();
+write_step(&brep, Tol::STANDARD, &mut out)?;
+```
+
+Only entities reachable from a shell are emitted (unreferenced arena
+entries are dropped), in arena scan order, with deterministic entity
+numbers assigned sequentially as entities are allocated:
+vertices → curves → surfaces → edges → coedges (oriented edges) → loops →
+face bounds → faces → shells → solids → global placement, units,
+uncertainty, representation context → representation → the product
+linkage that ties the representation to a `PRODUCT`.
+
+The B-rep stores no file-level tolerance, so `tol.len` is written as the
+file uncertainty (`UNCERTAINTY_MEASURE_WITH_UNIT` with
+`DISTANCE_ACCURACY_VALUE` / `Maximum Tolerance`); `Tol::STANDARD` gives
+1e-6 mm. Units are millimetres (`SI_UNIT(.MILLI., .METRE.)`), with radian
+and steradian angle units. Numbers are written as shortest round-trip
+decimals with a decimal point guaranteed, as Part 21 requires for reals.
+The `FILE_NAME` timestamp is a fixed placeholder (`1970-01-01T00:00:00`),
+keeping output byte-for-byte deterministic for a given B-rep.
+
+## Entity mapping
+
+| B-rep concept | STEP AP214 entity |
+| --- | --- |
+| `Vertex.point` | `CARTESIAN_POINT` + `VERTEX_POINT` |
+| `CurveGeom::Line { origin, direction }` | `LINE` over a `CARTESIAN_POINT` and a unit `VECTOR` (`DIRECTION` × 1.0), so the STEP parameter equals Plumb's arc-length parameter |
+| `CurveGeom::Circle { center, u_axis, v_axis, radius }` | `CIRCLE` over an `AXIS2_PLACEMENT_3D` (location = centre, axis = `u×v`, ref_direction = `u_axis`) and the radius |
+| `SurfaceGeom::Plane { origin, u_axis, v_axis }` | `PLANE` over an `AXIS2_PLACEMENT_3D` (axis = `u×v`, ref_direction = `u_axis`) |
+| `SurfaceGeom::Cylinder { origin, axis, e1, radius }` | `CYLINDRICAL_SURFACE` over an `AXIS2_PLACEMENT_3D` (axis = cylinder axis, ref_direction = `e1`) and the radius |
+| `Edge { curve, v0, v1, t0, t1 }` | `EDGE_CURVE(edge_start = v0, edge_end = v1, curve, same_sense = t1 > t0)` — the edge direction agrees with the curve's parameter direction exactly when the parameter increases from `v0` to `v1` |
+| `Coedge { edge, sense }` | `ORIENTED_EDGE('', *, *, edge, sense)` — `sense` says the loop traverses the edge `v0 → v1`, which is the `EDGE_CURVE` direction |
+| `Loop` | `EDGE_LOOP` over its oriented edges, in loop order |
+| first loop of a `Face` | `FACE_OUTER_BOUND`; further loops `FACE_BOUND`; the bound's orientation is the face's `same_sense` (loop agreement with the *surface* normal) |
+| `Face { surface, same_sense }` | `ADVANCED_FACE(bounds, surface, same_sense)` |
+| `Shell` | `CLOSED_SHELL(faces)` |
+| shell as a solid | one `MANIFOLD_SOLID_BREP` per shell, in shell order |
+| whole B-rep | `ADVANCED_BREP_SHAPE_REPRESENTATION` (a `SHAPE_REPRESENTATION` subtype) holding every solid plus a global `AXIS2_PLACEMENT_3D`, under a complex `GEOMETRIC_REPRESENTATION_CONTEXT` carrying `GLOBAL_UNIT_ASSIGNED_MEASUREMENT` and `GLOBAL_UNCERTAINTY_ASSIGNED_MEASUREMENT` |
+| product root | `PRODUCT` / `PRODUCT_DEFINITION_FORMATION` / `PRODUCT_DEFINITION` / `PRODUCT_DEFINITION_SHAPE` / `SHAPE_DEFINITION_REPRESENTATION`, plus `APPLICATION_CONTEXT` and `APPLICATION_PROTOCOL_DEFINITION('international standard', 'automotive_design', 2000, …)` |
+
+Frames are rebuilt as right-handed orthonormal triples: the stored
+z-direction (plane/circle normal, cylinder axis) is normalised, the
+stored x-direction (`u_axis` / `e1`) is orthogonalised against it and
+renormalised, and STEP derives `y = z × x`. If the stored x-direction is
+parallel to z, an arbitrary basis vector perpendicular to z is used.
+
+Two mapping choices worth knowing:
+
+- The product linkage is not decorative. Without
+  `SHAPE_DEFINITION_REPRESENTATION` tying the representation to a
+  `PRODUCT`, readers such as OCCT's `STEPControl_Reader` transfer zero
+  roots and return no shape (verified during development).
+- Bound orientation follows `Face.same_sense`, matching OCCT's own
+  writer: a bound is `.T.` exactly when the face's effective normal
+  agrees with its surface normal.
+
+## Known limits
+
+- No trimmed curves beyond the stored line/circle edges: pcurves
+  (`Coedge.pcurve`) are not written (no `SURFACE_CURVE`/`PCURVE`), so
+  consumers re-derive the edge-on-surface geometry from the 3D edges.
+- Cones, spheres, tori and ellipses are unsupported (see above), as are
+  spline/blended geometry generally — the B-rep has none yet.
+- No colours, names or presentation: every named entity is written with
+  an empty name except the product (`plumb 1`), and there are no
+  `STYLED_ITEM`/`COLOUR_RGB` or layer entities.
+- Shell orientation (`Shell.orientation`) is not encoded separately;
+  the solid's orientation comes entirely from the faces. Shells are
+  assumed outward-oriented, as produced by the primitives. A B-rep with
+  several shells becomes several `MANIFOLD_SOLID_BREP`s in one
+  representation — disjoint solids, not a solid-with-void encoding.
+- There is no STEP reader in this slice; round-tripping is verified
+  manually with OCCT (below), not by Plumb code.
+
+## Verifying with OCCT by hand
+
+Cargo tests intentionally do not depend on OCCT. To check a file
+manually, generate one (e.g. with the snippet above, writing `out` to
+`box.step`) and read it back with OCP (build123d's OCCT bindings) if
+available:
+
+```python
+from OCP.STEPControl import STEPControl_Reader
+from OCP.BRepGProp import BRepGProp
+from OCP.GProp import GProp_GProps
+from OCP.IFSelect import IFSelect_RetDone
+
+reader = STEPControl_Reader()
+assert reader.ReadFile("box.step") == IFSelect_RetDone
+reader.TransferRoots()
+shape = reader.OneShape()
+props = GProp_GProps()
+BRepGProp.VolumeProperties_s(shape, props)
+print(shape.ShapeType(), props.Mass())  # TopAbs_SOLID, volume in mm^3
+```
+
+Verified during development (OCP, OCCT 8.0):
+
+- `box_brep(20×20×20)` reads back as one solid with 6 faces and volume
+  8000.0 (relative error ≈ 2e-16), centroid at the origin.
+- `cylinder_brep(2, 5)` reads back as one solid with 3 faces and volume
+  π·2²·5 ≈ 62.83185307179586 (relative error ≈ 2e-16), centroid z = 2.5.
