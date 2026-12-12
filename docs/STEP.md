@@ -1,8 +1,8 @@
 # STEP AP214 export — first slice
 
 `plumb_io::write_step` writes a STEP Part 21 file declaring the AP214
-schema (`AUTOMOTIVE_DESIGN`) for the analytic subset of the B-rep. A STEP
-*reader* is future work; this slice is export only.
+schema (`AUTOMOTIVE_DESIGN`) for the analytic subset of the B-rep. A
+matching STEP *reader* for the same subset is documented at the end.
 
 ## Scope
 
@@ -106,8 +106,9 @@ Two mapping choices worth knowing:
   assumed outward-oriented, as produced by the primitives. A B-rep with
   several shells becomes several `MANIFOLD_SOLID_BREP`s in one
   representation — disjoint solids, not a solid-with-void encoding.
-- There is no STEP reader in this slice; round-tripping is verified
-  manually with OCCT (below), not by Plumb code.
+- Export round-tripping with OCCT is verified manually (below); the
+  in-crate reader (`read_step`, see the final section) round-trips
+  Plumb's own writer output in `cargo test`.
 
 ## Verifying with OCCT by hand
 
@@ -137,3 +138,63 @@ Verified during development (OCP, OCCT 8.0):
   8000.0 (relative error ≈ 2e-16), centroid at the origin.
 - `cylinder_brep(2, 5)` reads back as one solid with 3 faces and volume
   π·2²·5 ≈ 62.83185307179586 (relative error ≈ 2e-16), centroid z = 2.5.
+
+## STEP import — first slice (Phase 8)
+
+`plumb_io::read_step(input: &str, tol: Tol) -> Result<Brep, StepReadError>`
+reads the analytic subset above back in. It tokenises the ISO-10303-21
+`DATA` section (nested lists, `.T.`/`.F.` and other enumerations,
+strings with `''` escapes, integer/real/exponent numbers, `*`/`$`
+omitted arguments, complex `( A() B() )` instances, `/* */` comments)
+into an id → entity map, then interprets only what is reachable from a
+`MANIFOLD_SOLID_BREP` (falling back to bare `CLOSED_SHELL`s):
+
+`CARTESIAN_POINT`, `DIRECTION`, `VECTOR`, `AXIS2_PLACEMENT_3D`,
+`VERTEX_POINT`, `LINE`, `CIRCLE`, `PLANE`, `CYLINDRICAL_SURFACE`,
+`EDGE_CURVE`, `ORIENTED_EDGE`, `EDGE_LOOP`, `FACE_BOUND` /
+`FACE_OUTER_BOUND`, `ADVANCED_FACE`, `CLOSED_SHELL`,
+`MANIFOLD_SOLID_BREP`. Product/representation/unit scaffolding is
+ignored. Several `MANIFOLD_SOLID_BREP`s become several shells of one
+`Brep`, mirroring the writer.
+
+Mapping notes, inverse to the writer:
+
+- Vertices are welded by coordinate proximity within `tol.len` (the
+  builder itself does not weld).
+- Placements rebuild right-handed frames (`y = axis × ref_direction`);
+  plane/cylinder/circle geometry preserves those frames.
+- `EDGE_CURVE` parameters: line edges project their endpoints onto the
+  line direction; circle edges take `atan2` angles in the circle frame
+  and unwrap the starting angle by `+2π`/`−2π` according to
+  `same_sense` (a full-circle edge whose vertices coincide sweeps a
+  whole signed turn). `t0`/`t1` are the parameters of `v0`/`v1`.
+- Coedge sense is the `ORIENTED_EDGE` orientation taken directly: both
+  relate traversal to the *edge* direction (`edge_start → edge_end` =
+  `v0 → v1`). The `EDGE_CURVE` `same_sense` relates the edge to the
+  *curve* parameter and is already encoded in `(t0, t1)`, so it must
+  not be XORed in again (doing so reverses every loop and the volume
+  sign). This is verified by the round-trip tests.
+- Face loops are reordered outer-first (the single `FACE_OUTER_BOUND`
+  if present, else the largest-area loop); `ADVANCED_FACE` `same_sense`
+  passes through unchanged.
+- The imported B-rep must pass `plumb_topo::validate` or the read
+  fails; nothing invalid is returned silently.
+
+`StepReadError` variants: `Parse { line, message }` (malformed or
+truncated input), `Unsupported { entity }` (a reachable entity outside
+the subset), `DanglingReference { id }`, and `Invalid { message }`
+(inconsistent arguments, sense disagreements, failed validation).
+
+Known import limits (first slice): only plane/cylinder surfaces and
+line/circle curves — torus/cone/sphere surfaces, ellipses, B-splines,
+trimmed curves and pcurves (`SURFACE_CURVE`/`PCURVE`), and open shells
+are `Unsupported`. Units in the file are not converted (millimetres
+are assumed, matching the writer), named entities carry no meaning,
+and shell orientation is taken as outward, as in the writer.
+
+Verified by `cargo test --release -p plumb-io` round-trips: a
+20×30×40 box (volume 24000) and an r=2, h=5 cylinder (volume 20π)
+written by `write_step` validate after import with matching mass;
+truncated input is a `Parse` error, a dangling reference and an
+unsupported surface type are reported by variant, and extra
+`PRODUCT` scaffolding is ignored.
