@@ -757,7 +757,7 @@ fn ring_uses(
 /// risking insertion of genuinely distinct nearby vertices (loop sample
 /// spacing at model tolerance is larger).
 fn junction_tol(tol: Tol) -> f64 {
-    tol.len * 100.0
+    tol.len * 10.0
 }
 
 /// Insert any welded vertex that lies strictly inside an edge, in order.

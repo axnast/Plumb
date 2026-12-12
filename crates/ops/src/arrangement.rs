@@ -566,6 +566,27 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                     if xyz.len() < 2 {
                         continue;
                     }
+                    // Polish interior points onto both surfaces by alternating
+                    // projections: marching points carry ~1e-3 mm radial
+                    // error, which the chord polygon turns into volume error
+                    // above the 1e-6 gate tolerance on thin results (e.g.
+                    // coaxial slices). Endpoints are handled by the loop
+                    // snap below; uv copies are re-anchored to the nearest
+                    // period copy of their previous values.
+                    for i in 1..xyz.len().saturating_sub(1) {
+                        let mut p = xyz[i];
+                        for _ in 0..3 {
+                            let (uv_a_new, _) = a.surface.closest_point(p);
+                            p = a.surface.eval(uv_a_new);
+                            let (uv_b_new, _) = b.surface.closest_point(p);
+                            p = b.surface.eval(uv_b_new);
+                        }
+                        xyz[i] = p;
+                        let (new_a, _) = a.surface.closest_point(p);
+                        ua[i] = ua[i] + wrap_delta(new_a - ua[i], periods_a);
+                        let (new_b, _) = b.surface.closest_point(p);
+                        ub[i] = ub[i] + wrap_delta(new_b - ub[i], periods_b);
+                    }
                     // The trace stops one step short of the patch boundary.
                     // Snap an end that is that close onto the boundary so the
                     // split sees an exact entry/exit, and make the two ends of
