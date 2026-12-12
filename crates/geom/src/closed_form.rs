@@ -179,10 +179,13 @@ pub fn line_cone(line: &Line, cone: &Cone) -> IntersectionSet {
 /// (a quadratic) and `S(t) = |q(t)|² + R² − r²`, the surface is
 /// `S(t)² − 4R²ρ²(t) = 0`. Roots are isolated by sampling the quartic over
 /// the line's intersection with the torus bounding sphere and refined by
-/// bisection. A tangential touch (a double root with no sign change) can be
-/// missed between samples; callers that need parity (point classification)
-/// try several directions, so a single grazed direction is outvoted rather
-/// than silently wrong everywhere.
+/// bisection; interior local minima are also refined, so a near-tangent
+/// root pair narrower than the sample step (a dip below zero with no sign
+/// change at the samples) is still found, and a minimum at exactly zero is
+/// the tangential (double) root, counted once. Missed root pairs would not
+/// change crossing parity in any case; callers that need parity (point
+/// classification) try several directions, so a single grazed direction is
+/// outvoted rather than silently wrong everywhere.
 #[must_use]
 pub fn line_torus(line: &Line, torus: &Torus) -> IntersectionSet {
     let q0 = line.origin - torus.center;
@@ -213,34 +216,65 @@ pub fn line_torus(line: &Line, torus: &Torus) -> IntersectionSet {
         return IntersectionSet::Empty;
     }
     const SAMPLES: usize = 512;
+    let bisect = |mut lo: f64, mut hi: f64, mut flo: f64| -> f64 {
+        for _ in 0..80 {
+            let mid = (lo + hi) * 0.5;
+            let fm = poly(mid);
+            if flo * fm <= 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
+                flo = fm;
+            }
+        }
+        (lo + hi) * 0.5
+    };
     let mut roots: Vec<f64> = Vec::new();
-    let mut prev_t = t_lo;
-    let mut prev_f = poly(prev_t);
-    if prev_f == 0.0 {
-        roots.push(prev_t);
-    }
-    for step in 1..=SAMPLES {
+    let mut ts: Vec<f64> = Vec::with_capacity(SAMPLES + 1);
+    let mut fs: Vec<f64> = Vec::with_capacity(SAMPLES + 1);
+    for step in 0..=SAMPLES {
         let t = t_lo + (t_hi - t_lo) * step as f64 / SAMPLES as f64;
         let f = poly(t);
         if f == 0.0 {
             roots.push(t);
-        } else if prev_f * f < 0.0 {
-            // Bisection on the sign change.
-            let (mut lo, mut hi, mut flo) = (prev_t, t, prev_f);
-            for _ in 0..80 {
-                let mid = (lo + hi) * 0.5;
-                let fm = poly(mid);
-                if flo * fm <= 0.0 {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                    flo = fm;
-                }
-            }
-            roots.push((lo + hi) * 0.5);
         }
-        prev_t = t;
-        prev_f = f;
+        ts.push(t);
+        fs.push(f);
+    }
+    for pair in 1..fs.len() {
+        if fs[pair - 1] * fs[pair] < 0.0 {
+            roots.push(bisect(ts[pair - 1], ts[pair], fs[pair - 1]));
+        }
+    }
+    // A near-tangent ray dips below zero between two samples without either
+    // endpoint seeing a sign change (a root pair narrower than the sample
+    // step). Refine each interior local minimum by ternary search; where
+    // the refined minimum is negative the dip is real and IVT gives one
+    // root on each side, and where it is exactly zero the touch is a
+    // tangential (double) root, counted once.
+    for index in 1..fs.len() - 1 {
+        let (f_prev, f_mid, f_next) = (fs[index - 1], fs[index], fs[index + 1]);
+        if !(f_prev > 0.0 && f_mid > 0.0 && f_next > 0.0 && f_mid < f_prev && f_mid < f_next) {
+            continue;
+        }
+        let (mut lo, mut hi) = (ts[index - 1], ts[index + 1]);
+        for _ in 0..80 {
+            let m1 = lo + (hi - lo) / 3.0;
+            let m2 = hi - (hi - lo) / 3.0;
+            if poly(m1) < poly(m2) {
+                hi = m2;
+            } else {
+                lo = m1;
+            }
+        }
+        let t_star = (lo + hi) * 0.5;
+        let f_star = poly(t_star);
+        if f_star < 0.0 {
+            roots.push(bisect(ts[index - 1], t_star, f_prev));
+            roots.push(bisect(t_star, ts[index + 1], f_star));
+        } else if f_star == 0.0 {
+            roots.push(t_star);
+        }
     }
     line_points(line, roots)
 }
@@ -769,6 +803,26 @@ mod tests {
         // Above the tube entirely.
         let above = line(Vec3::new(-10.0, 0.0, 2.0), Vec3::X);
         assert_eq!(line_torus(&above, &torus), IntersectionSet::Empty);
+        // Near-tangent clip over the top of the tube: the inner root pair
+        // at x = 3 ± √(1-h²) ≈ 3 ± 0.0045 is narrower than the sampling
+        // step over the bounding-sphere interval and falls between two
+        // samples (both positive), so plain sign-change sampling misses
+        // it; the local-minimum refinement must still find all four.
+        let h = 0.999_99_f64;
+        let graze = line(Vec3::new(-10.0 + 0.007_8, 0.0, h), Vec3::X);
+        match line_torus(&graze, &torus) {
+            IntersectionSet::Points(points) => {
+                assert_eq!(points.len(), 4, "{points:?}");
+                for point in &points {
+                    assert_point_on_surface(*point, &torus, 1e-9);
+                }
+                assert!((points[0].x + 3.0).abs() < 0.01, "{points:?}");
+                assert!((points[1].x + 3.0).abs() < 0.01, "{points:?}");
+                assert!((points[2].x - 3.0).abs() < 0.01, "{points:?}");
+                assert!((points[3].x - 3.0).abs() < 0.01, "{points:?}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

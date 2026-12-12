@@ -165,6 +165,18 @@ impl PreparedSolid {
                 let (points, uv) =
                     crate::tessellate::loop_samples(brep, loop_id, &surface, tol, &mut cache)
                         .map_err(|_| LocateError::Tessellation)?;
+                // Re-unwrap the loop in parameter space from the 3D samples.
+                // `loop_samples` declares a sample degenerate at a relative
+                // metric of 1e-9, but a sphere pole sample misses that cut:
+                // its latitude comes from `asin` of a dot product within a
+                // few ulps of 1, which amplifies the error to ~1e-8 rad, so
+                // the pole keeps an arbitrary azimuth (atan2 of two ~1e-17
+                // dots) and unwrapping then shifts the outgoing meridian by
+                // a full period, corrupting the polygon `face_locate` tests
+                // against. Recomputing here with a pole-aware threshold
+                // (see `reunwrap_loop_uv`) repairs those loops; for regular
+                // loops the result is identical to `uv`.
+                let uv = reunwrap_loop_uv(&points, &surface, uv);
                 loops_xyz.push(points);
                 loops_uv.push(uv);
             }
@@ -431,6 +443,98 @@ fn face_locate(point: Vec2, loops_uv: &[Vec<Vec2>], tol: Tol) -> PolygonLocation
         }
     }
     result
+}
+
+/// Re-unwrap a loop's parameter polygon from its 3D samples, repairing the
+/// pole-azimuth corruption described in [`PreparedSolid::new`]: a sample is
+/// degenerate (pole-like, azimuth undefined) below a relative metric of
+/// 1e-6 — loose enough to catch a pole whose `asin` latitude error inflates
+/// its metric to ~1e-8 of the maximum, tight enough that the next sample
+/// along a meridian (a chord-error step from the pole) stays regular. The
+/// fallback is the tessellator's polygon, used only if the samples cannot
+/// be inverted at all.
+fn reunwrap_loop_uv(
+    points: &[Vec3],
+    surface: &crate::geom::SurfaceGeom,
+    fallback: Vec<Vec2>,
+) -> Vec<Vec2> {
+    use plumb_geom::Surface as _;
+    if points.len() < 2 {
+        return fallback;
+    }
+    let raws: Vec<Vec2> = points
+        .iter()
+        .map(|&p| {
+            surface
+                .invert(p)
+                .unwrap_or_else(|| surface.closest_point(p).0)
+        })
+        .collect();
+    let periods = surface.periods();
+    let max_metric = raws
+        .iter()
+        .map(|&raw| surface.param_metric(raw))
+        .fold(0.0_f64, f64::max);
+    // numeric-const: relative degeneracy threshold; see the doc comment.
+    const DEGENERATE_METRIC: f64 = 1e-6;
+    let degenerate =
+        |raw: Vec2| max_metric > 0.0 && surface.param_metric(raw) <= max_metric * DEGENERATE_METRIC;
+    let mut uv: Vec<Vec2> = Vec::with_capacity(raws.len() + 2);
+    let mut previous_raw: Option<Vec2> = None;
+    let mut previous_degenerate = false;
+    for index in 0..raws.len() {
+        let raw = raws[index];
+        if degenerate(raw) {
+            if previous_degenerate {
+                // The tessellator already duplicated this pole point; one
+                // incoming/outgoing pair (pushed below for the first copy)
+                // is enough.
+                continue;
+            }
+            previous_degenerate = true;
+            if let Some(&previous) = uv.last() {
+                uv.push(Vec2::new(previous.x, raw.y));
+                // Outgoing copy at the next regular sample's azimuth,
+                // anchored to the period copy nearest the incoming azimuth.
+                let next = (index + 1..raws.len()).find(|&j| !degenerate(raws[j]));
+                if let Some(&next_raw) = next.map(|j| &raws[j]) {
+                    let anchored = match periods.0 {
+                        Some(period) => {
+                            next_raw.x + ((previous.x - next_raw.x) / period).round() * period
+                        }
+                        None => next_raw.x,
+                    };
+                    uv.push(Vec2::new(anchored, raw.y));
+                }
+            } else {
+                uv.push(raw);
+            }
+            previous_raw = None;
+            continue;
+        }
+        previous_degenerate = false;
+        let sample = match (previous_raw, uv.last()) {
+            (Some(raw_previous), Some(&uv_previous)) => {
+                uv_previous + plumb_geom::wrap_delta(raw - raw_previous, periods)
+            }
+            (_, Some(&uv_previous)) => {
+                // Restarting after a degenerate sample: anchor at the period
+                // copy nearest the previous point (the outgoing pole copy).
+                let shift = |value: f64, reference: f64, period: Option<f64>| match period {
+                    Some(period) => ((reference - value) / period).round() * period,
+                    None => 0.0,
+                };
+                raw + Vec2::new(
+                    shift(raw.x, uv_previous.x, periods.0),
+                    shift(raw.y, uv_previous.y, periods.1),
+                )
+            }
+            _ => raw,
+        };
+        previous_raw = Some(raw);
+        uv.push(sample);
+    }
+    if uv.len() < 2 { fallback } else { uv }
 }
 
 /// The period copies of `uv` nearest the origin copy (the point itself first).
