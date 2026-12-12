@@ -9,12 +9,14 @@
 
 pub mod constraints;
 pub mod solver;
+pub mod wire;
 
 pub use constraints::{Constraint, PointRef};
 pub use solver::{
     SolveError, SolveReport, SolverOptions, degrees_of_freedom, degrees_of_freedom_result, solve,
     solve_with_options,
 };
+pub use wire::{Wire, WireError, extract_wire, wire_area};
 
 use plumb_math::Vec2;
 
