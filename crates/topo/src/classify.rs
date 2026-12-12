@@ -11,11 +11,10 @@
 
 use std::fmt;
 
-use plumb_geom::{Curve, Mesh, Surface};
-use plumb_math::{Sign, TOL_ANG, Tol, Vec2, Vec3, orient2d};
+use plumb_geom::{Curve, Surface};
+use plumb_math::{Sign, Tol, Vec2, Vec3, orient2d};
 
 use crate::brep::{Brep, FaceId};
-use crate::tessellate::tessellate;
 
 /// Where a point lies relative to a solid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,16 +118,17 @@ pub fn locate_point(brep: &Brep, point: Vec3, tol: Tol) -> Result<PointLocation,
 
 /// A curved solid prepared for repeated classification.
 ///
-/// Plane, cylinder, cone and sphere faces are classified analytically: the
-/// test ray is intersected with each face's exact surface in closed form and
-/// the hit is tested against the face's loops in parameter space. Solids
-/// containing torus faces (whose ray intersection is quartic) fall back to
-/// ray casting against their tessellation.
+/// All faces are classified analytically: the test ray is intersected with
+/// each face's exact surface in closed form (the torus via its quartic,
+/// isolated numerically) and the hit is tested against the face's loops in
+/// parameter space.
 #[derive(Debug)]
 pub struct PreparedSolid {
     faces: Vec<PreparedFace>,
-    mesh: Option<Mesh>,
     tol: Tol,
+    /// Bounding-box centre, used only as a deterministic fallback direction
+    /// when every test ray grazes the boundary.
+    center: Vec3,
 }
 
 #[derive(Debug)]
@@ -145,21 +145,17 @@ impl PreparedSolid {
     ///
     /// # Errors
     ///
-    /// Returns [`LocateError::Tessellation`] when a torus-containing solid
-    /// cannot be tessellated, [`LocateError::DanglingReference`] for broken
-    /// references, or [`LocateError::OpenLoop`] for open loops.
+    /// Returns [`LocateError::Tessellation`] when a face loop cannot be
+    /// sampled, [`LocateError::DanglingReference`] for broken references, or
+    /// [`LocateError::OpenLoop`] for open loops.
     pub fn new(brep: &Brep, tol: Tol) -> Result<Self, LocateError> {
         let mut cache: std::collections::BTreeMap<crate::brep::EdgeId, Vec<Vec3>> =
             std::collections::BTreeMap::new();
         let mut faces = Vec::with_capacity(brep.faces.len());
-        let mut has_torus = false;
         for face in &brep.faces {
             let surface = *brep
                 .surface(face.surface)
                 .ok_or(LocateError::DanglingReference)?;
-            if matches!(surface, crate::geom::SurfaceGeom::Torus(_)) {
-                has_torus = true;
-            }
             if face.loops.is_empty() {
                 return Err(LocateError::OpenLoop);
             }
@@ -178,21 +174,8 @@ impl PreparedSolid {
                 loops_xyz,
             });
         }
-        let mesh = if has_torus {
-            let mut mesh_tol = tessellation_tolerance(brep, tol);
-            let mut built = None;
-            for _ in 0..3 {
-                if let Ok(mesh) = tessellate(brep, mesh_tol) {
-                    built = Some(mesh);
-                    break;
-                }
-                mesh_tol = Tol::new(mesh_tol.len * 10.0, mesh_tol.ang);
-            }
-            Some(built.ok_or(LocateError::Tessellation)?)
-        } else {
-            None
-        };
-        Ok(Self { faces, mesh, tol })
+        let center = solid_bounds(brep).map_or(Vec3::ZERO, |bb| (bb.min + bb.max) * 0.5);
+        Ok(Self { faces, tol, center })
     }
 
     /// Locate `point` against the prepared solid.
@@ -202,9 +185,51 @@ impl PreparedSolid {
     /// Returns [`LocateError::Ambiguous`] when every ray direction grazes the
     /// boundary.
     pub fn locate(&self, point: Vec3) -> Result<PointLocation, LocateError> {
-        if let Some(mesh) = &self.mesh {
-            return self.locate_mesh(mesh, point);
+        self.locate_inner(point, true)
+    }
+
+    fn locate_inner(
+        &self,
+        point: Vec3,
+        allow_fallback: bool,
+    ) -> Result<PointLocation, LocateError> {
+        let result = self.locate_analytic(point);
+        match result {
+            Err(LocateError::Ambiguous) if allow_fallback => {
+                // Every ray grazed the boundary (sample on a face edge, say).
+                // One deterministic probe toward the solid centre usually
+                // decides the side the material is on.
+                let toward = self.center - point;
+                let mut probes: Vec<Vec3> = Vec::new();
+                if let Some(dir) = toward.normalized() {
+                    for factor in [10.0, 1_000.0, 100_000.0] {
+                        probes.push(point + dir * (self.tol.len * factor));
+                    }
+                }
+                for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                    for sign in [1.0, -1.0] {
+                        for factor in [10.0, 1_000.0] {
+                            probes.push(point + axis * (sign * self.tol.len * factor));
+                        }
+                    }
+                }
+                let mut result = Err(LocateError::Ambiguous);
+                for probe in probes {
+                    match self.locate_inner(probe, false) {
+                        Ok(PointLocation::OnBoundary) | Err(_) => {}
+                        Ok(location) => {
+                            result = Ok(location);
+                            break;
+                        }
+                    }
+                }
+                result
+            }
+            other => other,
         }
+    }
+
+    fn locate_analytic(&self, point: Vec3) -> Result<PointLocation, LocateError> {
         let tol = self.tol;
         if self.touches(point, tol) {
             return Ok(PointLocation::OnBoundary);
@@ -267,11 +292,46 @@ impl PreparedSolid {
     }
 
     fn crossings(&self, point: Vec3, direction: Vec3, tol: Tol) -> CrossingCount {
+        // A ray through an edge or vertex grazes: retry with deterministic
+        // micro-jittered directions before declaring the direction ambiguous.
+        // Jitter magnitude is far below model tolerance in effect (the parity
+        // is a topological invariant away from the boundary itself).
+        const JITTER: f64 = 1e-6; // numeric-const: direction jitter angle in radians
+        let result = self.crossings_dir(point, direction, tol);
+        if !matches!(result, CrossingCount::Ambiguous) {
+            return result;
+        }
+        for (axis, sign) in [
+            (Vec3::X, 1.0),
+            (Vec3::Y, 1.0),
+            (Vec3::X, -1.0),
+            (Vec3::Y, -1.0),
+        ] {
+            let jittered = plumb_math::Transform::from_parts(
+                plumb_math::Quat::from_axis_angle(axis, sign * JITTER),
+                Vec3::ZERO,
+                1.0,
+            )
+            .apply_vector(direction);
+            let jittered_result = self.crossings_dir(point, jittered, tol);
+            if !matches!(jittered_result, CrossingCount::Ambiguous) {
+                return jittered_result;
+            }
+        }
+        CrossingCount::Ambiguous
+    }
+
+    fn crossings_dir(&self, point: Vec3, direction: Vec3, tol: Tol) -> CrossingCount {
         use plumb_geom::{IntersectionSet, Line};
         let Some(line) = Line::new(point, direction) else {
             return CrossingCount::Ambiguous;
         };
         let mut crossings = 0_usize;
+        // Distinct crossing points, deduplicated across faces: several faces
+        // can share one surface (the eight octant faces of a sphere), so the
+        // same ray hit is produced once per face. Counting it per face would
+        // multiply the parity by the number of faces claiming the hit.
+        let mut counted_points: Vec<Vec3> = Vec::new();
         for face in &self.faces {
             let hits: Vec<Vec3> = match &face.surface {
                 crate::geom::SurfaceGeom::Plane(surface) => {
@@ -305,8 +365,13 @@ impl PreparedSolid {
                         _ => return CrossingCount::Ambiguous,
                     }
                 }
-                crate::geom::SurfaceGeom::Torus(_) => {
-                    return CrossingCount::Ambiguous;
+                crate::geom::SurfaceGeom::Torus(surface) => {
+                    match plumb_geom::line_torus(&line, surface) {
+                        IntersectionSet::Point(p) => vec![p],
+                        IntersectionSet::Points(points) => points,
+                        IntersectionSet::Empty => Vec::new(),
+                        _ => return CrossingCount::Ambiguous,
+                    }
                 }
             };
             for hit in hits {
@@ -321,11 +386,19 @@ impl PreparedSolid {
                 for shifted in period_shifts(raw_uv, face.surface.periods()) {
                     match face_locate(shifted, &face.loops_uv, tol) {
                         PolygonLocation::Inside => {
-                            crossings += 1;
+                            if !counted_points
+                                .iter()
+                                .any(|seen| seen.distance(hit) <= tol.len)
+                            {
+                                counted_points.push(hit);
+                                crossings += 1;
+                            }
                             counted = true;
                             break;
                         }
-                        PolygonLocation::Boundary => return CrossingCount::Ambiguous,
+                        PolygonLocation::Boundary => {
+                            return CrossingCount::Ambiguous;
+                        }
                         PolygonLocation::Outside => {}
                     }
                 }
@@ -333,49 +406,6 @@ impl PreparedSolid {
             }
         }
         CrossingCount::Count(crossings)
-    }
-
-    fn locate_mesh(&self, mesh: &Mesh, point: Vec3) -> Result<PointLocation, LocateError> {
-        let tol = self.tol;
-        if mesh_touches(mesh, point, tol) {
-            return Ok(PointLocation::OnBoundary);
-        }
-        let (mut inside_votes, mut outside_votes) = (0_usize, 0_usize);
-        for direction in DIRECTIONS {
-            let mut crossings = 0_usize;
-            let mut ambiguous = false;
-            for triangle in mesh_triangles(mesh) {
-                match triangle_ray(triangle, point, direction, tol) {
-                    TriangleHit::Crossing => crossings += 1,
-                    TriangleHit::Boundary => {
-                        ambiguous = true;
-                        break;
-                    }
-                    TriangleHit::Miss => {}
-                }
-            }
-            if ambiguous {
-                continue;
-            }
-            if crossings % 2 == 1 {
-                inside_votes += 1;
-            } else {
-                outside_votes += 1;
-            }
-            if inside_votes >= 2 && outside_votes == 0 {
-                return Ok(PointLocation::Inside);
-            }
-            if outside_votes >= 2 && inside_votes == 0 {
-                return Ok(PointLocation::Outside);
-            }
-        }
-        if inside_votes > outside_votes {
-            Ok(PointLocation::Inside)
-        } else if outside_votes > inside_votes {
-            Ok(PointLocation::Outside)
-        } else {
-            Err(LocateError::Ambiguous)
-        }
     }
 }
 
@@ -433,13 +463,9 @@ fn point_segment_distance(point: Vec3, a: Vec3, b: Vec3) -> f64 {
     point.distance(a + ab * t)
 }
 
-/// Classification does not need the model tolerance: a mesh error relative to
-/// the solid's size keeps the tessellation small while the parity test stays
-/// far from the boundary.
-fn tessellation_tolerance(brep: &Brep, tol: Tol) -> Tol {
-    // Bounds from vertices plus curve/surface bounds: a torus has a single
-    // vertex, so vertices alone would give a zero diagonal and tessellate at
-    // model tolerance (effectively forever).
+/// Bounding box from vertices plus curve/surface bounds: a torus has a
+/// single vertex, so vertices alone would give a zero diagonal.
+fn solid_bounds(brep: &Brep) -> Option<plumb_math::Aabb> {
     let mut bounds: Option<plumb_math::Aabb> = None;
     let include = |bounds: &mut Option<plumb_math::Aabb>, point: Vec3| match bounds {
         Some(existing) => {
@@ -465,82 +491,7 @@ fn tessellation_tolerance(brep: &Brep, tol: Tol) -> Tol {
             include(&mut bounds, bb.max);
         }
     }
-    let diagonal = bounds.map_or(0.0, |bb| bb.min.distance(bb.max));
-    Tol::new(tol.len.max(diagonal * 1e-4), TOL_ANG) // numeric-const: relative mesh tolerance
-}
-
-fn mesh_triangles(mesh: &Mesh) -> impl Iterator<Item = [Vec3; 3]> + '_ {
-    mesh.indices.iter().map(move |triangle| {
-        [
-            mesh.positions[triangle[0] as usize],
-            mesh.positions[triangle[1] as usize],
-            mesh.positions[triangle[2] as usize],
-        ]
-    })
-}
-
-/// Barycentric coordinates of `point` on the triangle's plane, or `None` when
-/// the point is not on the plane.
-fn barycentric(point: Vec3, triangle: [Vec3; 3], tol: f64) -> Option<[f64; 3]> {
-    let [a, b, c] = triangle;
-    let normal = (b - a).cross(c - a);
-    let area2 = normal.length_squared();
-    if area2 == 0.0 {
-        return None;
-    }
-    if (point - a).dot(normal).abs() > tol * normal.length() {
-        return None;
-    }
-    let u = (b - point).cross(c - point).dot(normal) / area2;
-    let v = (c - point).cross(a - point).dot(normal) / area2;
-    let w = 1.0 - u - v;
-    Some([u, v, w])
-}
-
-fn edge_scale(triangle: [Vec3; 3]) -> f64 {
-    let [a, b, c] = triangle;
-    a.distance(b).max(b.distance(c)).max(c.distance(a))
-}
-
-fn mesh_touches(mesh: &Mesh, point: Vec3, tol: Tol) -> bool {
-    mesh_triangles(mesh).any(|triangle| {
-        barycentric(point, triangle, tol.len).is_some_and(|coords| {
-            let scale = edge_scale(triangle);
-            coords.iter().all(|&value| value * scale >= -tol.len)
-        })
-    })
-}
-
-enum TriangleHit {
-    Crossing,
-    Boundary,
-    Miss,
-}
-
-fn triangle_ray(triangle: [Vec3; 3], origin: Vec3, direction: Vec3, tol: Tol) -> TriangleHit {
-    let [a, b, c] = triangle;
-    let normal = (b - a).cross(c - a);
-    let denominator = direction.dot(normal);
-    if denominator == 0.0 {
-        return TriangleHit::Miss;
-    }
-    let t = (a - origin).dot(normal) / denominator;
-    if t <= 0.0 {
-        return TriangleHit::Miss;
-    }
-    let hit = origin + direction * t;
-    let Some(coords) = barycentric(hit, triangle, tol.len) else {
-        return TriangleHit::Miss;
-    };
-    let scale = edge_scale(triangle);
-    if coords.iter().any(|&value| value * scale < -tol.len) {
-        return TriangleHit::Miss;
-    }
-    // Near an edge the hit is unreliable: retry with another direction.
-    if coords.iter().any(|&value| value * scale <= tol.len) {
-        return TriangleHit::Boundary;
-    }
-    TriangleHit::Crossing
+    bounds
 }
 
 /// One face: a plane point, its normal and the outer loop in 3D.

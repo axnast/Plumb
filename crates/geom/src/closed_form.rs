@@ -143,14 +143,18 @@ pub fn line_cylinder(line: &Line, cylinder: &Cylinder) -> IntersectionSet {
 /// Line ∩ cone (one nappe, `v ≥ 0`).
 #[must_use]
 pub fn line_cone(line: &Line, cone: &Cone) -> IntersectionSet {
-    let (sin_h, cos_h) = cone.half_angle.sin_cos();
+    // `Cone::half_angle` is measured from the radial plane (radius =
+    // `v cos h`, height = `v sin h`), so the cosine of the angle between a
+    // generatrix and the axis is `sin h`, not `cos h`. The implicit cone is
+    // therefore `sin²h·|q|² − (q·axis)² = 0`.
+    let sin_h = cone.half_angle.sin();
     let q = line.origin - cone.apex;
     let d = line.direction;
     let qa = q.dot(cone.axis);
     let da = d.dot(cone.axis);
-    let a = cos_h * cos_h * d.length_squared() - da * da;
-    let b = 2.0 * (cos_h * cos_h * q.dot(d) - qa * da);
-    let c = cos_h * cos_h * q.length_squared() - qa * qa;
+    let a = sin_h * sin_h * d.length_squared() - da * da;
+    let b = 2.0 * (sin_h * sin_h * q.dot(d) - qa * da);
+    let c = sin_h * sin_h * q.length_squared() - qa * qa;
     if a == 0.0 {
         if b == 0.0 {
             return if c == 0.0 {
@@ -166,6 +170,79 @@ pub fn line_cone(line: &Line, cone: &Cone) -> IntersectionSet {
         Some((t0, t1)) => keep_nappe(line, vec![t0, t1], cone, sin_h),
         None => IntersectionSet::Empty,
     }
+}
+
+/// Line ∩ torus.
+///
+/// The implicit torus equation along the line is a quartic in the line
+/// parameter: with `ρ²(t)` the squared radial distance from the torus axis
+/// (a quadratic) and `S(t) = |q(t)|² + R² − r²`, the surface is
+/// `S(t)² − 4R²ρ²(t) = 0`. Roots are isolated by sampling the quartic over
+/// the line's intersection with the torus bounding sphere and refined by
+/// bisection. A tangential touch (a double root with no sign change) can be
+/// missed between samples; callers that need parity (point classification)
+/// try several directions, so a single grazed direction is outvoted rather
+/// than silently wrong everywhere.
+#[must_use]
+pub fn line_torus(line: &Line, torus: &Torus) -> IntersectionSet {
+    let q0 = line.origin - torus.center;
+    let d = line.direction;
+    let axis = torus.axis;
+    let s2 = d.length_squared();
+    let s1 = 2.0 * q0.dot(d);
+    let s0 = q0.length_squared() + torus.major * torus.major - torus.minor * torus.minor;
+    // Radial quadratic ρ²(t) = a2 t² + a1 t + a0.
+    let da = d.dot(axis);
+    let qa = q0.dot(axis);
+    let a2 = s2 - da * da;
+    let a1 = s1 - 2.0 * qa * da;
+    let a0 = q0.length_squared() - qa * qa;
+    let four_r2 = 4.0 * torus.major * torus.major;
+    let poly = |t: f64| -> f64 {
+        let s = (s2 * t + s1) * t + s0;
+        let rho2 = (a2 * t + a1) * t + a0;
+        s * s - four_r2 * rho2
+    };
+    // Bounding-sphere interval: |q(t)|² <= (R + r)².
+    let bound = torus.major + torus.minor;
+    let c0 = q0.length_squared() - bound * bound;
+    let Some((t_lo, t_hi)) = quadratic(s2, s1, c0) else {
+        return IntersectionSet::Empty;
+    };
+    if !(t_hi > t_lo) {
+        return IntersectionSet::Empty;
+    }
+    const SAMPLES: usize = 512;
+    let mut roots: Vec<f64> = Vec::new();
+    let mut prev_t = t_lo;
+    let mut prev_f = poly(prev_t);
+    if prev_f == 0.0 {
+        roots.push(prev_t);
+    }
+    for step in 1..=SAMPLES {
+        let t = t_lo + (t_hi - t_lo) * step as f64 / SAMPLES as f64;
+        let f = poly(t);
+        if f == 0.0 {
+            roots.push(t);
+        } else if prev_f * f < 0.0 {
+            // Bisection on the sign change.
+            let (mut lo, mut hi, mut flo) = (prev_t, t, prev_f);
+            for _ in 0..80 {
+                let mid = (lo + hi) * 0.5;
+                let fm = poly(mid);
+                if flo * fm <= 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                    flo = fm;
+                }
+            }
+            roots.push((lo + hi) * 0.5);
+        }
+        prev_t = t;
+        prev_f = f;
+    }
+    line_points(line, roots)
 }
 
 fn keep_nappe(line: &Line, ts: Vec<f64>, cone: &Cone, sin_h: f64) -> IntersectionSet {
@@ -350,7 +427,9 @@ pub fn plane_cylinder(plane: &Plane, cylinder: &Cylinder) -> IntersectionSet {
 /// the nappe are [`IntersectionSet::Unsupported`].
 #[must_use]
 pub fn plane_cone(plane: &Plane, cone: &Cone) -> IntersectionSet {
-    let cos_h = cone.half_angle.cos();
+    // `Cone::half_angle` is measured from the radial plane, so the cosine of
+    // the generatrix-to-axis angle is `sin(half_angle)` (see `line_cone`).
+    let cos_h = cone.half_angle.sin();
     let cos2 = cos_h * cos_h;
     let u_axis = plane.u_axis;
     let v_axis = plane.v_axis;
@@ -636,12 +715,60 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        // Non-45° cone: sin/cos of the half-angle differ, so this pins the
+        // half-angle convention (measured from the radial plane) against
+        // `Cone::eval`. At 45° a swapped convention is invisible.
+        let steep = Cone::new(Vec3::ZERO, Vec3::Z, 0.6).expect("cone");
+        let crossing = line(Vec3::new(-3.0, 0.0, 1.0), Vec3::X);
+        match line_cone(&crossing, &steep) {
+            IntersectionSet::Points(points) => {
+                assert_eq!(points.len(), 2);
+                for point in points {
+                    assert_point_on_surface(point, &steep, 1e-13);
+                    assert!(point.z >= 0.0);
+                }
+            }
+            other => panic!("{other:?}"),
+        }
         // Below the apex only the opposite nappe of the implicit cone exists.
         let through_apex = line(Vec3::new(0.0, 0.0, 2.0), -Vec3::Z);
         match line_cone(&through_apex, &cone) {
             IntersectionSet::Point(point) => assert!(point.length() < 1e-14),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn line_torus_cases() {
+        let torus = Torus::new(Vec3::ZERO, Vec3::Z, 3.0, 1.0).expect("torus");
+        // Through the tube on both sides: four crossings at x = -4, -2, 2, 4.
+        let through = line(Vec3::new(-10.0, 0.0, 0.0), Vec3::X);
+        match line_torus(&through, &torus) {
+            IntersectionSet::Points(points) => {
+                assert_eq!(points.len(), 4, "{points:?}");
+                for point in &points {
+                    assert_point_on_surface(*point, &torus, 1e-9);
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        // Along the axis through the hole: no crossings.
+        let axial = line(Vec3::new(0.0, 0.0, -10.0), Vec3::Z);
+        assert_eq!(line_torus(&axial, &torus), IntersectionSet::Empty);
+        // Parallel to the axis through the tube: two crossings.
+        let tube = line(Vec3::new(2.5, 0.0, -10.0), Vec3::Z);
+        match line_torus(&tube, &torus) {
+            IntersectionSet::Points(points) => {
+                assert_eq!(points.len(), 2, "{points:?}");
+                for point in &points {
+                    assert_point_on_surface(*point, &torus, 1e-9);
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        // Above the tube entirely.
+        let above = line(Vec3::new(-10.0, 0.0, 2.0), Vec3::X);
+        assert_eq!(line_torus(&above, &torus), IntersectionSet::Empty);
     }
 
     #[test]
@@ -783,6 +910,25 @@ mod tests {
                     assert_point_on_surface(point, &cone, 1e-12);
                     assert!(horizontal.signed_distance(point).abs() < 1e-12);
                 }
+            }
+            other => panic!("{other:?}"),
+        }
+        // Non-45° cone at the same plane: radius is `z / tan(h)`, pinning the
+        // half-angle convention against `Cone::eval`.
+        let steep = Cone::new(Vec3::ZERO, Vec3::Z, 0.6).expect("cone");
+        match plane_cone(&horizontal, &steep) {
+            IntersectionSet::Ellipse(ellipse) => {
+                let expected = 2.0 / 0.6_f64.tan();
+                assert!(
+                    (ellipse.a - expected).abs() < 1e-12,
+                    "{} vs {expected}",
+                    ellipse.a
+                );
+                assert!(
+                    (ellipse.b - expected).abs() < 1e-12,
+                    "{} vs {expected}",
+                    ellipse.b
+                );
             }
             other => panic!("{other:?}"),
         }

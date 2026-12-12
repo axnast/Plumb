@@ -220,6 +220,9 @@ impl Brep {
                 SurfaceGeom::Sphere(sphere) => SurfaceGeom::Sphere(plumb_geom::Sphere {
                     center: transform.apply_point(sphere.center),
                     radius: sphere.radius,
+                    e1: transform.apply_vector(sphere.e1),
+                    e2: transform.apply_vector(sphere.e2),
+                    axis: transform.apply_vector(sphere.axis),
                 }),
                 SurfaceGeom::Torus(torus) => SurfaceGeom::Torus(plumb_geom::Torus {
                     center: transform.apply_point(torus.center),

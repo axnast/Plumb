@@ -137,17 +137,6 @@ pub fn tessellate(brep: &Brep, tol: Tol) -> Result<Mesh, TessError> {
             let mut ordered_points = ordered_points;
             snap_coincident(&mut ordered_points);
             let mut refiner = Refiner::new(surface, &polygon, &ordered_points, tol.len / 4.0);
-            if std::env::var_os("PLUMB_DEBUG").is_some() {
-                let worst = triangles
-                    .iter()
-                    .map(|&triangle| refiner.error(triangle))
-                    .fold(0.0, f64::max);
-                eprintln!(
-                    "face {index}: boundary={} base={} worst_error={worst}",
-                    polygon.len(),
-                    triangles.len()
-                );
-            }
             let refined = refiner.refine(zip);
             let refined = make_conforming(&refined, &refiner.midpoints);
             let base = positions.len() as u32;

@@ -1,0 +1,87 @@
+{
+ "rel_tol": 1e-06,
+ "stride": 25,
+ "c1": {
+  "sampled": 80,
+  "of": 2000,
+  "counts": {
+   "pass": 77,
+   "plumb-error": 3
+  },
+  "by_mode": {
+   "coaxial": {
+    "pass": 7
+   },
+   "coplanar": {
+    "pass": 7
+   },
+   "disjoint": {
+    "pass": 7
+   },
+   "identical": {
+    "pass": 7
+   },
+   "nested": {
+    "pass": 7
+   },
+   "offset-1e-5": {
+    "pass": 6
+   },
+   "offset-1e-6": {
+    "pass": 6
+   },
+   "offset-1e-7": {
+    "pass": 7
+   },
+   "random": {
+    "pass": 5,
+    "plumb-error": 1
+   },
+   "rotated": {
+    "pass": 4,
+    "plumb-error": 2
+   },
+   "tangent": {
+    "pass": 7
+   },
+   "vertex-to-vertex": {
+    "pass": 7
+   }
+  },
+  "failures": [
+   {
+    "id": "C1/000550",
+    "status": "error",
+    "volume": null,
+    "error": "degenerate edge during stitching",
+    "verdict": "plumb-error",
+    "reference": 29577.956403662487
+   },
+   {
+    "id": "C1/001175",
+    "status": "error",
+    "volume": null,
+    "error": "degenerate edge during stitching",
+    "verdict": "plumb-error",
+    "reference": 5639.530313600479
+   },
+   {
+    "id": "C1/001750",
+    "status": "error",
+    "volume": null,
+    "error": "degenerate edge during stitching",
+    "verdict": "plumb-error",
+    "reference": 19089.393168845643
+   }
+  ]
+ },
+ "c2": {
+  "total": 210,
+  "counts": {
+   "pass": 210
+  },
+  "must_reject_rejected": 10,
+  "must_reject_total": 10,
+  "failures": []
+ }
+}

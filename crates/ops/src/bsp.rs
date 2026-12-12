@@ -498,7 +498,7 @@ pub(crate) fn stitch(
         BTreeMap::new();
 
     for (polygon, rings) in polygons.iter().zip(&welded) {
-        let ids = resolve_t_junctions(&rings[0], &all_ids, &welder.points, tol.len);
+        let ids = resolve_t_junctions(&rings[0], &all_ids, &welder.points, junction_tol(tol));
         if ids.len() < 3 {
             continue;
         }
@@ -542,7 +542,7 @@ pub(crate) fn stitch(
         let mut loops = Vec::with_capacity(rings.len());
         let mut all_edges = Vec::new();
         for ring in rings {
-            let ring_ids = resolve_t_junctions(ring, &all_ids, &welder.points, tol.len);
+            let ring_ids = resolve_t_junctions(ring, &all_ids, &welder.points, junction_tol(tol));
             if ring_ids.len() < 3 && loops.is_empty() {
                 // Degenerate outer ring: skip the whole piece.
                 loops.clear();
@@ -610,33 +610,6 @@ pub(crate) fn stitch(
         builder.add_shell(&component, true);
     }
     let brep = builder.finish().map_err(|_| BooleanError::DegenerateEdge)?;
-    if std::env::var_os("PLUMB_DEBUG").is_some() {
-        for (index, polygon) in polygons.iter().enumerate() {
-            eprintln!(
-                "poly {index}: verts {} holes {:?} first {:?} last {:?}",
-                polygon.vertices.len(),
-                polygon.holes.iter().map(|h| h.len()).collect::<Vec<_>>(),
-                polygon.vertices.first(),
-                polygon.vertices.last()
-            );
-            for hole in &polygon.holes {
-                eprintln!("  hole first {:?} last {:?}", hole.first(), hole.last());
-            }
-        }
-        let mut uses: BTreeMap<EdgeId, usize> = BTreeMap::new();
-        for coedge in &brep.coedges {
-            *uses.entry(coedge.edge).or_default() += 1;
-        }
-        for (edge, count) in uses.iter().filter(|entry| *entry.1 != 2).take(4) {
-            let e = &brep.edges[edge.index()];
-            eprintln!(
-                "unpaired edge {} x{count}: {:?} -> {:?}",
-                edge.0,
-                brep.vertices[e.v0.index()].point,
-                brep.vertices[e.v1.index()].point
-            );
-        }
-    }
     validate(&brep).map_err(BooleanError::InvalidResult)?;
     Ok(brep)
 }
@@ -680,6 +653,17 @@ fn ring_uses(
         uses.push((edge, from < to));
     }
     Ok(uses)
+}
+
+/// Tolerance for T-junction insertion during stitching. Junction vertices
+/// computed by independent face-pair traces lie on the neighbouring face's
+/// chord only up to that chord's sagitta at marching scale (~1e-5 mm), far
+/// above model tolerance but far below the marching error already present
+/// in seam geometry. 100x model tolerance covers the sagitta without
+/// risking insertion of genuinely distinct nearby vertices (loop sample
+/// spacing at model tolerance is larger).
+fn junction_tol(tol: Tol) -> f64 {
+    tol.len * 100.0
 }
 
 /// Insert any welded vertex that lies strictly inside an edge, in order.
