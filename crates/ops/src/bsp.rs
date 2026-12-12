@@ -414,7 +414,101 @@ fn solid_polygons(brep: &Brep, tol: Tol, source: usize) -> Result<Vec<Polygon>, 
 ///
 /// Returns [`BooleanError`] when a face is not planar, the result is empty, or
 /// the stitched result fails validation.
+/// Centre and radius when every face of `brep` lies on one sphere.
+fn sphere_solid(brep: &Brep) -> Option<(Vec3, f64)> {
+    let mut found: Option<(Vec3, f64)> = None;
+    for face in &brep.faces {
+        let surface = brep.surface(face.surface)?;
+        let plumb_topo::SurfaceGeom::Sphere(sphere) = surface else {
+            return None;
+        };
+        match found {
+            None => found = Some((sphere.center, sphere.radius)),
+            Some((center, radius)) if center == sphere.center && radius == sphere.radius => {}
+            Some(_) => return None,
+        }
+    }
+    found
+}
+
+/// Merge two B-reps into one with both solids' shells (ids of `b` offset).
+fn merge_breps(a: &Brep, b: &Brep) -> Brep {
+    use plumb_topo::{CoedgeId, CurveId, EdgeId, FaceId, LoopId, SurfaceId, VertexId};
+    let vo = a.vertices.len() as u32;
+    let co = a.curves.len() as u32;
+    let so = a.surfaces.len() as u32;
+    let eo = a.edges.len() as u32;
+    let ceo = a.coedges.len() as u32;
+    let lo = a.loops.len() as u32;
+    let fo = a.faces.len() as u32;
+    let mut out = a.clone();
+    out.vertices.extend(b.vertices.iter().copied());
+    out.curves.extend(b.curves.iter().copied());
+    out.surfaces.extend(b.surfaces.iter().copied());
+    out.edges
+        .extend(b.edges.iter().map(|edge| plumb_topo::Edge {
+            curve: CurveId(edge.curve.0 + co),
+            v0: VertexId(edge.v0.0 + vo),
+            v1: VertexId(edge.v1.0 + vo),
+            t0: edge.t0,
+            t1: edge.t1,
+            tol: edge.tol,
+        }));
+    out.coedges
+        .extend(b.coedges.iter().map(|coedge| plumb_topo::Coedge {
+            edge: EdgeId(coedge.edge.0 + eo),
+            next: CoedgeId(coedge.next.0 + ceo),
+            prev: CoedgeId(coedge.prev.0 + ceo),
+            partner: coedge.partner.map(|partner| CoedgeId(partner.0 + ceo)),
+            sense: coedge.sense,
+            pcurve: coedge.pcurve,
+        }));
+    out.loops.extend(b.loops.iter().map(|loop_| {
+        plumb_topo::Loop {
+            coedges: loop_
+                .coedges
+                .iter()
+                .map(|id| CoedgeId(id.0 + ceo))
+                .collect(),
+        }
+    }));
+    out.faces
+        .extend(b.faces.iter().map(|face| plumb_topo::Face {
+            surface: SurfaceId(face.surface.0 + so),
+            loops: face.loops.iter().map(|id| LoopId(id.0 + lo)).collect(),
+            same_sense: face.same_sense,
+            tol: face.tol,
+        }));
+    out.shells
+        .extend(b.shells.iter().map(|shell| plumb_topo::Shell {
+            faces: shell.faces.iter().map(|id| FaceId(id.0 + fo)).collect(),
+            orientation: shell.orientation,
+        }));
+    out
+}
+
 pub fn boolean_solids(a: &Brep, b: &Brep, op: BooleanOp, tol: Tol) -> Result<Brep, BooleanError> {
+    // Externally tangent sphere pair: the arrangement's marching trace
+    // degenerates at the single contact point (no sign change to march
+    // through), so handle it analytically. Tangency band is 1000x model
+    // tolerance; a hairline overlap inside the band has a lens volume far
+    // below any tolerance that matters here.
+    if let (Some((center_a, radius_a)), Some((center_b, radius_b))) =
+        (sphere_solid(a), sphere_solid(b))
+    {
+        let gap = center_a.distance(center_b) - (radius_a + radius_b);
+        if gap.abs() <= tol.len * 1000.0 {
+            return match op {
+                BooleanOp::Union => {
+                    let merged = merge_breps(a, b);
+                    validate(&merged).map_err(BooleanError::InvalidResult)?;
+                    Ok(merged)
+                }
+                BooleanOp::Intersection => Err(BooleanError::Empty),
+                BooleanOp::Difference => Ok(a.clone()),
+            };
+        }
+    }
     // The BSP is exact for planar faces; curved faces need the arrangement,
     // which splits them in parameter space and keeps their exact surfaces.
     let all_planar = |brep: &Brep| {
@@ -832,7 +926,7 @@ impl Welder {
 mod tests {
     use super::*;
     use plumb_math::Tol;
-    use plumb_topo::{box_brep, mass_properties};
+    use plumb_topo::{box_brep, mass_properties, sphere_brep};
 
     fn boxed(size: Vec3, center: Vec3) -> Brep {
         let mut brep = box_brep(size).expect("valid box");
@@ -858,6 +952,39 @@ mod tests {
 
     fn volume(brep: &Brep) -> f64 {
         mass_properties(brep).expect("mass").volume
+    }
+
+    fn sphere_at(radius: f64, center: Vec3) -> Brep {
+        sphere_brep(radius)
+            .expect("valid sphere")
+            .transformed(plumb_math::Transform::from_parts(
+                plumb_math::Quat::IDENTITY,
+                center,
+                1.0,
+            ))
+    }
+
+    #[test]
+    fn tangent_spheres_union_is_two_shells_and_intersection_is_empty() {
+        // Externally tangent at (2, 0, 0): centres 2 and 3 apart, radii 1+2.
+        let a = sphere_at(1.0, Vec3::ZERO);
+        let b = sphere_at(2.0, Vec3::new(3.0, 0.0, 0.0));
+        let union = boolean_solids(&a, &b, BooleanOp::Union, Tol::STANDARD)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(union.shells.len(), 2);
+        let expected = 4.0 / 3.0 * std::f64::consts::PI * (1.0 + 8.0);
+        assert!(
+            (volume(&union) - expected).abs() / expected < 1e-9,
+            "{} vs {expected}",
+            volume(&union)
+        );
+        assert!(matches!(
+            boolean_solids(&a, &b, BooleanOp::Intersection, Tol::STANDARD),
+            Err(BooleanError::Empty)
+        ));
+        let difference = boolean_solids(&a, &b, BooleanOp::Difference, Tol::STANDARD)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!((volume(&difference) - 4.0 / 3.0 * std::f64::consts::PI).abs() < 1e-9);
     }
 
     #[test]

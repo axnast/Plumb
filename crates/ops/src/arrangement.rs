@@ -580,13 +580,14 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                         .windows(2)
                         .map(|pair| pair[0].distance(pair[1]))
                         .fold(0.0, f64::max);
-                    // Snap segment ends that lie on a loop to the nearest
-                    // loop SAMPLE VERTEX (uv and the shared 3D point), not
-                    // merely onto the loop polyline: the same crossing is cut
-                    // independently in several face pairs, and only a shared
-                    // sample vertex welds across all of them within model
-                    // tolerance (independent segment-intersection points
-                    // differ by marching error, ~1e-3 mm).
+                    // Snap segment ends on a loop to the nearest loop sample
+                    // VERTEX when it is very close (within a quarter of the
+                    // marching step): the same crossing is cut independently
+                    // in several face pairs, and a shared sample vertex
+                    // welds across all of them. The tight guard keeps the
+                    // snap shift far below volume-relevant scale on rim
+                    // junctions (where snapping to a farther vertex shifted
+                    // seam points axially enough to break 1e-6 volumes).
                     let mut xyz_snapped = [false; 2];
                     for (uv, loop_uv, loop_xyz) in [
                         (&mut ua, &a.loop_uv, &a.loop_xyz),
@@ -599,7 +600,6 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                             if distance > threshold {
                                 continue;
                             }
-                            // Nearest loop vertex to the projection.
                             let mut best_vertex = 0_usize;
                             let mut best_distance = f64::INFINITY;
                             for (vi, &vertex) in loop_uv.iter().enumerate() {
@@ -609,16 +609,13 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                                     best_vertex = vi;
                                 }
                             }
-                            if best_distance <= threshold {
+                            if best_distance <= threshold * 0.25 {
                                 uv[index] = loop_uv[best_vertex];
                                 if !xyz_snapped[end_slot] {
                                     xyz[index] = loop_xyz[best_vertex];
                                     xyz_snapped[end_slot] = true;
                                 }
                             } else {
-                                // Sparse loop samples (long straight edges):
-                                // keep the projection point instead of
-                                // jumping to a far vertex.
                                 uv[index] = projection;
                             }
                         }

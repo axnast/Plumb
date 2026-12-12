@@ -109,6 +109,17 @@ their exact surfaces); the chord error is set by the marching step.
   sphere tessellation near the poles is not yet watertight: refinement around
   the duplicated pole point produces overlapping slivers at fine tolerances.
   Torus tessellation is watertight.
+- **Curved-face refiner quality (found by the Phase 8 hardening sweep,
+  `primitive_tessellation_sweep`).** Watertightness alone masks wrong
+  geometry on doubly-periodic faces: the torus mesh is watertight at 1e-3
+  but its signed volume is ~24% of exact; a rotated cylinder explodes to
+  ~1M triangles at 1e-3 (vs ~1k axis-aligned) with volume ~73% of exact;
+  sphere meshes contain degenerate triangles at both 1e-3 and 1e-4
+  (`Mesh::validate` errs). Root cause is the zip-triangulation + edge-bisection
+  refiner on faces whose parameter domain wraps in both directions (and on
+  rotated frames generally). A structured-grid triangulation for periodic
+  parameter rectangles is the known remedy; until then, treat curved-face
+  tessellation volumes with suspicion and prefer the B-rep mass kernels.
 - **Exact seam curves.** The seam is a chord polyline rather than an exact
   circle/ellipse edge; accuracy is set by the march step (`MARCH_STEP`).
 
