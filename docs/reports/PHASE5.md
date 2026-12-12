@@ -1,6 +1,6 @@
 # Phase 5 report (in progress) — booleans
 
-**Date:** 2026-12-08 · **Status:** in progress, tracked as sub-phases.
+**Date:** 2026-12-08 (5.7 full-corpus gate executed 2026-12-12) · **Status:** in progress, tracked as sub-phases; 5.7 gate criterion not yet met as of the last full measurement.
 
 | Sub-phase | Content | Status |
 |---|---|---|
@@ -10,7 +10,7 @@
 | 5.4 | Curved-face tessellation refiner with shared boundary samples | done |
 | 5.5 | Curved B-rep primitives (cylinder first, then cone/sphere/torus) | done: cylinder, cone, sphere, torus valid with exact mass; sphere tessellation near poles still open |
 | 5.6 | Curved booleans: SSI-based face splitting and classification | done: arrangement engine, cylinder∩box and cylinder−box at 1e-6; faces with holes supported |
-| 5.7 | Pre-registered corpus gate: C1/C2 through the OCP oracle | executed (see below): C2 criterion met, C1 criterion **not met**, no `v0.5.0` tag |
+| 5.7 | Pre-registered corpus gate: C1/C2 through the OCP oracle | executed with full 2,000-case C1 run (see below): criterion **not met** as of last full measurement; no `v0.5.0` tag until a full run passes |
 
 ## What is implemented
 
@@ -101,14 +101,16 @@ their exact surfaces); the chord error is set by the marching step.
 - **Holes in a face (done).** A closed intersection curve inside a face now
   emits the complement as a multi-loop face; stitch, mass (holes subtract)
   and tessellation (bridged holes) all support it. Regression test:
-  cylinder-through-box union. Remaining hole-adjacent limit: a face with more
-  than one closed intersection curve at once still returns
-  `UnsupportedArrangement`.
+  cylinder-through-box union. Faces with more than one closed or crossing
+  intersection chain are now handled by sequential multi-loop/chord region
+  splitting (`83ca421`); what remains open there is junction welding at
+  seam crossings, not the splitting (see below).
 - **Sphere tessellation at the poles.** The sphere B-rep (eight octant faces)
   validates with exact mass, and the cone tessellation is watertight, but
   sphere tessellation near the poles is not yet watertight: refinement around
   the duplicated pole point produces overlapping slivers at fine tolerances.
-  Torus tessellation is watertight.
+  Torus tessellation is watertight, but watertight is not the same as
+  correct there — see the refiner bullet below.
 - **Curved-face refiner quality (found by the Phase 8 hardening sweep,
   `primitive_tessellation_sweep`).** Watertightness alone masks wrong
   geometry on doubly-periodic faces: the torus mesh is watertight at 1e-3
@@ -120,38 +122,99 @@ their exact surfaces); the chord error is set by the marching step.
   rotated frames generally). A structured-grid triangulation for periodic
   parameter rectangles is the known remedy; until then, treat curved-face
   tessellation volumes with suspicion and prefer the B-rep mass kernels.
+  Still open at the last full measurement.
 - **Exact seam curves.** The seam is a chord polyline rather than an exact
   circle/ellipse edge; accuracy is set by the march step (`MARCH_STEP`).
-
-## Corpus gate (5.7, executed 2026-12-11)
-
-The gate driver (`eval/run_gate.py`, OCP oracle installed locally) ran Plumb
-against OpenCascade over a stride-25 C1 sample (80 of 2000 cases, all 12 modes)
-and the full C2 torture corpus (210 runnable analytic cases + 10 must-reject),
-comparing volumes at relative tolerance 1e-6. Full tables and per-case records
-are in `eval/results/gate-c1c1ca9cbda5.{json,md}` (earlier runs:
-`gate-9bf313cad6df.*`, `gate-45ae2d5d0c38.*`, `gate-b7769e9aca73.*`,
-`gate-22862ac90de8.*`). Face-with-hole support and the seam/loop sampling
-alignment landed between runs, taking C2 from 203 to 210/210.
-
-- **C1 sample: 67 pass, 11 Plumb errors, 2 volume mismatches (83.8%).**
-  Required: ≥ 99%. **Not met.**
-- **C2: 210/210 pass (100%), must-reject 10/10 rejected.** **Met.**
-
-Failure classes in the C1 sample: coaxial mode fails entirely (0/7, invalid
-stitches at rim seams in cylinder–cylinder/cone pairs even after seam-point
-absorption), 3 rotated-mode invalid stitches, 2 unsupported region shapes,
-2 classification ambiguities (every ray grazes), and 2 nested volume
-mismatches (concentric sphere/torus shells: classification keeps a wrong
-subset of faces). The pre-registered gate is therefore **not passed** (C1
-criterion) and no `v0.5.0` tag is cut. Closing it needs the coaxial seam
-closure fixed (entry/exit points at rim seams still leave a handful of
-unpaired edges), classification ambiguity fallbacks, and the sphere-pole
-tessellation work recorded above. The full 2,000-case C1 run also remains:
-at current speed (seconds per curved case in release) it is a multi-hour
-job, and the remaining defects above must close first.
+- **Remaining stitch-junction classes.** Long seam-line T-junctions and
+  rotated torus periodic chains. After the rotated-junction fixes
+  (`4e0d9cb`), C1/000178, C1/000226 and C1/000778 still remain, with 3–4 bad
+  edges each in that commit's measurement; rotated torus periodic chains
+  were still open (work in progress at the time of writing). As of the last
+  full measurement — and the commits since it — these junction classes, not
+  multi-chain splitting, are the open arrangement-welding limits.
+- **Final full-corpus re-run.** Pending on the current HEAD; the subset
+  fixes listed under Corpus gate below have not yet been measured together
+  on the full 2,000-case C1 + C2 corpus.
 - **Performance.** The BSP path is O(n log n)-ish per tree but the welding and
   T-junction passes are quadratic; fine for primitives, not yet for large
   models.
 - **Tolerant merging.** Coincident-but-not-welded geometry beyond `Tol::len`
   is rejected rather than merged; the tolerant merge stage is Phase 8 work.
+
+## Corpus gate (5.7, executed 2026-12-11; full C1 run 2026-12-12)
+
+The gate driver (`eval/run_gate.py`, OCP oracle installed locally) runs Plumb
+against OpenCascade, comparing volumes at relative tolerance 1e-6. The
+pre-registered Phase 5 thresholds (`docs/EVAL_PROTOCOL.md` §3) are: C2 100% at
+the gate, C1 ≥ 99%, OCC volume agreement ≥ 99% within 1e-6, zero panics.
+
+Earlier stride-25 sample run (`gate-c1c1ca9cbda5.*`, 2026-12-11): C1 67 pass,
+11 Plumb errors, 2 volume mismatches (83.8%, criterion not met); C2 210/210,
+must-reject 10/10 (met, on that binary). Face-with-hole support and the
+seam/loop sampling alignment landed between the earlier sample runs.
+
+### Full 2,000-case run (older binary)
+
+`gate-6a7234804aa9.*` is the full C1 corpus (stride 1, 2000/2000) plus C2,
+run with a pre-fix binary; the results were recorded in `f6d6e29`. It is the
+last full-corpus measurement.
+
+- **C1: 1871 pass, 101 plumb-error, 28 volume-mismatch (93.55%).**
+  Criterion ≥ 99%: **not met.**
+- **C2: 203/210 pass, 7 plumb-error; must-reject 10/10 rejected.**
+
+Per-mode C1 (from `gate-6a7234804aa9.md`):
+
+| mode | pass | plumb-error | volume-mismatch |
+|---|---|---|---|
+| coaxial | 139 | 3 | 25 |
+| coplanar | 167 | 0 | 0 |
+| disjoint | 166 | 1 | 0 |
+| identical | 167 | 0 | 0 |
+| nested | 163 | 4 | 0 |
+| offset-1e-5 | 166 | 0 | 0 |
+| offset-1e-6 | 166 | 0 | 0 |
+| offset-1e-7 | 167 | 0 | 0 |
+| random | 150 | 16 | 0 |
+| rotated | 142 | 21 | 3 |
+| tangent | 111 | 56 | 0 |
+| vertex-to-vertex | 167 | 0 | 0 |
+
+Of the 101 plumb-errors, 77 were `degenerate edge during stitching`
+(per-case records in `gate-6a7234804aa9.json`); the rest were invalid-stitch
+or unsupported-region/classification failures. All 7 C2 failures were tangent
+cases (`tangent-0`, `tangent-02`, `tangent-3`, `tangent-6`, `tangent-9`,
+`tangent-12`, `tangent-15`), each `degenerate edge during stitching`.
+
+### Fixes since that run
+
+Each item below is verified only on the subset its commit names; no full
+re-run on the current HEAD has been done yet.
+
+- **Tangent spheres (`116cc91`).** Analytic externally-tangent sphere-pair
+  path (union merges shells, intersection empty, difference identity): the
+  commit records 56 C1 tangent cases and 7 C2 cases fixed — the 7 C2
+  failures above. A later C2-only rerun (`gate-4299624fddaf.*`) confirms the
+  direction: **209/210**, must-reject 10/10, sole remaining failure
+  `C2/coaxial-01` (degenerate edge during stitching).
+- **Coaxial volume (`fa595f9`).** Seam densification plus per-shell
+  origin-shifted mass integration: all 25 coaxial volume mismatches from the
+  full run now pass (worst 9.1e-7).
+- **Sphere poles in marching (`c38cca2`).** Period-aware loop crossing
+  search and pole-singularity handling in face-loop unwrapping, with period
+  crossings handled in the seam trace: fixes C1/000550 (relative error 1e-8),
+  no regressions in spot checks.
+- **Sphere classification at poles (`216d85c`).** `PreparedSolid` loops
+  re-unwrapped with a pole-aware degeneracy threshold: fixes C1/000179,
+  C1/001106, C1/001370.
+- **Rotated junctions (`4e0d9cb`).** Period-aware chain joining, seam
+  sub-chains, iterative T-junctions: fixes most rotated cylinder/sphere
+  cases and C1/001175; the remaining long seam-line junctions are listed
+  under Not done yet above.
+
+### Verdict
+
+The pre-registered gate is **not passed** as of the last full measurement
+(C1 93.55% < 99%), and no `v0.5.0` tag is cut. A final full re-run on the
+current HEAD is pending; no tag until a full run passes all of C1 ≥ 99%,
+OCC volume agreement ≥ 99% within 1e-6, and C2 100%.

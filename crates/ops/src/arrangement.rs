@@ -716,6 +716,43 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                     {
                         let first = xyz[0];
                         *xyz.last_mut().expect("non-empty") = first;
+                        // Keep the closing segment consistent in both uv
+                        // frames: the last point is now a copy of the first,
+                        // so its uv copies must be too (shifted by whole
+                        // periods to the copy nearest the trace's last uv,
+                        // preserving the unwrapped frame). Leaving the
+                        // trace's overshoot uv makes the closing segment's
+                        // xyz chord (prev -> seed) disagree with its uv
+                        // chord (prev -> overshoot), and loop points absorbed
+                        // into that segment then get a uv in the other face
+                        // that does not correspond to their xyz — a
+                        // duplicated/backtracked vertex in that face's ring
+                        // at stitch (edge used three times by the cap hole).
+                        let closing_copy = |first_uv: Vec2,
+                                            last_uv: Vec2,
+                                            periods: (Option<f64>, Option<f64>)|
+                         -> Vec2 {
+                            let shift = |first_c: f64, last_c: f64, period: Option<f64>| -> f64 {
+                                match period {
+                                    Some(p) if p > 0.0 => {
+                                        first_c + ((last_c - first_c) / p).round() * p
+                                    }
+                                    _ => first_c,
+                                }
+                            };
+                            Vec2::new(
+                                shift(first_uv.x, last_uv.x, periods.0),
+                                shift(first_uv.y, last_uv.y, periods.1),
+                            )
+                        };
+                        let first_a = ua[0];
+                        let last_a_idx = ua.len() - 1;
+                        let last_a = ua[last_a_idx];
+                        ua[last_a_idx] = closing_copy(first_a, last_a, periods_a);
+                        let first_b = ub[0];
+                        let last_b_idx = ub.len() - 1;
+                        let last_b = ub[last_b_idx];
+                        ub[last_b_idx] = closing_copy(first_b, last_b, periods_b);
                     }
                     let (mut xyz, mut ua, mut ub) = (xyz, ua, ub);
                     absorb_loop_points(&mut xyz, &mut ua, &mut ub, a, true, tol);
@@ -1118,6 +1155,13 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
             };
             let head = uv[0];
             let head_xyz = xyz[0];
+            // A chain whose ends already meet in xyz is a closed loop; joining
+            // another closed loop to it at a junction that does not actually
+            // meet (gap > tol) merges two distinct seam curves whose seed
+            // endpoints merely lie within joining threshold (e.g. coaxial
+            // circles 0.17 mm apart at the same angle), folding both into one
+            // chain and leaving the strip between them in the wrong region.
+            let chain_closed_xyz = head_xyz.distance(tail_xyz) <= tol.len;
             let chain_head_step_uv = local_step_uv(&uv, true);
             let chain_head_step_xyz = if xyz.len() >= 2 {
                 xyz[0].distance(xyz[1])
@@ -1142,16 +1186,22 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
                 } else {
                     0.0
                 };
-                if let Some(score) = join_score(
-                    tail,
-                    tail_xyz,
-                    tail_step_uv,
-                    tail_step_xyz,
-                    candidate[0],
-                    candidate_xyz[0],
-                    head_step_uv,
-                    head_step_xyz,
-                ) && best.is_none_or(|(current, _, _)| score < current)
+                let candidate_closed_xyz =
+                    candidate_xyz[0].distance(*candidate_xyz.last().expect("non-empty")) <= tol.len;
+                if !(chain_closed_xyz
+                    && candidate_closed_xyz
+                    && tail_xyz.distance(candidate_xyz[0]) > tol.len)
+                    && let Some(score) = join_score(
+                        tail,
+                        tail_xyz,
+                        tail_step_uv,
+                        tail_step_xyz,
+                        candidate[0],
+                        candidate_xyz[0],
+                        head_step_uv,
+                        head_step_xyz,
+                    )
+                    && best.is_none_or(|(current, _, _)| score < current)
                 {
                     // Same candidate endpoint against the chain head:
                     // a strictly better score there means this segment
@@ -1170,16 +1220,20 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
                         best = Some((score, index, false));
                     }
                 }
-                if let Some(score) = join_score(
-                    tail,
-                    tail_xyz,
-                    tail_step_uv,
-                    tail_step_xyz,
-                    *candidate.last().expect("non-empty"),
-                    *candidate_xyz.last().expect("non-empty"),
-                    tail_step_uv_c,
-                    tail_step_xyz_c,
-                ) && best.is_none_or(|(current, _, _)| score < current)
+                if !(chain_closed_xyz
+                    && candidate_closed_xyz
+                    && tail_xyz.distance(*candidate_xyz.last().expect("non-empty")) > tol.len)
+                    && let Some(score) = join_score(
+                        tail,
+                        tail_xyz,
+                        tail_step_uv,
+                        tail_step_xyz,
+                        *candidate.last().expect("non-empty"),
+                        *candidate_xyz.last().expect("non-empty"),
+                        tail_step_uv_c,
+                        tail_step_xyz_c,
+                    )
+                    && best.is_none_or(|(current, _, _)| score < current)
                 {
                     let opposite = join_score(
                         head,
@@ -1234,6 +1288,7 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
         loop {
             let head = uv[0];
             let head_xyz = xyz[0];
+            let chain_closed_xyz = head_xyz.distance(*xyz.last().expect("non-empty")) <= tol.len;
             let head_step_uv = local_step_uv(&uv, true);
             let head_step_xyz = if xyz.len() >= 2 {
                 xyz[0].distance(xyz[1])
@@ -1252,16 +1307,22 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
                 } else {
                     0.0
                 };
-                if let Some(score) = join_score(
-                    head,
-                    head_xyz,
-                    head_step_uv,
-                    head_step_xyz,
-                    *candidate.last().expect("non-empty"),
-                    *candidate_xyz.last().expect("non-empty"),
-                    tail_step_uv_c,
-                    tail_step_xyz_c,
-                ) && best.is_none_or(|(current, _, _)| score < current)
+                let candidate_closed_xyz =
+                    candidate_xyz[0].distance(*candidate_xyz.last().expect("non-empty")) <= tol.len;
+                if !(chain_closed_xyz
+                    && candidate_closed_xyz
+                    && head_xyz.distance(*candidate_xyz.last().expect("non-empty")) > tol.len)
+                    && let Some(score) = join_score(
+                        head,
+                        head_xyz,
+                        head_step_uv,
+                        head_step_xyz,
+                        *candidate.last().expect("non-empty"),
+                        *candidate_xyz.last().expect("non-empty"),
+                        tail_step_uv_c,
+                        tail_step_xyz_c,
+                    )
+                    && best.is_none_or(|(current, _, _)| score < current)
                 {
                     best = Some((score, index, true));
                 }
@@ -1271,16 +1332,20 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
                 } else {
                     0.0
                 };
-                if let Some(score) = join_score(
-                    head,
-                    head_xyz,
-                    head_step_uv,
-                    head_step_xyz,
-                    candidate[0],
-                    candidate_xyz[0],
-                    head_step_uv_c,
-                    head_step_xyz_c,
-                ) && best.is_none_or(|(current, _, _)| score < current)
+                if !(chain_closed_xyz
+                    && candidate_closed_xyz
+                    && head_xyz.distance(candidate_xyz[0]) > tol.len)
+                    && let Some(score) = join_score(
+                        head,
+                        head_xyz,
+                        head_step_uv,
+                        head_step_xyz,
+                        candidate[0],
+                        candidate_xyz[0],
+                        head_step_uv_c,
+                        head_step_xyz_c,
+                    )
+                    && best.is_none_or(|(current, _, _)| score < current)
                 {
                     best = Some((score, index, false));
                 }
