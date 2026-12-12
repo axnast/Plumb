@@ -12,9 +12,13 @@ pub mod bsp;
 pub mod bvh;
 pub mod chamfer;
 pub mod features;
+pub mod fillet;
+pub mod revolve;
 
 pub use boolean::{BooleanError, intersect_solids};
 pub use bsp::{BooleanOp, boolean_solids};
 pub use bvh::Bvh;
 pub use chamfer::{ChamferError, chamfer_edge};
 pub use features::{FeatureError, extrude_wire};
+pub use fillet::{FilletError, fillet_edge};
+pub use revolve::{RevolveError, revolve_wire};
