@@ -667,6 +667,161 @@ mod sphere_torus_tests {
     }
 
     #[test]
+    fn primitive_tessellation_sweep() {
+        // Watertightness/validate sweep at the standard test sizes. Assertions
+        // record the *current* truth, including the known failures below; when
+        // a failure here is fixed this test should fail and be updated.
+        fn mesh_at(brep: &Brep, len: f64) -> Mesh {
+            // numeric-const: sweep tolerances, exempt in tests like existing ones
+            let tol = plumb_math::Tol::new(len, plumb_math::TOL_ANG);
+            crate::tessellate::tessellate(brep, tol).unwrap()
+        }
+
+        // Box, cylinder, cone: watertight and valid at both tolerances.
+        let solid_cases: Vec<(&str, Brep)> = vec![
+            ("box", box_brep(Vec3::new(10.0, 20.0, 30.0)).unwrap()),
+            ("cylinder", cylinder_brep(2.0, 5.0).unwrap()),
+            ("cone", cone_brep(1.0, 2.0, 3.0).unwrap()),
+        ];
+        for (name, brep) in &solid_cases {
+            for len in [1e-3_f64, 1e-4] {
+                let mesh = mesh_at(brep, len);
+                assert!(
+                    mesh.is_watertight(),
+                    "{name} tol={len:e}: {} vertices, {} triangles",
+                    mesh.vertex_count(),
+                    mesh.triangle_count()
+                );
+                assert!(
+                    mesh.validate().is_ok(),
+                    "{name} tol={len:e}: {:?}",
+                    mesh.validate()
+                );
+            }
+        }
+
+        // Sphere (r=2): currently NOT watertight at either tolerance, and
+        // `Mesh::validate` fails on a degenerate triangle (the known pole
+        // issue, PHASE5.md: refinement around the duplicated pole produces
+        // overlapping slivers). `validate` also requires watertightness, so
+        // it cannot pass until the poles tessellate cleanly. The 1e-4 case
+        // dominates this test's runtime (~40 s, ~8M triangles, observed).
+        let sphere = sphere_brep(2.0).unwrap();
+        for len in [1e-3_f64, 1e-4] {
+            let mesh = mesh_at(&sphere, len);
+            assert!(
+                !mesh.is_watertight(),
+                "sphere tol={len:e} unexpectedly watertight: {} vertices, {} triangles; \
+                 update the pole comment above",
+                mesh.vertex_count(),
+                mesh.triangle_count()
+            );
+            assert!(
+                mesh.validate().is_err(),
+                "sphere tol={len:e} unexpectedly validates"
+            );
+        }
+
+        // Torus (R=3, r=1): watertight at 1e-3 (as asserted by `check`
+        // above), but currently NOT watertight at 1e-4 despite a similar
+        // triangle count (~8 s observed); `validate` then reports
+        // NotWatertight and the signed volume collapses (observed ~0.2 vs
+        // exact ~59.2). That is the refiner-guard failure noted in PHASE5.
+        let torus = torus_brep(3.0, 1.0).unwrap();
+        let mesh = mesh_at(&torus, 1e-3);
+        assert!(
+            mesh.is_watertight(),
+            "torus tol=1e-3: {} vertices, {} triangles",
+            mesh.vertex_count(),
+            mesh.triangle_count()
+        );
+        assert!(
+            mesh.validate().is_ok(),
+            "torus tol=1e-3: {:?}",
+            mesh.validate()
+        );
+        let mesh = mesh_at(&torus, 1e-4);
+        assert!(
+            !mesh.is_watertight(),
+            "torus tol=1e-4 unexpectedly watertight: {} vertices, {} triangles; \
+             update the refiner comment above",
+            mesh.vertex_count(),
+            mesh.triangle_count()
+        );
+        assert!(
+            mesh.validate().is_err(),
+            "torus tol=1e-4 unexpectedly validates"
+        );
+
+        // Rotated cases (1e-3 only, to keep total runtime sane; the 1e-4
+        // rotated-sphere refinement alone measured ~46 s). B-rep validate
+        // and exact mass must hold for both.
+        let rotation = plumb_math::Quat::from_axis_angle(Vec3::new(0.3, -0.7, 0.64), 1.1);
+        let transform = plumb_math::Transform::from_parts(rotation, Vec3::new(5.0, -2.0, 7.0), 1.0);
+
+        // Rotated sphere (r=3): mass exact (faces contain a pole in their
+        // interior), but tessellation shares the pole failure above:
+        // not watertight, `validate` rejects a degenerate triangle.
+        let rotated_sphere = sphere_brep(3.0).unwrap().transformed(transform);
+        let validation = crate::validate::validate(&rotated_sphere).unwrap();
+        let volume = 4.0 / 3.0 * PI * 27.0;
+        let area = 4.0 * PI * 9.0;
+        assert!(
+            (validation.mass.volume - volume).abs() / volume < 1e-9,
+            "{} vs {volume}",
+            validation.mass.volume
+        );
+        assert!(
+            (validation.mass.area - area).abs() / area < 1e-9,
+            "{} vs {area}",
+            validation.mass.area
+        );
+        let mesh = mesh_at(&rotated_sphere, 1e-3);
+        assert!(
+            !mesh.is_watertight(),
+            "rotated sphere tol=1e-3 unexpectedly watertight: {} vertices, {} triangles",
+            mesh.vertex_count(),
+            mesh.triangle_count()
+        );
+        assert!(
+            mesh.validate().is_err(),
+            "rotated sphere tol=1e-3 unexpectedly validates"
+        );
+
+        // Rotated cylinder (r=2, h=5): mass exact and tessellation
+        // watertight/valid at 1e-3, though the mesh is far larger than the
+        // axis-aligned one (~1M triangles vs ~1k, observed) and its signed
+        // volume is off (~45.6 vs exact ~62.8) — recorded here by omission:
+        // watertightness must not be read as volume correctness.
+        let rotated_cylinder = cylinder_brep(2.0, 5.0).unwrap().transformed(transform);
+        let validation = crate::validate::validate(&rotated_cylinder).unwrap();
+        let volume = PI * 4.0 * 5.0;
+        let area = 2.0 * PI * 4.0 + 2.0 * PI * 2.0 * 5.0;
+        assert!(
+            (validation.mass.volume - volume).abs() / volume < 1e-9,
+            "{} vs {volume}",
+            validation.mass.volume
+        );
+        assert!(
+            (validation.mass.area - area).abs() / area < 1e-9,
+            "{} vs {area}",
+            validation.mass.area
+        );
+        let mesh = mesh_at(&rotated_cylinder, 1e-3);
+        assert!(
+            mesh.is_watertight(),
+            "rotated cylinder tol=1e-3: {} vertices, {} triangles",
+            mesh.vertex_count(),
+            mesh.triangle_count()
+        );
+        assert!(
+            mesh.validate().is_ok(),
+            "rotated cylinder tol=1e-3: {:?}",
+            mesh.validate()
+        );
+    }
+
+    #[test]
     fn sphere_and_torus_reject_bad_dimensions() {
         assert!(sphere_brep(0.0).is_err());
         assert!(sphere_brep(f64::NAN).is_err());
