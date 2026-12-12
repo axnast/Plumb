@@ -1,9 +1,20 @@
 //! Plumb sketch: 2D entities, constraints, the LM solver and the feature tree.
 //!
-//! At `v0.0.1` only the entity model exists. Phase 7 adds constraints, DOF
-//! analysis and regeneration.
+//! Phase 7 (this slice) adds the entity parameterisation, the constraint
+//! model and residuals ([`constraints`]), and the Levenberg-Marquardt
+//! solver with Jacobian-rank DOF analysis ([`solver`]). Angle constraints
+//! and sketch regeneration are still to come.
 
 #![forbid(unsafe_code)]
+
+pub mod constraints;
+pub mod solver;
+
+pub use constraints::{Constraint, PointRef};
+pub use solver::{
+    SolveError, SolveReport, SolverOptions, degrees_of_freedom, degrees_of_freedom_result, solve,
+    solve_with_options,
+};
 
 use plumb_math::Vec2;
 
