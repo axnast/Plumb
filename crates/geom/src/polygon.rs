@@ -77,11 +77,18 @@ pub fn split_polygon(polygon: &[Vec2], curve: &[Vec2]) -> Option<(Vec<Vec2>, Vec
     }
 
     // Piece on the other side: exit → polygon walk → entry → forward curve.
+    // When entry and exit lie on the same polygon edge (a curve that leaves
+    // and re-enters through one edge, enclosing a sliver against it), the
+    // first piece is that sliver and this piece must walk the long way
+    // around the whole polygon back to the entry edge.
     let mut second = vec![exit];
     let mut index = exit_edge;
-    while index != entry_edge {
+    loop {
         index = (index + 1) % n;
         second.push(polygon[index]);
+        if index == entry_edge && second.len() > 1 {
+            break;
+        }
     }
     second.push(entry);
     for &point in &interior {
@@ -90,6 +97,27 @@ pub fn split_polygon(polygon: &[Vec2], curve: &[Vec2]) -> Option<(Vec<Vec2>, Vec
 
     if first.len() < 3 || second.len() < 3 {
         return None;
+    }
+    // Both pieces must keep the input polygon's orientation. The
+    // same-edge sliver piece above is traversed entry→exit along the
+    // edge and back along the curve, which is clockwise when the curve
+    // runs against the polygon's edge direction; downstream, a flipped
+    // piece reverses every shared edge's sense at stitch.
+    let signed_area = |piece: &[Vec2]| -> f64 {
+        piece
+            .iter()
+            .enumerate()
+            .map(|(i, p)| p.cross(piece[(i + 1) % piece.len()]))
+            .sum()
+    };
+    let sign = signed_area(polygon);
+    if sign != 0.0 {
+        if signed_area(&first) * sign < 0.0 {
+            first.reverse();
+        }
+        if signed_area(&second) * sign < 0.0 {
+            second.reverse();
+        }
     }
     Some((first, second))
 }

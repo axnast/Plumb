@@ -1066,7 +1066,10 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
                       b_step_uv: f64,
                       b_step_xyz: f64|
      -> Option<f64> {
-        let duv = a_uv.distance(b_uv);
+        // Period-aware: seam pieces are aligned to the loop frame
+        // independently, so copies meeting at a join can differ by a whole
+        // period in uv while being the same surface point.
+        let duv = plumb_geom::wrap_delta(a_uv - b_uv, face.surface.periods()).length();
         let dxyz = a_xyz.distance(b_xyz);
         // Steps are measured on densified seams (half the trace step), so
         // the join allowance is 4x here to keep the trace-step allowance.
@@ -1304,12 +1307,23 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
             xyz = new_xyz;
             used[index] = true;
         }
+        // Make the joined chain continuous in uv: each seam piece was
+        // aligned to the loop frame independently, so at a join (or at an
+        // absorbed loop point) consecutive copies can differ by a whole
+        // period. Left as is, that manufactures a spurious segment across
+        // the uv rectangle (from u=0 to u=2pi at constant v), which the
+        // split below treats as a real chord and produces pinched,
+        // duplicated pieces. Shift whole periods only, so (uv, xyz)
+        // pairing is preserved.
+        let periods = face.surface.periods();
+        for index in 1..uv.len() {
+            uv[index] = uv[index - 1] + plumb_geom::wrap_delta(uv[index] - uv[index - 1], periods);
+        }
         // A chain whose ends lie on the face boundary is a chord, even when the
         // two ends are the same 3D point (the two sides of a periodic seam).
         // Otherwise it closes on itself when its ends meet within a marching
         // step.
         let band = tol.len * 10_000.0;
-        let periods = face.surface.periods();
         let first_boundary = distance_to_loop_periodic(uv[0], &face.loop_uv, periods) <= band;
         let last_boundary =
             distance_to_loop_periodic(*uv.last().expect("non-empty"), &face.loop_uv, periods)
@@ -1345,8 +1359,17 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
             }
             hi - lo >= period * 0.999
         };
+        // Ends that coincide in the continuous uv frame and in xyz close
+        // on themselves even when the meeting point lies on the seam line
+        // (which `distance_to_loop_periodic` reports as boundary, since the
+        // loop rectangle's seam edges are part of the loop): a small loop
+        // straddling the seam is a closed loop, not a chord. A genuine
+        // chord has distinct endpoints (gap_xyz large), and a seam circle
+        // has gap_uv of a full period, so both stay chords.
+        let ends_coincide =
+            gap_uv <= step_uv.max(tol.len) * 2.0 && gap_xyz <= step_xyz.max(tol.len) * 2.0;
         let closed = uv.len() > 2
-            && !(first_boundary && last_boundary)
+            && (!(first_boundary && last_boundary) || ends_coincide)
             && !wraps_period(0, periods.0)
             && !wraps_period(1, periods.1)
             && (gap_uv <= step_uv.max(tol.len) * 4.0 || gap_xyz <= step_xyz.max(tol.len) * 4.0);
@@ -1536,6 +1559,128 @@ fn keep(op: BooleanOp, from_first: bool, location: PointLocation) -> Option<bool
     }
 }
 
+/// Split a continuous-uv chain into sub-chains inside the loop frame
+/// (dim 0 period only): wherever the chain crosses the frame edge in u,
+/// cut it there and continue in the neighbouring period copy, so every
+/// sub-chain lies in the loop rectangle. Splitting the rectangle by a
+/// chain that exits through one seam edge and re-enters through the
+/// opposite edge mixes the patches on either side of the seam into single
+/// fragments; splitting by the in-frame sub-chains instead yields those
+/// patches as separate fragments, paired across the seam at stitch.
+/// Crossing points are exact lerps of the chain's own points.
+fn subchains_in_frame(
+    uv: &[Vec2],
+    xyz: &[Vec3],
+    loop_uv: &[Vec2],
+    periods: (Option<f64>, Option<f64>),
+) -> Vec<(Vec<Vec2>, Vec<Vec3>)> {
+    let Some(period) = periods.0 else {
+        return vec![(uv.to_vec(), xyz.to_vec())];
+    };
+    if uv.len() < 2 || xyz.len() != uv.len() {
+        return vec![(uv.to_vec(), xyz.to_vec())];
+    }
+    let frame_min = loop_uv.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let frame_max = loop_uv
+        .iter()
+        .map(|p| p.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    if frame_max - frame_min < period * 0.5 {
+        return vec![(uv.to_vec(), xyz.to_vec())];
+    }
+    // Chains that only excursion a trace-wiggle outside the frame (points
+    // hugging the seam edge, |u| ~ 1e-3) must stay whole: cutting at every
+    // wiggle creates sliver fragments along the seam whose edges deviate
+    // from the seam chord by more than the junction tolerance. Only
+    // significant excursions (the chain genuinely wraps to the other side
+    // of the seam) are cut. Best constant period shift first.
+    {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in uv {
+            lo = lo.min(p.x);
+            hi = hi.max(p.x);
+        }
+        let mut best: Option<(f64, f64)> = None; // (excursion, shift)
+        let centre = (lo + hi) * 0.5;
+        let base_k = ((frame_min + frame_max) * 0.5 - centre) / period;
+        for dk in -1..=1 {
+            let shift = (base_k.round() + dk as f64) * period;
+            let exc = (frame_min - (lo + shift))
+                .max((hi + shift) - frame_max)
+                .max(0.0);
+            if best.is_none_or(|(b, _)| exc < b) {
+                best = Some((exc, shift));
+            }
+        }
+        if let Some((exc, shift)) = best {
+            if exc < 0.05 {
+                return vec![(
+                    uv.iter().map(|p| Vec2::new(p.x + shift, p.y)).collect(),
+                    xyz.to_vec(),
+                )];
+            }
+        }
+    }
+    let mut shift = 0.0_f64;
+    while uv[0].x + shift < frame_min {
+        shift += period;
+    }
+    while uv[0].x + shift > frame_max {
+        shift -= period;
+    }
+    let mut subs: Vec<(Vec<Vec2>, Vec<Vec3>)> = Vec::new();
+    let mut cur_uv: Vec<Vec2> = vec![Vec2::new(uv[0].x + shift, uv[0].y)];
+    let mut cur_xyz: Vec<Vec3> = vec![xyz[0]];
+    for i in 1..uv.len() {
+        let qx = uv[i].x + shift;
+        let inside = qx >= frame_min && qx <= frame_max;
+        if inside {
+            cur_uv.push(Vec2::new(qx, uv[i].y));
+            cur_xyz.push(xyz[i]);
+            continue;
+        }
+        // Segment from the last in-frame point crosses a frame edge.
+        let prev = *cur_uv.last().expect("non-empty");
+        let prev_xyz = *cur_xyz.last().expect("non-empty");
+        let boundary = if qx > frame_max { frame_max } else { frame_min };
+        let dx = qx - prev.x;
+        if dx == 0.0
+            || (prev.x < frame_min && qx < frame_min)
+            || (prev.x > frame_max && qx > frame_max)
+        {
+            // Already outside on the same side (should not happen for
+            // marching-step segments): keep the point as-is.
+            cur_uv.push(Vec2::new(qx, uv[i].y));
+            cur_xyz.push(xyz[i]);
+            continue;
+        }
+        let t = ((boundary - prev.x) / dx).clamp(0.0, 1.0);
+        let cross_uv = Vec2::new(boundary, prev.y + (uv[i].y - prev.y) * t);
+        let cross_xyz = prev_xyz.lerp(xyz[i], t);
+        cur_uv.push(cross_uv);
+        cur_xyz.push(cross_xyz);
+        subs.push((std::mem::take(&mut cur_uv), std::mem::take(&mut cur_xyz)));
+        shift += if qx > frame_max { -period } else { period };
+        let opposite = if qx > frame_max {
+            cross_uv.x - period
+        } else {
+            cross_uv.x + period
+        };
+        cur_uv.push(Vec2::new(opposite, cross_uv.y));
+        cur_xyz.push(cross_xyz);
+        cur_uv.push(Vec2::new(uv[i].x + shift, uv[i].y));
+        cur_xyz.push(xyz[i]);
+    }
+    if cur_uv.len() >= 2 {
+        subs.push((cur_uv, cur_xyz));
+    }
+    if subs.is_empty() {
+        vec![(uv.to_vec(), xyz.to_vec())]
+    } else {
+        subs
+    }
+}
+
 /// Run the boolean through the face arrangement.
 pub(crate) fn boolean_arrangement(
     a: &Brep,
@@ -1691,31 +1836,65 @@ pub(crate) fn boolean_arrangement(
                 regions.push(complement);
             }
         } else {
-            let mut pieces_uv = vec![face.loop_uv.clone()];
+            // Split by in-frame sub-chains (see subchains_in_frame): a
+            // continuous chain crossing the seam line would otherwise mix
+            // the patches on either side of the seam into one fragment.
+            // Full-period closed chains keep the recut-to-chord treatment.
+            let periods = face.surface.periods();
+            let band = tol.len * 10_000.0;
+            let mut arcs: Vec<Vec<Vec2>> = Vec::new();
+            let mut known_arcs: Vec<(Vec<Vec2>, Vec<Vec3>)> = Vec::new();
             for chain in &chains {
                 if chain.uv.len() < 2 {
                     continue;
                 }
-                if chain.uv[0].distance(*chain.uv.last().expect("non-empty")) <= tol.len {
+                let subs = subchains_in_frame(&chain.uv, &chain.xyz, &face.loop_uv, periods);
+                for sub in &subs {
+                    known_arcs.push(sub.clone());
+                }
+                let span_x = chain
+                    .uv
+                    .iter()
+                    .map(|p| p.x)
+                    .fold(f64::NEG_INFINITY, f64::max)
+                    - chain.uv.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+                let span_y = chain
+                    .uv
+                    .iter()
+                    .map(|p| p.y)
+                    .fold(f64::NEG_INFINITY, f64::max)
+                    - chain.uv.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+                let full_period = (periods.0.is_some_and(|p| span_x >= p * 0.999))
+                    || (periods.1.is_some_and(|p| span_y >= p * 0.999));
+                if full_period {
+                    arcs.push(recut_to_loop(&chain.uv, &face.loop_uv, periods));
+                } else {
+                    for (sub_uv, _) in subs {
+                        arcs.push(sub_uv);
+                    }
+                }
+            }
+            let mut pieces_uv = vec![face.loop_uv.clone()];
+            for arc_uv in &arcs {
+                if arc_uv.len() < 2 {
                     continue;
                 }
-                // A chain running along the face boundary does not partition
+                if arc_uv[0].distance(*arc_uv.last().expect("non-empty")) <= tol.len {
+                    continue;
+                }
+                // An arc running along the face boundary does not partition
                 // the interior; splitting by it only creates sliver pieces.
                 // The band is at marching-step scale: a seam that coincides
                 // with a rim deviates from it by the trace step, not by model
                 // tolerance, and its parameter copy may sit a full period away
                 // from the loop's copy.
-                let band = tol.len * 10_000.0;
-                let periods = face.surface.periods();
-                if chain
-                    .uv
+                if arc_uv
                     .iter()
                     .all(|&p| distance_to_loop_periodic(p, &face.loop_uv, periods) <= band)
                 {
                     continue;
                 }
-                let chain_in_loop = recut_to_loop(&chain.uv, &face.loop_uv, face.surface.periods());
-                let extended = extend_to_outside(&chain_in_loop, &face.loop_uv, tol, periods);
+                let extended = extend_to_outside(arc_uv, &face.loop_uv, tol, periods);
                 let mut next = Vec::new();
                 for piece in pieces_uv {
                     match split_polygon(&piece, &extended) {
@@ -1740,8 +1919,8 @@ pub(crate) fn boolean_arrangement(
                         .copied()
                         .zip(face.loop_xyz.iter().copied()),
                 );
-                for chain in &chains {
-                    for (uv, xyz) in chain.uv.iter().zip(&chain.xyz) {
+                for (arc_uv, arc_xyz) in &known_arcs {
+                    for (uv, xyz) in arc_uv.iter().zip(arc_xyz.iter()) {
                         region.known.push((*uv, *xyz));
                     }
                 }

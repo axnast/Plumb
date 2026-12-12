@@ -592,7 +592,28 @@ pub(crate) fn stitch(
         BTreeMap::new();
 
     for (polygon, rings) in polygons.iter().zip(&welded) {
-        let ids = resolve_t_junctions(&rings[0], &all_ids, &welder.points, junction_tol(tol));
+        // Vertices of this polygon's other rings must not be T-inserted into
+        // this ring: a hole vertex lying on the outer ring (seam crossing)
+        // would pinch the face and break the shell Euler characteristic.
+        // T-junctions are for vertices of *neighbouring* faces.
+        let exclude_for = |ring_index: usize| -> Vec<u32> {
+            let mut v: Vec<u32> = rings
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != ring_index)
+                .flat_map(|(_, r)| r.iter().copied())
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let ids = resolve_t_junctions(
+            &rings[0],
+            &all_ids,
+            &welder.points,
+            junction_tol(tol),
+            &exclude_for(0),
+        );
         if ids.len() < 3 {
             continue;
         }
@@ -635,8 +656,14 @@ pub(crate) fn stitch(
         };
         let mut loops = Vec::with_capacity(rings.len());
         let mut all_edges = Vec::new();
-        for ring in rings {
-            let ring_ids = resolve_t_junctions(ring, &all_ids, &welder.points, junction_tol(tol));
+        for (ring_index, ring) in rings.iter().enumerate() {
+            let ring_ids = resolve_t_junctions(
+                ring,
+                &all_ids,
+                &welder.points,
+                junction_tol(tol),
+                &exclude_for(ring_index),
+            );
             if ring_ids.len() < 3 && loops.is_empty() {
                 // Degenerate outer ring: skip the whole piece.
                 loops.clear();
@@ -704,7 +731,9 @@ pub(crate) fn stitch(
         builder.add_shell(&component, true);
     }
     let brep = builder.finish().map_err(|_| BooleanError::DegenerateEdge)?;
-    validate(&brep).map_err(BooleanError::InvalidResult)?;
+    if let Err(e) = validate(&brep) {
+        return Err(BooleanError::InvalidResult(e));
+    }
     Ok(brep)
 }
 
@@ -731,7 +760,7 @@ fn ring_uses(
             None => {
                 let p0 = points[key.0 as usize];
                 let p1 = points[key.1 as usize];
-                let line = Line::new(p0, p1 - p0).ok_or(BooleanError::DegenerateEdge)?;
+                let line = Line::new(p0, p1 - p0).ok_or_else(|| BooleanError::DegenerateEdge)?;
                 let curve = builder.add_curve(plumb_topo::CurveGeom::Line(line));
                 let v0 = *vertex_map
                     .entry(key.0)
@@ -761,7 +790,50 @@ fn junction_tol(tol: Tol) -> f64 {
 }
 
 /// Insert any welded vertex that lies strictly inside an edge, in order.
-fn resolve_t_junctions(ids: &[u32], all_ids: &[u32], points: &[Vec3], tol: f64) -> Vec<u32> {
+/// Vertices in `exclude` (another ring of the same face) are not inserted.
+///
+/// Iterates to a fixed point: at a junction where this ring spans a gap
+/// between two traces with one long chord, only the trace points near the
+/// chord's ends lie within tolerance of it on the first pass (the chord
+/// cuts the corner at the junction). Once those are inserted, the
+/// remaining trace points lie on the subdivided sub-chords, within
+/// tolerance of them, so a second pass pairs the edges. Later passes only
+/// insert vertices not already in the ring, so iteration terminates.
+fn resolve_t_junctions(
+    ids: &[u32],
+    all_ids: &[u32],
+    points: &[Vec3],
+    tol: f64,
+    exclude: &[u32],
+) -> Vec<u32> {
+    let mut current = ids.to_vec();
+    let mut first = true;
+    loop {
+        let pass_exclude: Vec<u32> = if first {
+            exclude.to_vec()
+        } else {
+            let mut v = exclude.to_vec();
+            v.extend(current.iter().copied());
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let next = resolve_t_junctions_once(&current, all_ids, points, tol, &pass_exclude);
+        first = false;
+        if next.len() == current.len() {
+            return next;
+        }
+        current = next;
+    }
+}
+
+fn resolve_t_junctions_once(
+    ids: &[u32],
+    all_ids: &[u32],
+    points: &[Vec3],
+    tol: f64,
+    exclude: &[u32],
+) -> Vec<u32> {
     // For large welded sets, gather candidates through a spatial grid instead
     // of scanning every point for every edge. Candidates are sorted and
     // deduplicated before use, so hash iteration order cannot leak into the
@@ -846,7 +918,7 @@ fn resolve_t_junctions(ids: &[u32], all_ids: &[u32], points: &[Vec3], tol: f64) 
         };
         let mut interior: Vec<(f64, u32)> = Vec::new();
         for &candidate in candidate_ref {
-            if candidate == from || candidate == to {
+            if candidate == from || candidate == to || exclude.binary_search(&candidate).is_ok() {
                 continue;
             }
             let point = points[candidate as usize];
