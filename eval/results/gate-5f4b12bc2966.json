@@ -1,0 +1,13 @@
+{
+ "rel_tol": 1e-06,
+ "stride": 10,
+ "c2": {
+  "total": 210,
+  "counts": {
+   "pass": 210
+  },
+  "must_reject_rejected": 10,
+  "must_reject_total": 10,
+  "failures": []
+ }
+}

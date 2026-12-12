@@ -1,0 +1,23 @@
+{
+ "rel_tol": 1e-06,
+ "stride": 10,
+ "c2": {
+  "total": 210,
+  "counts": {
+   "pass": 209,
+   "plumb-error": 1
+  },
+  "must_reject_rejected": 10,
+  "must_reject_total": 10,
+  "failures": [
+   {
+    "id": "C2/coaxial-01",
+    "status": "error",
+    "volume": null,
+    "error": "degenerate edge during stitching",
+    "verdict": "plumb-error",
+    "reference": 502.6548245743669
+   }
+  ]
+ }
+}
