@@ -126,6 +126,95 @@ struct BoundarySample {
     weight: f64,
 }
 
+/// Connected components of faces (sharing an edge), with a reference point
+/// per component: the centre of its vertices' bounding box.
+///
+/// Volume is integrated about each component's own reference point. For an
+/// exact closed shell the result is origin-independent, but an arrangement
+/// result's faces meet along chords of the true intersection curves, so the
+/// patches do not quite close: the volume error then carries a term
+/// proportional to the reference point's distance from the shell (a chord
+/// area deficit on a far-away cap is amplified by that distance, which is
+/// ruinous for a thin slice far from the global origin). Integrating about
+/// the shell's own centre removes the amplification.
+fn shell_origins(brep: &Brep) -> (Vec<usize>, Vec<Vec3>) {
+    let face_count = brep.faces.len();
+    let mut parent: Vec<usize> = (0..face_count).collect();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut edge_owner: Vec<Option<usize>> = vec![None; brep.edges.len()];
+    let mut bounds: Vec<(Vec3, Vec3)> =
+        vec![(Vec3::splat(f64::INFINITY), Vec3::splat(f64::NEG_INFINITY)); face_count];
+    for (face_index, face) in brep.faces.iter().enumerate() {
+        for &loop_id in &face.loops {
+            let Some(loop_) = brep.loop_(loop_id) else {
+                continue;
+            };
+            for &coedge_id in &loop_.coedges {
+                let Some(coedge) = brep.coedge(coedge_id) else {
+                    continue;
+                };
+                let edge_index = coedge.edge.index();
+                if let Some(edge) = brep.edge(coedge.edge) {
+                    for &vertex in &[edge.v0, edge.v1] {
+                        if let Some(point) = brep.vertex(vertex).map(|v| v.point) {
+                            let (lo, hi) = &mut bounds[face_index];
+                            *lo = lo.min(point);
+                            *hi = hi.max(point);
+                        }
+                    }
+                }
+                match edge_owner.get_mut(edge_index) {
+                    Some(slot @ None) => *slot = Some(face_index),
+                    Some(Some(other)) => {
+                        let (a, b) = (find(&mut parent, face_index), find(&mut parent, *other));
+                        if a != b {
+                            parent[a] = b;
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    // Compact component ids and per-component bounding-box centres.
+    let mut comp_id: Vec<usize> = vec![usize::MAX; face_count];
+    let mut comp_bounds: Vec<(Vec3, Vec3)> = Vec::new();
+    let mut roots: Vec<usize> = Vec::new();
+    for face_index in 0..face_count {
+        let root = find(&mut parent, face_index);
+        let slot = match roots.iter().position(|&r| r == root) {
+            Some(slot) => slot,
+            None => {
+                roots.push(root);
+                comp_bounds.push((Vec3::splat(f64::INFINITY), Vec3::splat(f64::NEG_INFINITY)));
+                roots.len() - 1
+            }
+        };
+        comp_id[face_index] = slot;
+        let (lo, hi) = bounds[face_index];
+        let (clo, chi) = &mut comp_bounds[slot];
+        *clo = clo.min(lo);
+        *chi = chi.max(hi);
+    }
+    let origins: Vec<Vec3> = comp_bounds
+        .iter()
+        .map(|&(lo, hi)| {
+            if lo.x.is_finite() {
+                (lo + hi) * 0.5
+            } else {
+                Vec3::ZERO
+            }
+        })
+        .collect();
+    (comp_id, origins)
+}
+
 /// Mass properties of a closed, outward-oriented solid.
 ///
 /// # Errors
@@ -133,9 +222,10 @@ struct BoundarySample {
 /// Returns [`MassError`] for dangling references or open loops. Faces with
 /// holes are integrated loop by loop, holes subtracting.
 pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
-    let mut volume = 0.0;
+    let (face_comp, comp_origins) = shell_origins(brep);
+    let mut comp_volume = vec![0.0; comp_origins.len()];
+    let mut comp_moment = vec![Vec3::ZERO; comp_origins.len()];
     let mut area = 0.0;
-    let mut moment = Vec3::ZERO;
 
     for (face_index, face) in brep.faces.iter().enumerate() {
         if face.loops.is_empty() {
@@ -171,9 +261,10 @@ pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
                 let v = sample.uv.y;
                 let measure = sample.dv_dt * sample.weight;
 
+                let origin = comp_origins[face_comp[face_index]];
                 let h_volume: f64 = integrate(u0, sample.uv.x, |s| {
                     let uv = Vec2::new(s, v);
-                    let p = surface.eval(uv);
+                    let p = surface.eval(uv) - origin;
                     let (ru, rv) = surface.d1(uv);
                     sign * p.dot(ru.cross(rv))
                 });
@@ -187,19 +278,28 @@ pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
 
                 let h_moment: Vec3 = integrate(u0, sample.uv.x, |s| {
                     let uv = Vec2::new(s, v);
-                    let p = surface.eval(uv);
+                    let p = surface.eval(uv) - origin;
                     let (ru, rv) = surface.d1(uv);
                     p * (sign * p.dot(ru.cross(rv)))
                 });
                 face_moment += h_moment * (measure * 0.5);
             }
-            volume += loop_sign * orientation * face_volume;
-            moment += face_moment * (loop_sign * orientation);
+            let comp = face_comp[face_index];
+            comp_volume[comp] += loop_sign * orientation * face_volume;
+            comp_moment[comp] += face_moment * (loop_sign * orientation);
             // The area is a region property: independent of the loop's orientation.
             area += loop_sign * face_area.abs();
         }
     }
 
+    // Shift each component's moment back to the global origin:
+    // ∫ p dV = ∫ (p - origin) dV + origin * V.
+    let mut volume = 0.0;
+    let mut moment = Vec3::ZERO;
+    for comp in 0..comp_origins.len() {
+        volume += comp_volume[comp];
+        moment += comp_moment[comp] + comp_origins[comp] * comp_volume[comp];
+    }
     let centroid = if volume != 0.0 {
         moment / volume
     } else {

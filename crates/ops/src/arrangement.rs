@@ -711,6 +711,38 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                     let (mut xyz, mut ua, mut ub) = (xyz, ua, ub);
                     absorb_loop_points(&mut xyz, &mut ua, &mut ub, a, true, tol);
                     absorb_loop_points(&mut xyz, &mut ua, &mut ub, b, false, tol);
+                    // Densify: insert the exact-surface midpoint of every
+                    // segment (one level halves the chord angle, quartering
+                    // the polygon area deficit) without re-tracing.
+                    {
+                        let mut nxyz = Vec::with_capacity(xyz.len() * 2);
+                        let mut nua = Vec::with_capacity(ua.len() * 2);
+                        let mut nub = Vec::with_capacity(ub.len() * 2);
+                        for i in 0..xyz.len() {
+                            nxyz.push(xyz[i]);
+                            nua.push(ua[i]);
+                            nub.push(ub[i]);
+                            if i + 1 >= xyz.len() {
+                                break;
+                            }
+                            let mid_a = (ua[i] + ua[i + 1]) * 0.5;
+                            let mut p = a.surface.eval(mid_a);
+                            for _ in 0..3 {
+                                let (uvb, _) = b.surface.closest_point(p);
+                                p = b.surface.eval(uvb);
+                                let (uva, _) = a.surface.closest_point(p);
+                                p = a.surface.eval(uva);
+                            }
+                            let (ca, _) = a.surface.closest_point(p);
+                            let (cb, _) = b.surface.closest_point(p);
+                            nxyz.push(p);
+                            nua.push(ua[i] + wrap_delta(ca - ua[i], periods_a));
+                            nub.push(ub[i] + wrap_delta(cb - ub[i], periods_b));
+                        }
+                        xyz = nxyz;
+                        ua = nua;
+                        ub = nub;
+                    }
                     result.push(Seam {
                         a: a.index,
                         b: b.index,
@@ -1036,8 +1068,10 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
      -> Option<f64> {
         let duv = a_uv.distance(b_uv);
         let dxyz = a_xyz.distance(b_xyz);
-        let uv_ok = duv <= 2.0 * a_step_uv.max(b_step_uv).max(tol.len);
-        let xyz_ok = dxyz <= 2.0 * a_step_xyz.max(b_step_xyz).max(tol.len);
+        // Steps are measured on densified seams (half the trace step), so
+        // the join allowance is 4x here to keep the trace-step allowance.
+        let uv_ok = duv <= 4.0 * a_step_uv.max(b_step_uv).max(tol.len);
+        let xyz_ok = dxyz <= 4.0 * a_step_xyz.max(b_step_xyz).max(tol.len);
         if uv_ok || xyz_ok {
             Some(duv + dxyz)
         } else {
@@ -1315,7 +1349,7 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
             && !(first_boundary && last_boundary)
             && !wraps_period(0, periods.0)
             && !wraps_period(1, periods.1)
-            && (gap_uv <= step_uv.max(tol.len) * 2.0 || gap_xyz <= step_xyz.max(tol.len) * 2.0);
+            && (gap_uv <= step_uv.max(tol.len) * 4.0 || gap_xyz <= step_xyz.max(tol.len) * 4.0);
         chains.push(Chain { uv, xyz, closed });
     }
     chains
