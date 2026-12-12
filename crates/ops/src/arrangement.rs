@@ -119,13 +119,45 @@ fn face_loop(
             let raw = surface
                 .invert(point)
                 .unwrap_or_else(|| surface.closest_point(point).0);
-            let sample = match (previous_raw, uv.last()) {
-                (Some(raw_previous), Some(&uv_previous)) => {
-                    uv_previous + wrap_delta(raw - raw_previous, periods)
+            // At a parameter singularity (a sphere pole, where the
+            // azimuth of the returned parameters is atan2 of two
+            // round-off-sized components -- effectively arbitrary after
+            // a transform) the azimuth carries no information. Keeping
+            // it corrupts the unwrapping: the pole sample lands at a
+            // spurious azimuth, the loop's parameter range balloons
+            // (a sphere octant spanning up to a full period), and the
+            // marching domain plus inside tests for that face then
+            // cover neighbouring faces, producing duplicate seams.
+            // Keep the previous sample's azimuth for a singular sample
+            // and do not let it become the unwrapping reference, so
+            // the next regular sample unwraps from the last reliable
+            // azimuth (the incoming meridian).
+            let singular = surface.param_metric(raw) <= tol.len;
+            let sample = if singular {
+                match uv.last() {
+                    Some(&previous) => Vec2::new(previous.x, raw.y),
+                    None => raw,
                 }
-                _ => raw,
+            } else {
+                match (previous_raw, uv.last()) {
+                    (Some(raw_previous), Some(&uv_previous)) => {
+                        uv_previous + wrap_delta(raw - raw_previous, periods)
+                    }
+                    _ => raw,
+                }
             };
-            previous_raw = Some(raw);
+            if !singular {
+                previous_raw = Some(raw);
+            } else if let Some(raw_previous) = previous_raw {
+                // Synthetic reference for the next sample: the singular
+                // sample's reliable coordinates (its latitude) paired
+                // with the last reliable azimuth. Using the pre-pole
+                // raw wholesale would offset every later sample's
+                // latitude by the pre-pole step; using the singular
+                // raw wholesale would offset its azimuth by the
+                // arbitrary pole azimuth.
+                previous_raw = Some(Vec2::new(raw_previous.x, raw.y));
+            }
             uv.push(sample);
         }
         coedge_id = coedge.next;
@@ -483,7 +515,22 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                 let mut cuts: Vec<f64> = vec![0.0, (n - 1) as f64];
                 // Bbox-prefiltered crossing search: most segment pairs are
                 // disjoint and never reach the exact predicate.
-                let crossings = |uv: &[Vec2], loop_uv: &[Vec2], cuts: &mut Vec<f64>| {
+                //
+                // The search is period-aware, like `inside_shifted` below:
+                // a traced chain may sit a full period away from this
+                // face's loop copy (its `align` anchors on its first point,
+                // but a long chain spans several faces of the other solid),
+                // so a crossing with a loop edge that is a period away in
+                // raw parameter coordinates is still a physical crossing
+                // and must cut the chain. Without the shifted copies such
+                // a crossing is missed, the uncut segment's midpoint then
+                // (correctly) tests outside this face, and the whole
+                // segment -- including the part inside this face -- is
+                // discarded, leaving a dangling seam endpoint.
+                let crossings = |uv: &[Vec2],
+                                 loop_uv: &[Vec2],
+                                 periods: (Option<f64>, Option<f64>),
+                                 cuts: &mut Vec<f64>| {
                     let mut edge_min: Vec<Vec2> = Vec::with_capacity(loop_uv.len());
                     let mut edge_max: Vec<Vec2> = Vec::with_capacity(loop_uv.len());
                     for edge in 0..loop_uv.len() {
@@ -492,30 +539,44 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                         edge_min.push(c.min(d));
                         edge_max.push(c.max(d));
                     }
+                    let xs: Vec<f64> = match periods.0 {
+                        Some(period) => vec![0.0, period, -period],
+                        None => vec![0.0],
+                    };
+                    let ys: Vec<f64> = match periods.1 {
+                        Some(period) => vec![0.0, period, -period],
+                        None => vec![0.0],
+                    };
                     for k in 0..uv.len().saturating_sub(1) {
                         let (p, q) = (uv[k], uv[k + 1]);
-                        let (lo, hi) = (p.min(q), p.max(q));
-                        for edge in 0..loop_uv.len() {
-                            if edge_max[edge].x < lo.x
-                                || edge_min[edge].x > hi.x
-                                || edge_max[edge].y < lo.y
-                                || edge_min[edge].y > hi.y
-                            {
-                                continue;
-                            }
-                            let c = loop_uv[edge];
-                            let d = loop_uv[(edge + 1) % loop_uv.len()];
-                            if let Some((t, _, _)) = segment_intersection(p, q, c, d)
-                                && t > 0.0
-                                && t < 1.0
-                            {
-                                cuts.push(k as f64 + t);
+                        for &dx in &xs {
+                            for &dy in &ys {
+                                let shift = Vec2::new(dx, dy);
+                                let (ps, qs) = (p + shift, q + shift);
+                                let (lo, hi) = (ps.min(qs), ps.max(qs));
+                                for edge in 0..loop_uv.len() {
+                                    if edge_max[edge].x < lo.x
+                                        || edge_min[edge].x > hi.x
+                                        || edge_max[edge].y < lo.y
+                                        || edge_min[edge].y > hi.y
+                                    {
+                                        continue;
+                                    }
+                                    let c = loop_uv[edge];
+                                    let d = loop_uv[(edge + 1) % loop_uv.len()];
+                                    if let Some((t, _, _)) = segment_intersection(ps, qs, c, d)
+                                        && t > 0.0
+                                        && t < 1.0
+                                    {
+                                        cuts.push(k as f64 + t);
+                                    }
+                                }
                             }
                         }
                     }
                 };
-                crossings(&uv_a, &a.loop_uv, &mut cuts);
-                crossings(&uv_b, &b.loop_uv, &mut cuts);
+                crossings(&uv_a, &a.loop_uv, periods_a, &mut cuts);
+                crossings(&uv_b, &b.loop_uv, periods_b, &mut cuts);
                 cuts.sort_by(f64::total_cmp);
                 cuts.dedup_by(|x, y| (*x - *y).abs() < tol.len);
 
@@ -659,6 +720,108 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                     });
                 }
             }
+        }
+    }
+    // Unify seam endpoints that meet at a point on a face loop but were
+    // computed by independent traces (or snapped inconsistently): the
+    // per-segment snap above can send two sides of the same junction to
+    // adjacent loop sample vertices when their loop projections straddle
+    // the midpoint between samples, leaving the loop segment between
+    // those vertices in no retained piece (and the connecting jump edge
+    // in exactly one), which the stitch reports as unpaired edges.
+    // Cluster endpoints within the usual boundary band and replace each
+    // cluster by the loop sample nearest its centroid (falling back to
+    // the centroid off-loop), so every face meeting at the junction
+    // shares one identical point.
+    let band = tol.len * 10_000.0;
+    let mut endpoints: Vec<(usize, usize, Vec3)> = Vec::new();
+    for (seam_index, seam) in result.iter().enumerate() {
+        endpoints.push((seam_index, 0, seam.xyz[0]));
+        let last = seam.xyz.len() - 1;
+        endpoints.push((seam_index, last, seam.xyz[last]));
+    }
+    let mut clusters: Vec<Vec<usize>> = Vec::new();
+    for (endpoint_index, &(_, _, point)) in endpoints.iter().enumerate() {
+        let mut placed = false;
+        for cluster in &mut clusters {
+            if endpoints[cluster[0]].2.distance(point) <= band {
+                cluster.push(endpoint_index);
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            clusters.push(vec![endpoint_index]);
+        }
+    }
+    let reanchor = |old_uv: Vec2,
+                    face: &FaceData,
+                    canonical: Vec3,
+                    periods: (Option<f64>, Option<f64>)|
+     -> Vec2 {
+        // Prefer the loop's own uv copy when the canonical point is a
+        // loop sample of this face (exact copy, pole-safe); otherwise
+        // invert the canonical point and re-anchor by whole periods.
+        let mut best: Option<(f64, Vec2)> = None;
+        for (&loop_point, &loop_uv) in face.loop_xyz.iter().zip(&face.loop_uv) {
+            let distance = loop_point.distance(canonical);
+            if best.is_none_or(|(current, _)| distance < current) {
+                best = Some((distance, loop_uv));
+            }
+        }
+        if let Some((distance, loop_uv)) = best
+            && distance <= tol.len * 10.0
+        {
+            return loop_uv;
+        }
+        let (raw, _) = face.surface.closest_point(canonical);
+        old_uv + wrap_delta(raw - old_uv, periods)
+    };
+    for cluster in &clusters {
+        if cluster.len() < 2 {
+            continue;
+        }
+        let centroid = cluster
+            .iter()
+            .fold(Vec3::ZERO, |sum, &index| sum + endpoints[index].2)
+            / cluster.len() as f64;
+        if cluster
+            .iter()
+            .all(|&index| endpoints[index].2.distance(centroid) <= tol.len)
+        {
+            continue; // already one welded point
+        }
+        // Canonical point: loop sample nearest the centroid among the
+        // loops of the faces involved in this cluster, if one is
+        // within the band; otherwise the centroid itself.
+        let mut canonical = (f64::INFINITY, centroid);
+        for &index in cluster {
+            let seam = &result[endpoints[index].0];
+            for face in [&faces_a[seam.a], &faces_b[seam.b]] {
+                for &loop_point in &face.loop_xyz {
+                    let distance = loop_point.distance(centroid);
+                    if distance < canonical.0 {
+                        canonical = (distance, loop_point);
+                    }
+                }
+            }
+        }
+        let canonical = if canonical.0 <= band {
+            canonical.1
+        } else {
+            centroid
+        };
+        for &index in cluster {
+            let (seam_index, point_index, _) = endpoints[index];
+            let seam = &mut result[seam_index];
+            let (face_a_index, face_b_index) = (seam.a, seam.b);
+            seam.xyz[point_index] = canonical;
+            let face_a = &faces_a[face_a_index];
+            let face_b = &faces_b[face_b_index];
+            let old_a = seam.uv_a[point_index];
+            let old_b = seam.uv_b[point_index];
+            seam.uv_a[point_index] = reanchor(old_a, face_a, canonical, face_a.surface.periods());
+            seam.uv_b[point_index] = reanchor(old_b, face_b, canonical, face_b.surface.periods());
         }
     }
     Ok(result)
@@ -889,13 +1052,29 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
         }
         used[start] = true;
         let (mut uv, mut xyz) = segments[start].clone();
-        // Extend forward.
+        // Extend forward. A candidate endpoint that matches the chain
+        // head with a strictly better score than it matches the tail
+        // is deferred to the backward extension below: when a short
+        // segment's far endpoint lies within joining threshold of the
+        // next segment's junction (a two-step fragment between two
+        // loop crossings), greedy forward extension would otherwise
+        // consume that segment at the wrong end and leave this chain
+        // with a doubled-back spur ending at the fragment's near
+        // endpoint.
         loop {
             let tail = *uv.last().expect("non-empty");
             let tail_xyz = *xyz.last().expect("non-empty");
             let tail_step_uv = local_step_uv(&uv, false);
             let tail_step_xyz = if xyz.len() >= 2 {
                 xyz[xyz.len() - 1].distance(xyz[xyz.len() - 2])
+            } else {
+                0.0
+            };
+            let head = uv[0];
+            let head_xyz = xyz[0];
+            let chain_head_step_uv = local_step_uv(&uv, true);
+            let chain_head_step_xyz = if xyz.len() >= 2 {
+                xyz[0].distance(xyz[1])
             } else {
                 0.0
             };
@@ -910,19 +1089,6 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
                 } else {
                     0.0
                 };
-                if let Some(score) = join_score(
-                    tail,
-                    tail_xyz,
-                    tail_step_uv,
-                    tail_step_xyz,
-                    candidate[0],
-                    candidate_xyz[0],
-                    head_step_uv,
-                    head_step_xyz,
-                ) && best.is_none_or(|(current, _, _)| score < current)
-                {
-                    best = Some((score, index, false));
-                }
                 let tail_step_uv_c = local_step_uv(candidate, false);
                 let tail_step_xyz_c = if candidate_xyz.len() >= 2 {
                     candidate_xyz[candidate_xyz.len() - 1]
@@ -935,13 +1101,53 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
                     tail_xyz,
                     tail_step_uv,
                     tail_step_xyz,
+                    candidate[0],
+                    candidate_xyz[0],
+                    head_step_uv,
+                    head_step_xyz,
+                ) && best.is_none_or(|(current, _, _)| score < current)
+                {
+                    // Same candidate endpoint against the chain head:
+                    // a strictly better score there means this segment
+                    // belongs at the head, not the tail.
+                    let opposite = join_score(
+                        head,
+                        head_xyz,
+                        chain_head_step_uv,
+                        chain_head_step_xyz,
+                        candidate[0],
+                        candidate_xyz[0],
+                        head_step_uv,
+                        head_step_xyz,
+                    );
+                    if opposite.is_none_or(|opposite_score| opposite_score >= score) {
+                        best = Some((score, index, false));
+                    }
+                }
+                if let Some(score) = join_score(
+                    tail,
+                    tail_xyz,
+                    tail_step_uv,
+                    tail_step_xyz,
                     *candidate.last().expect("non-empty"),
                     *candidate_xyz.last().expect("non-empty"),
                     tail_step_uv_c,
                     tail_step_xyz_c,
                 ) && best.is_none_or(|(current, _, _)| score < current)
                 {
-                    best = Some((score, index, true));
+                    let opposite = join_score(
+                        head,
+                        head_xyz,
+                        chain_head_step_uv,
+                        chain_head_step_xyz,
+                        *candidate.last().expect("non-empty"),
+                        *candidate_xyz.last().expect("non-empty"),
+                        tail_step_uv_c,
+                        tail_step_xyz_c,
+                    );
+                    if opposite.is_none_or(|opposite_score| opposite_score >= score) {
+                        best = Some((score, index, true));
+                    }
                 }
             }
             let Some((_, index, reversed)) = best else {
