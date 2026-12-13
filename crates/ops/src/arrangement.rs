@@ -23,7 +23,7 @@ use plumb_math::{Sign, Tol, Vec2, Vec3, orient2d};
 use plumb_topo::{Brep, PointLocation, SurfaceGeom, SurfaceId, locate_point};
 
 use crate::boolean::BooleanError;
-use crate::bsp::{BooleanOp, Polygon, stitch};
+use crate::bsp::{BooleanOp, Polygon};
 
 /// Marching step as a fraction of the parameter diagonal. Smaller than the
 /// intersector's default so the chord error of a seam is well below the
