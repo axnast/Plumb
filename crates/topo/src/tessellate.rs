@@ -832,8 +832,7 @@ fn needed_segments(
 /// (edge sampling at `tol / 4` would needlessly multiply the grid).
 fn grid_lines(a: f64, b: f64, boundary: &[f64], h: f64, must_include_all: bool) -> Vec<f64> {
     let span = b - a;
-    // numeric-const: weld scale for near-identical sample parameters
-    let eps = 1e-10 * span.max(1.0);
+    let eps = 1e-10 * span.max(1.0); // numeric-const: weld scale for near-identical sample parameters
     let mut samples: Vec<f64> = boundary.to_vec();
     samples.push(a);
     samples.push(b);
@@ -967,8 +966,7 @@ fn structured_grid(
         (true, false) if u_full => {}
         _ => return None,
     }
-    // numeric-const: perimeter tolerance in parameter units, scaled to the span
-    let (eps_u, eps_v) = (1e-6 * span_u.max(1.0), 1e-6 * span_v.max(1.0));
+    let (eps_u, eps_v) = (1e-6 * span_u.max(1.0), 1e-6 * span_v.max(1.0)); // numeric-const: perimeter tolerance in parameter units, scaled to the span
     let (mut bottom_u, mut top_u, mut left_v, mut right_v) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut corners = [false; 4];
@@ -1008,8 +1006,7 @@ fn structured_grid(
     // A pole/apex on the loop (vanishing parameter metric) is not a grid:
     // its duplicated copies would collapse grid rows. Threshold mirrors
     // `loop_samples`.
-    // numeric-const: relative degeneracy threshold for the parameter metric
-    const DEGENERATE_METRIC: f64 = 1e-9;
+    const DEGENERATE_METRIC: f64 = 1e-9; // numeric-const: relative degeneracy threshold for the parameter metric
     let max_metric = polygon
         .iter()
         .map(|&p| surface.param_metric(p))

@@ -22,6 +22,9 @@ use plumb_ops::bsp::{BooleanOp, boolean_solids};
 use plumb_ops::{extrude_wire, fillet_edge};
 use plumb_topo::{Brep, EdgeId, box_brep, mass_properties, validate};
 
+const EDGE_MATCH_TOL: f64 = 1e-6; // numeric-const: edge endpoint/midpoint agreement tolerance in mm
+const VOLUME_REL_TOL: f64 = 1e-5; // numeric-const: Phase 6 protocol OCC volume tolerance (relative)
+
 /// Minimal JSON value + parser for the generated corpus (the workspace has
 /// no serde dependency; the corpus schema is fixed by the generator).
 #[derive(Clone, Debug)]
@@ -315,8 +318,8 @@ fn find_edge_by_midpoint(brep: &Brep, midpoint: Vec3) -> EdgeId {
     }
     let (distance, edge) = best.expect("solid has an edge");
     assert!(
-        distance < 1e-6,
-        "no edge midpoint within 1e-6 of {midpoint:?} (best {distance:e})"
+        distance < EDGE_MATCH_TOL,
+        "no edge midpoint within tolerance of {midpoint:?} (best {distance:e})"
     );
     edge
 }
@@ -368,7 +371,7 @@ fn phase6_fillet_gate_matches_occ_volumes() {
         validate(&brep).unwrap_or_else(|e| panic!("{name}: rebuilt solid invalid: {e:?}"));
         let before = volume_of(&brep);
         let before_rel = (before - occ_before).abs() / occ_before.abs().max(tol.len.powi(3));
-        if !before_rel.is_finite() || before_rel >= 1e-5 {
+        if !before_rel.is_finite() || before_rel >= VOLUME_REL_TOL {
             failures.push(format!(
                 "{name}: pre-fillet volume {before} vs OCC {occ_before} (rel {before_rel:e})"
             ));
@@ -380,8 +383,8 @@ fn phase6_fillet_gate_matches_occ_volumes() {
         let found = brep.edges[edge.index()];
         let fa = brep.vertices[found.v0.index()].point;
         let fb = brep.vertices[found.v1.index()].point;
-        let endpoints_match = (fa.distance(a) < 1e-6 && fb.distance(b) < 1e-6)
-            || (fa.distance(b) < 1e-6 && fb.distance(a) < 1e-6);
+        let endpoints_match = (fa.distance(a) < EDGE_MATCH_TOL && fb.distance(b) < EDGE_MATCH_TOL)
+            || (fa.distance(b) < EDGE_MATCH_TOL && fb.distance(a) < EDGE_MATCH_TOL);
         assert!(
             endpoints_match,
             "{name}: edge endpoints {fa:?}->{fb:?} != {a:?}->{b:?}"
@@ -401,7 +404,7 @@ fn phase6_fillet_gate_matches_occ_volumes() {
         let actual = volume_of(&result);
         let rel = (actual - occ_volume).abs() / occ_volume.abs().max(tol.len.powi(3));
         eprintln!("{name:<28} {occ_volume:>16.12} {actual:>16.12} {rel:>14.3e}");
-        if !rel.is_finite() || rel >= 1e-5 {
+        if !rel.is_finite() || rel >= VOLUME_REL_TOL {
             failures.push(format!(
                 "{name}: volume {actual} vs OCC {occ_volume} (rel {rel:e})"
             ));
