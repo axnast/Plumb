@@ -224,6 +224,14 @@ re-run on the current HEAD has been done yet.
   winds the excluded patch, and seam-slit loops are split at repeated
   vertices. The same investigation corrected the first-moment factor
   from ½ to ¼.
+- **Torus two-dimension frame sub-chains (`93f677b`).** Seam chains are
+  cut at frame edges in both periodic dims (`frame_subchains`), closed
+  loops straddling a frame seam demote to open chains, and the inert-slit
+  test gained an ends-meet guard: C1/000314 fixed (5e-7), 000958/001906
+  within 4.1e-7, spot-checks bit-identical. Still open: C1/000790 (stitch
+  pairing at frame crossings — A/B arc vertices resolve >welder tol
+  apart, 16,140 edges used once in the pre-finish B-rep) and C1/000686
+  (thin-lens volume +2.0e-5, downstream of arrangement geometry).
 
 ### Gate-failure subset re-run (129 cases, current HEAD binary)
 
