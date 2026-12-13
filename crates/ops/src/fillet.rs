@@ -2493,6 +2493,662 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     Ok(result)
 }
 
+/// Minimum station count for the segmented variable-radius assembly
+/// below (`fillet_edge_variable`).
+const VARIABLE_MIN_SEGMENTS: usize = 8_usize; // numeric-const: minimum segmented-approximation station count
+/// Maximum station count for the segmented variable-radius assembly.
+const VARIABLE_MAX_SEGMENTS: usize = 48_usize; // numeric-const: maximum segmented-approximation station count
+/// Largest per-segment radius change, as a fraction of the smaller end
+/// radius, used to choose the station count.
+const VARIABLE_STEP_FRACTION: f64 = 0.10_f64; // numeric-const: per-segment radius step fraction (10% of the smaller radius)
+/// Cap on arc sample segments per cylindrical patch in the segmented
+/// assembly (the exact constant-radius path uses up to
+/// [`MAX_ARC_SEGMENTS`]; the segmented patches share stations with
+/// their neighbours, so a coarser chord stays watertight).
+const VARIABLE_ARC_SEGMENTS_MAX: usize = 48_usize; // numeric-const: arc chord cap per segmented patch
+
+/// Station count for the segmented approximation: enough segments that
+/// the radius changes by at most [`VARIABLE_STEP_FRACTION`] of the
+/// smaller end radius per segment, clamped to
+/// `[VARIABLE_MIN_SEGMENTS, VARIABLE_MAX_SEGMENTS]`.
+fn variable_segment_count(r_start: f64, r_end: f64) -> usize {
+    let step = VARIABLE_STEP_FRACTION * r_start.min(r_end);
+    let raw = ((r_end - r_start).abs() / step).ceil() as usize;
+    raw.clamp(VARIABLE_MIN_SEGMENTS, VARIABLE_MAX_SEGMENTS)
+}
+
+/// Just the kept outline of an adjacent face after a fillet whose
+/// tangent boundary in that face is the polyline `chain` (from the
+/// start-end tangent point to the end-end one, step points included):
+/// the long way around the outline from the first chain point to the
+/// last, then the chain back. The replaced short way is the chain
+/// through both edge endpoints (the edge segment and the two outline
+/// sub-segments from its endpoints to the chain ends).
+fn adjacent_outline_with_tangent_chain(
+    outline: &[Vec3],
+    edge_start: Vec3,
+    edge_end: Vec3,
+    chain: &[Vec3],
+    tol: Tol,
+) -> Result<Vec<Vec3>, FilletError> {
+    if chain.len() < 2 {
+        return Err(FilletError::DegenerateEdge);
+    }
+    let n = outline.len();
+    let mut stations: Vec<(f64, Vec3)> = outline
+        .iter()
+        .enumerate()
+        .map(|(index, &point)| (index as f64, point))
+        .collect();
+    let locate = |point: Vec3| -> Result<f64, FilletError> {
+        let mut best: Option<(f64, f64)> = None;
+        for index in 0..n {
+            let a = outline[index];
+            let b = outline[(index + 1) % n];
+            let ab = b - a;
+            let length_squared = ab.length_squared();
+            if length_squared == 0.0 {
+                continue;
+            }
+            let t = ((point - a).dot(ab) / length_squared).clamp(0.0, 1.0);
+            let distance = (a + ab * t).distance(point);
+            if best.is_none_or(|(best_distance, _)| distance < best_distance) {
+                best = Some((distance, index as f64 + t));
+            }
+        }
+        match best {
+            Some((distance, position)) if distance <= tol.len * 4.0 => Ok(position),
+            _ => Err(FilletError::DegenerateEdge),
+        }
+    };
+    let chain_end = *chain.last().ok_or(FilletError::DegenerateEdge)?;
+    for point in [chain[0], chain_end] {
+        let position = locate(point)?;
+        if let Some(existing) = stations
+            .iter_mut()
+            .find(|(_, station_point)| station_point.distance(point) <= tol.len)
+        {
+            existing.1 = point;
+        } else {
+            stations.push((position, point));
+        }
+    }
+    stations.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let find_station = |point: Vec3| {
+        stations
+            .iter()
+            .position(|&(_, station_point)| station_point.distance(point) <= tol.len)
+            .ok_or(FilletError::DegenerateEdge)
+    };
+    let i_from = find_station(chain[0])?;
+    let i_to = find_station(chain_end)?;
+    let i_edge_start = find_station(edge_start)?;
+    let i_edge_end = find_station(edge_end)?;
+    let m = stations.len() as i32;
+    // Direction from the chain start whose walk meets an edge endpoint
+    // before the chain end is the replaced (edge) chain; walk the
+    // other way for the kept outline.
+    let mut forward_passes_edge = false;
+    let mut index = i_from as i32;
+    loop {
+        index = (index + 1).rem_euclid(m);
+        if index as usize == i_to {
+            break;
+        }
+        if index as usize == i_edge_start || index as usize == i_edge_end {
+            forward_passes_edge = true;
+            break;
+        }
+    }
+    let step: i32 = if forward_passes_edge { -1 } else { 1 };
+    let mut out: Vec<Vec3> = Vec::new();
+    let mut index = i_from as i32;
+    loop {
+        out.push(stations[index as usize].1);
+        if index as usize == i_to {
+            break;
+        }
+        index = (index + step).rem_euclid(m);
+        if out.len() > stations.len() + 2 {
+            return Err(FilletError::DegenerateEdge);
+        }
+    }
+    for point in chain
+        .iter()
+        .rev()
+        .skip(1)
+        .take(chain.len().saturating_sub(2))
+    {
+        out.push(*point);
+    }
+    // Start opposite the cut, as in `corner_cut_outline`, so ear
+    // clipping does not fan diagonals onto the fillet patches.
+    let edge_mid = (edge_start + edge_end) * 0.5;
+    if let Some(far_index) = out
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.distance(edge_mid).total_cmp(&b.distance(edge_mid)))
+        .map(|(index, _)| index)
+    {
+        out.rotate_left(far_index);
+    }
+    Ok(out)
+}
+
+/// Fillet a straight edge between two planar faces with a radius that
+/// varies linearly from `r_start` at the edge start vertex to `r_end`
+/// at the edge end vertex (`r(t) = r_start + (r_end - r_start) * t`).
+///
+/// # The exact surface is not a right circular cone (labelled fallback)
+///
+/// In the cross-section perpendicular to the edge at station `t` the
+/// fillet arc has radius `r(t)` and centre on the angle bisector at
+/// distance `r(t) / sin(theta / 2)` from the edge, so the centres lie
+/// on a straight line — but a *slanted* one: the centre offset grows
+/// with `r(t)` in a direction perpendicular to the edge. The exact
+/// surface is the ruled surface through those arcs; every ruling
+/// passes through the edge-line point where the extrapolated radius
+/// vanishes, so it is an (oblique) cone with that apex. It is **not**
+/// a right circular cone, hence not representable by
+/// [`plumb_geom::Cone`] (the only cone in [`SurfaceGeom`]): a plane
+/// perpendicular to the edge cuts it in a circular arc, and a
+/// circular plane section of a right circular cone must be
+/// perpendicular to the cone axis with its centre on the axis — but
+/// these centres move along the slanted centre line, on no line
+/// parallel to the edge. Any right-cone patch therefore leaves the
+/// tangent planes (arc points at the tangent generators are on both
+/// face planes, the mid-arc points are not on that cone), which the
+/// test `right_circular_cone_candidate_fails_tangent_checks_for_variable_radius`
+/// demonstrates numerically. This function therefore does **not**
+/// silently substitute a cone: it builds the explicitly labelled
+/// segmented approximation below, and the exact ruled surface would
+/// need a new (oblique-cone / ruled) surface type in `plumb-geom`.
+///
+/// Approximation, honestly: the edge is split into stations; segment
+/// `i` is an exact constant-radius cylindrical patch at the midpoint
+/// radius of its station interval (midpoint rule for the linear
+/// radius law), joined to its neighbours by planar step faces in the
+/// station planes (annular sectors between the two arcs and the two
+/// tangent segments). Adjacent faces are clipped at the resulting
+/// stepped tangent polyline (trapezoidal strips plus transverse
+/// steps), and endpoint faces are cut along the first/last segment
+/// arcs. So the end radii are approximated too (the first segment
+/// uses the radius at its midpoint, off by half a segment step), the
+/// surface has steps of that size at the stations, and the volume
+/// error is the midpoint-rule error of the (quadratic-in-`r`)
+/// cross-section area — far below the step size, but not exact.
+/// Degenerate case: when `r_start == r_end` (or they differ by at
+/// most `tol.len`, indistinguishable at model tolerance) the call
+/// delegates to [`fillet_edge`] and is exact.
+///
+/// Scope (v1, narrower than `fillet_edge`): the edge must be straight
+/// with exactly two planar adjacent faces, convex or reflex as there;
+/// each edge endpoint must meet exactly one further face, it must be
+/// planar, and its plane must be perpendicular to the edge (slanted
+/// endpoint planes, previous-fillet cylindrical endpoints, merged
+/// coplanar endpoint groups and fallback caps are rejected as
+/// [`FilletError::DegenerateEdge`]); multi-loop adjacent faces keep
+/// [`FilletError::MultiLoopFace`]. Tangent points of every segment
+/// (endpoints, station steps and segment midpoints) must lie in
+/// their faces, else [`FilletError::RadiusTooLarge`] with the
+/// offending segment radius. Radii must be positive and finite, else
+/// [`FilletError::InvalidRadius`].
+pub fn fillet_edge_variable(
+    brep: &Brep,
+    edge: EdgeId,
+    r_start: f64,
+    r_end: f64,
+    tol: Tol,
+) -> Result<Brep, FilletError> {
+    if !(r_start.is_finite() && r_start > 0.0) {
+        return Err(FilletError::InvalidRadius { value: r_start });
+    }
+    if !(r_end.is_finite() && r_end > 0.0) {
+        return Err(FilletError::InvalidRadius { value: r_end });
+    }
+    // The constant case is exact through the cylindrical path.
+    if (r_end - r_start).abs() <= tol.len {
+        return fillet_edge(brep, edge, r_start, tol);
+    }
+    let edge_ref = *brep.edge(edge).ok_or(FilletError::DanglingReference)?;
+    let start = brep
+        .vertex(edge_ref.v0)
+        .ok_or(FilletError::DanglingReference)?
+        .point;
+    let end = brep
+        .vertex(edge_ref.v1)
+        .ok_or(FilletError::DanglingReference)?
+        .point;
+
+    let mut adjacent_indices: Vec<usize> = Vec::new();
+    for (index, face) in brep.faces.iter().enumerate() {
+        for &loop_id in &face.loops {
+            let loop_ = brep.loop_(loop_id).ok_or(FilletError::DanglingReference)?;
+            for &coedge_id in &loop_.coedges {
+                let coedge = brep
+                    .coedge(coedge_id)
+                    .ok_or(FilletError::DanglingReference)?;
+                if coedge.edge == edge && !adjacent_indices.contains(&index) {
+                    adjacent_indices.push(index);
+                }
+            }
+        }
+    }
+    for &index in &adjacent_indices {
+        let face = &brep.faces[index];
+        let surface = brep
+            .surface(face.surface)
+            .ok_or(FilletError::DanglingReference)?;
+        if surface.as_plane().is_none() {
+            return Err(FilletError::NonPlanarFace {
+                face: FaceId(index as u32),
+            });
+        }
+    }
+    if adjacent_indices.len() != 2 {
+        return Err(FilletError::DegenerateEdge);
+    }
+    let curve = brep
+        .curve(edge_ref.curve)
+        .ok_or(FilletError::DanglingReference)?;
+    if !matches!(curve, CurveGeom::Line(_)) {
+        return Err(FilletError::NonStraightEdge);
+    }
+    let axis = (end - start)
+        .normalized()
+        .ok_or(FilletError::DegenerateEdge)?;
+    let length = start.distance(end);
+    if !(length > tol.len) {
+        return Err(FilletError::DegenerateEdge);
+    }
+
+    let mut faces: Vec<AdjacentFace> = Vec::with_capacity(2);
+    for &index in &adjacent_indices {
+        let face = &brep.faces[index];
+        let surface = *brep
+            .surface(face.surface)
+            .ok_or(FilletError::DanglingReference)?;
+        let plane = surface.as_plane().expect("checked planar");
+        let normal = if face.same_sense {
+            plane.normal()
+        } else {
+            -plane.normal()
+        };
+        let mut traversal = axis;
+        for &loop_id in &face.loops {
+            let loop_ = brep.loop_(loop_id).ok_or(FilletError::DanglingReference)?;
+            for &coedge_id in &loop_.coedges {
+                let coedge = brep
+                    .coedge(coedge_id)
+                    .ok_or(FilletError::DanglingReference)?;
+                if coedge.edge == edge && !coedge.sense {
+                    traversal = -axis;
+                }
+            }
+        }
+        let inward = normal
+            .cross(traversal)
+            .normalized()
+            .ok_or(FilletError::DegenerateEdge)?;
+        faces.push(AdjacentFace {
+            index,
+            surface,
+            same_sense: face.same_sense,
+            normal,
+            inward,
+            outline: face_outline(brep, index, tol)?,
+        });
+    }
+    let [first_face, second_face] = [&faces[0], &faces[1]];
+    let step_first = first_face.inward.dot(second_face.normal);
+    let step_second = second_face.inward.dot(first_face.normal);
+    if step_first.abs() <= tol.ang || step_second.abs() <= tol.ang {
+        return Err(FilletError::DegenerateEdge);
+    }
+    let reflex = if step_first < 0.0 && step_second < 0.0 {
+        false
+    } else if step_first > 0.0 && step_second > 0.0 {
+        true
+    } else {
+        return Err(FilletError::NonConvex);
+    };
+    let normal_sum = first_face.normal + second_face.normal;
+    let sum_length_squared = normal_sum.length_squared();
+    if !(sum_length_squared > tol.ang) {
+        return Err(FilletError::DegenerateEdge);
+    }
+    let centre_offset =
+        |radius: f64| normal_sum * (if reflex { 2.0 } else { -2.0 } * radius / sum_length_squared);
+    let (first, second) = if first_face.inward.cross(second_face.inward).dot(axis) > 0.0 {
+        (second_face, first_face)
+    } else {
+        (first_face, second_face)
+    };
+    let radial_sign = if reflex { -1.0 } else { 1.0 };
+    let radial_first = first.normal * radial_sign;
+    let radial_second = second.normal * radial_sign;
+    let (side, sweep) = radial_frame(radial_first, radial_second)?;
+
+    // Endpoint faces: exactly one per end, planar and perpendicular
+    // to the edge (the v1 scope documented above).
+    let incident = |vertex_id: plumb_topo::VertexId| -> Vec<bool> {
+        let mut flags = vec![false; brep.faces.len()];
+        for (index, face) in brep.faces.iter().enumerate() {
+            for &loop_id in &face.loops {
+                let Some(loop_) = brep.loop_(loop_id) else {
+                    continue;
+                };
+                for &coedge_id in &loop_.coedges {
+                    let Some(coedge) = brep.coedge(coedge_id) else {
+                        continue;
+                    };
+                    let Some(inc_edge) = brep.edge(coedge.edge) else {
+                        continue;
+                    };
+                    if inc_edge.v0 == vertex_id || inc_edge.v1 == vertex_id {
+                        flags[index] = true;
+                    }
+                }
+            }
+        }
+        flags
+    };
+    let at_start = incident(edge_ref.v0);
+    let at_end = incident(edge_ref.v1);
+    let collect_endpoint = |flags: &[bool], vertex_point: Vec3| -> Result<usize, FilletError> {
+        let mut found: Option<usize> = None;
+        for (index, face) in brep.faces.iter().enumerate() {
+            if !flags[index] || index == first.index || index == second.index {
+                continue;
+            }
+            let surface = brep
+                .surface(face.surface)
+                .ok_or(FilletError::DanglingReference)?;
+            let plane = surface.as_plane().ok_or(FilletError::DegenerateEdge)?;
+            if plane.normal().dot(axis).abs() < 1.0 - tol.ang {
+                return Err(FilletError::DegenerateEdge);
+            }
+            if (plane.origin - vertex_point).dot(plane.normal()).abs() > tol.len * 4.0 {
+                return Err(FilletError::DegenerateEdge);
+            }
+            if found.is_some() {
+                return Err(FilletError::DegenerateEdge);
+            }
+            found = Some(index);
+        }
+        found.ok_or(FilletError::DegenerateEdge)
+    };
+    let start_face_index = collect_endpoint(&at_start, start)?;
+    let end_face_index = collect_endpoint(&at_end, end)?;
+    if start_face_index == end_face_index {
+        return Err(FilletError::DegenerateEdge);
+    }
+
+    // Stations and per-segment midpoint radii.
+    let segments = variable_segment_count(r_start, r_end);
+    let station =
+        |index: usize| -> Vec3 { start + axis * (length * index as f64 / segments as f64) };
+    let radius_at =
+        |index: usize| -> f64 { r_start + (r_end - r_start) * index as f64 / segments as f64 };
+    let seg_radius: Vec<f64> = (0..segments)
+        .map(|index| (radius_at(index) + radius_at(index + 1)) * 0.5)
+        .collect();
+    let seg_centre_start: Vec<Vec3> = (0..segments)
+        .map(|index| station(index) + centre_offset(seg_radius[index]))
+        .collect();
+    // Tangent points per segment (start/end), for both faces.
+    let mut t1_seg_start: Vec<Vec3> = Vec::with_capacity(segments);
+    let mut t1_seg_end: Vec<Vec3> = Vec::with_capacity(segments);
+    let mut t2_seg_start: Vec<Vec3> = Vec::with_capacity(segments);
+    let mut t2_seg_end: Vec<Vec3> = Vec::with_capacity(segments);
+    for index in 0..segments {
+        let radius = seg_radius[index];
+        let centre_start = seg_centre_start[index];
+        let centre_end = station(index + 1) + centre_offset(radius);
+        t1_seg_start.push(centre_start + radial_first * radius);
+        t1_seg_end.push(centre_end + radial_first * radius);
+        t2_seg_start.push(centre_start + radial_second * radius);
+        t2_seg_end.push(centre_end + radial_second * radius);
+    }
+    let make_chain = |starts: &[Vec3], ends: &[Vec3]| -> Vec<Vec3> {
+        let mut chain = Vec::with_capacity(2 * segments);
+        for index in 0..segments {
+            chain.push(starts[index]);
+            chain.push(ends[index]);
+        }
+        chain
+    };
+    let chain_first = make_chain(&t1_seg_start, &t1_seg_end);
+    let chain_second = make_chain(&t2_seg_start, &t2_seg_end);
+
+    // Tangent extents: every chain point and every axial segment
+    // midpoint must lie in its face (endpoints may be on its
+    // boundary, interior/step/mid points strictly inside).
+    for (chain, face) in [(&chain_first, first), (&chain_second, second)] {
+        let plane = face.surface.as_plane().expect("checked planar");
+        let project = |point: Vec3| {
+            let rel = point - plane.origin;
+            Vec2::new(rel.dot(plane.u_axis), rel.dot(plane.v_axis))
+        };
+        let outline2d: Vec<Vec2> = face.outline.iter().map(|&p| project(p)).collect();
+        let endpoint_tangent = (*chain.first().expect("nonempty") - start).dot(face.inward);
+        if !(endpoint_tangent > tol.len) {
+            return Err(FilletError::DegenerateEdge);
+        }
+        for (point_index, point) in chain.iter().enumerate() {
+            let radius = seg_radius[point_index / 2];
+            let uv = project(*point);
+            let on_boundary = distance_to_outline(uv, &outline2d) <= tol.len;
+            let inside = point_in_outline(uv, &outline2d);
+            let is_endpoint = point_index == 0 || point_index + 1 == chain.len();
+            if is_endpoint {
+                if !on_boundary && !inside {
+                    return Err(FilletError::RadiusTooLarge { radius });
+                }
+            } else if on_boundary || !inside {
+                return Err(FilletError::RadiusTooLarge { radius });
+            }
+        }
+        for index in 0..segments {
+            let mid = if face.index == first.index {
+                (t1_seg_start[index] + t1_seg_end[index]) * 0.5
+            } else {
+                (t2_seg_start[index] + t2_seg_end[index]) * 0.5
+            };
+            let uv_mid = project(mid);
+            if distance_to_outline(uv_mid, &outline2d) <= tol.len
+                || !point_in_outline(uv_mid, &outline2d)
+            {
+                return Err(FilletError::RadiusTooLarge {
+                    radius: seg_radius[index],
+                });
+            }
+        }
+    }
+
+    // Arc chains at both ends of every segment, at a common density
+    // per segment so each cylindrical patch zips between equal chains.
+    let arc_points = |centre: Vec3, radius: f64, count: usize| -> Vec<Vec3> {
+        (0..=count)
+            .map(|k| {
+                let phi = sweep * k as f64 / count as f64;
+                centre + (radial_first * phi.cos() + side * phi.sin()) * radius
+            })
+            .collect()
+    };
+    let mut seg_arc_start: Vec<Vec<Vec3>> = Vec::with_capacity(segments);
+    let mut seg_arc_end: Vec<Vec<Vec3>> = Vec::with_capacity(segments);
+    for index in 0..segments {
+        let count = arc_segment_count(sweep, seg_radius[index], tol)
+            .min(VARIABLE_ARC_SEGMENTS_MAX)
+            .max(1);
+        seg_arc_start.push(arc_points(
+            seg_centre_start[index],
+            seg_radius[index],
+            count,
+        ));
+        seg_arc_end.push(arc_points(
+            station(index + 1) + centre_offset(seg_radius[index]),
+            seg_radius[index],
+            count,
+        ));
+    }
+
+    // Source B-rep carrying the segment cylinders for stitch.
+    let mut tool_builder = BrepBuilder::new();
+    let mut cylinder_ids: Vec<plumb_topo::SurfaceId> = Vec::with_capacity(segments);
+    for index in 0..segments {
+        let cylinder = Cylinder::new(seg_centre_start[index], axis, seg_radius[index])
+            .ok_or(FilletError::DegenerateEdge)?;
+        cylinder_ids.push(tool_builder.add_surface(SurfaceGeom::Cylinder(cylinder)));
+    }
+    let tool = tool_builder
+        .finish()
+        .map_err(|_| FilletError::DegenerateEdge)?;
+
+    let mut pieces: Vec<Polygon> = Vec::with_capacity(brep.faces.len() + segments + 1);
+    for (index, face) in brep.faces.iter().enumerate() {
+        let surface = *brep
+            .surface(face.surface)
+            .ok_or(FilletError::DanglingReference)?;
+        let reference = match surface.as_plane() {
+            Some(plane) => plane.normal(),
+            None => {
+                let outline0 = loop_outline(brep, face.loops[0], tol)?;
+                let uv = surface
+                    .invert(outline0[0])
+                    .unwrap_or_else(|| surface.closest_point(outline0[0]).0);
+                surface.normal(uv).unwrap_or(Vec3::Z)
+            }
+        };
+        let outward = if face.same_sense {
+            reference
+        } else {
+            -reference
+        };
+        let mut holes: Vec<Vec<Vec3>> = Vec::new();
+        for &loop_id in face.loops.iter().skip(1) {
+            holes.push(loop_outline(brep, loop_id, tol)?);
+        }
+        let make_piece = |mut verts: Vec<Vec3>, mut piece_holes: Vec<Vec<Vec3>>| {
+            if verts.len() < 3 {
+                return None;
+            }
+            if newell_normal(&verts).dot(outward) < 0.0 {
+                verts.reverse();
+                for hole in &mut piece_holes {
+                    hole.reverse();
+                }
+            }
+            Polygon::new(verts, outward).map(|mut polygon| {
+                polygon.holes = piece_holes;
+                polygon
+            })
+        };
+        let push_piece = |pieces: &mut Vec<Polygon>, polygon: Option<Polygon>| {
+            if let Some(mut polygon) = polygon {
+                polygon.surface = Some((0, face.surface));
+                pieces.push(polygon);
+            }
+        };
+        if index == first.index || index == second.index {
+            let (adjacent, chain) = if index == first.index {
+                (first, &chain_first)
+            } else {
+                (second, &chain_second)
+            };
+            let kept =
+                adjacent_outline_with_tangent_chain(&adjacent.outline, start, end, chain, tol)?;
+            push_piece(&mut pieces, make_piece(kept, Vec::new()));
+        } else if index == start_face_index {
+            let arc = &seg_arc_start[0];
+            let t1_point = *arc.first().ok_or(FilletError::DegenerateEdge)?;
+            let t2_point = *arc.last().ok_or(FilletError::DegenerateEdge)?;
+            let outline = loop_outline(brep, face.loops[0], tol)?;
+            let cut = corner_cut_outline(&outline, start, t1_point, t2_point, arc, tol)?;
+            push_piece(&mut pieces, make_piece(cut, holes));
+        } else if index == end_face_index {
+            let arc = seg_arc_end.last().ok_or(FilletError::DegenerateEdge)?;
+            let t1_point = *arc.first().ok_or(FilletError::DegenerateEdge)?;
+            let t2_point = *arc.last().ok_or(FilletError::DegenerateEdge)?;
+            let outline = loop_outline(brep, face.loops[0], tol)?;
+            let cut = corner_cut_outline(&outline, end, t1_point, t2_point, arc, tol)?;
+            push_piece(&mut pieces, make_piece(cut, holes));
+        } else {
+            let outline = loop_outline(brep, face.loops[0], tol)?;
+            push_piece(&mut pieces, make_piece(outline, holes));
+        }
+    }
+
+    // Planar step faces at interior stations: the annular sector
+    // between the previous segment's end arc and the next segment's
+    // start arc, closed by the two transverse tangent segments (the
+    // same segments the stepped tangent chains use in the adjacent
+    // faces). Outward is toward the side whose segment removes
+    // (convex) or fails to add (reflex) the sector material.
+    let growth = (r_end - r_start).signum();
+    let step_factor = if reflex { -growth } else { growth };
+    for index in 1..segments {
+        let mut verts: Vec<Vec3> = seg_arc_end[index - 1].clone();
+        verts.extend(seg_arc_start[index].iter().rev().copied());
+        let outward = axis * step_factor;
+        if newell_normal(&verts).dot(outward) < 0.0 {
+            verts.reverse();
+        }
+        match Polygon::new(verts, outward) {
+            Some(polygon) => pieces.push(polygon),
+            None => return Err(FilletError::DegenerateEdge),
+        }
+    }
+
+    // Cylindrical segment patches. Ring order follows the constant
+    // path's tool loop (outward toward the axis), reversed for a
+    // convex fillet; axial edges are subdivided to the arc density.
+    let mid_outward = (first.normal + second.normal)
+        .normalized()
+        .ok_or(FilletError::DegenerateEdge)?;
+    for index in 0..segments {
+        let arc_start = &seg_arc_start[index];
+        let arc_end = &seg_arc_end[index];
+        let axial_segments = arc_start.len() - 1;
+        let mut verts: Vec<Vec3> = vec![t1_seg_start[index]];
+        for k in 1..=axial_segments {
+            verts.push(
+                t1_seg_start[index].lerp(t1_seg_end[index], k as f64 / axial_segments as f64),
+            );
+        }
+        verts.extend(arc_end.iter().skip(1).copied());
+        for k in (0..axial_segments).rev() {
+            verts.push(
+                t2_seg_start[index].lerp(t2_seg_end[index], k as f64 / axial_segments as f64),
+            );
+        }
+        for point in arc_start
+            .iter()
+            .skip(1)
+            .take(arc_start.len().saturating_sub(2))
+            .rev()
+        {
+            verts.push(*point);
+        }
+        if !reflex {
+            verts.reverse();
+        }
+        match Polygon::new(verts, mid_outward) {
+            Some(mut polygon) => {
+                polygon.surface = Some((1, cylinder_ids[index]));
+                polygon.same_sense = Some(!reflex);
+                pieces.push(polygon);
+            }
+            None => return Err(FilletError::DegenerateEdge),
+        }
+    }
+
+    let result = stitch(pieces, tol, &[brep, &tool]).map_err(map_boolean)?;
+    validate(&result).map_err(FilletError::InvalidResult)?;
+    Ok(result)
+}
+
 /// A target edge of a sequential multi-edge fillet, captured from the
 /// input B-rep before any step runs (edge ids do not survive a step).
 struct FilletTarget {
@@ -4044,6 +4700,202 @@ mod tests {
             result.faces.len() >= 18, // numeric-const: face-count sanity bound (6 box faces + 12 fillets expected)
             "twelve fillets must leave at least 18 faces, got {}",
             result.faces.len()
+        );
+    }
+
+    /// Analytic integral of the 90-degree corner-cut area
+    /// `A(r) = (1 - pi/4) r^2` along a linearly varying radius over
+    /// an edge of length `length` (`integral of r^2 = L (r0^2 + r0 r1
+    /// + r1^2) / 3`): the exact target the segmented approximation in
+    /// `fillet_edge_variable` is measured against.
+    fn variable_corner_integral(length: f64, r0: f64, r1: f64) -> f64 {
+        let area_factor = 1.0 - std::f64::consts::PI / 4.0;
+        area_factor * length * (r0 * r0 + r0 * r1 + r1 * r1) / 3.0
+    }
+
+    #[test]
+    fn variable_radius_box_edge_segmented_matches_integral_monotonically() {
+        let brep = box_brep(Vec3::splat(2.0)).expect("box");
+        let edge = find_edge(&brep, 1.0, 1.0);
+        let result =
+            fillet_edge_variable(&brep, edge, 0.2, 0.8, Tol::STANDARD).expect("variable fillet");
+        validate(&result).expect("result must validate");
+        // Labelled fallback, not an exact cone: no Cone surface may
+        // appear, and the fillet must be segmented (>= 2 cylinders).
+        assert!(
+            !result
+                .surfaces
+                .iter()
+                .any(|surface| matches!(surface, SurfaceGeom::Cone(_))),
+            "segmented fallback must not claim a cone surface"
+        );
+        let cylinder_count = result
+            .surfaces
+            .iter()
+            .filter(|surface| matches!(surface, SurfaceGeom::Cylinder(_)))
+            .count();
+        assert!(
+            cylinder_count >= 2, // numeric-const: segmented patches, not one cylinder
+            "variable fillet must be segmented, got {cylinder_count} cylinders"
+        );
+        // Volume vs the closed-form integral of the exact linear law.
+        // The bracket is the labelled approximation bound, not the
+        // 1e-6 exact-path bound.
+        let expected = 8.0 - variable_corner_integral(2.0, 0.2, 0.8);
+        let actual = volume(&result);
+        assert!(
+            (actual - expected).abs() / expected < 1e-3, // numeric-const: segmented-approximation volume bound (relative)
+            "segmented {actual} vs analytic integral {expected}"
+        );
+        // Monotonic between the two constant-radius extremes.
+        let low = volume(&fillet_edge(&brep, edge, 0.2, Tol::STANDARD).expect("r0 fillet"));
+        let high = volume(&fillet_edge(&brep, edge, 0.8, Tol::STANDARD).expect("r1 fillet"));
+        assert!(
+            low > actual && actual > high,
+            "variable {actual} must lie between constant {low} and {high}"
+        );
+        // Reversing the radius law rescales the same segment set.
+        let reversed =
+            fillet_edge_variable(&brep, edge, 0.8, 0.2, Tol::STANDARD).expect("reversed fillet");
+        validate(&reversed).expect("reversed must validate");
+        let reversed_volume = volume(&reversed);
+        assert!(
+            (reversed_volume - actual).abs() / actual < 1e-3, // numeric-const: reversed-law agreement bound (relative)
+            "reversed {reversed_volume} vs {actual}"
+        );
+    }
+
+    #[test]
+    fn variable_radius_reflex_edge_segmented_adds_integral() {
+        // The L-prism reflex edge of `concave_edge_round_adds_the_corner_prism`:
+        // the same square-minus-quarter-disk cross-section, added.
+        let profile = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(3.0, 0.0),
+            Vec2::new(3.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(1.0, 3.0),
+            Vec2::new(0.0, 3.0),
+        ];
+        let brep = crate::features::extrude_wire(&profile, 2.0, Tol::STANDARD).expect("prism");
+        let edge = find_edge(&brep, 1.0, 1.0);
+        let result =
+            fillet_edge_variable(&brep, edge, 0.2, 0.6, Tol::STANDARD).expect("reflex variable");
+        validate(&result).expect("result must validate");
+        assert!(
+            !result
+                .surfaces
+                .iter()
+                .any(|surface| matches!(surface, SurfaceGeom::Cone(_))),
+            "reflex fallback must not claim a cone surface"
+        );
+        assert!(
+            result
+                .surfaces
+                .iter()
+                .any(|surface| matches!(surface, SurfaceGeom::Cylinder(_))),
+            "reflex variable fillet must be segmented cylinders"
+        );
+        let expected = 10.0 + variable_corner_integral(2.0, 0.2, 0.6);
+        let actual = volume(&result);
+        assert!(
+            (actual - expected).abs() / expected < 1e-3, // numeric-const: segmented-approximation volume bound (relative)
+            "reflex segmented {actual} vs analytic integral {expected}"
+        );
+        assert!(actual > 10.0, "reflex variable round must add material");
+    }
+
+    #[test]
+    fn variable_radius_equal_delegates_and_bad_radii_are_rejected() {
+        let brep = box_brep(Vec3::splat(2.0)).expect("box");
+        let edge = find_edge(&brep, 1.0, 1.0);
+        let delegated =
+            fillet_edge_variable(&brep, edge, 0.4, 0.4, Tol::STANDARD).expect("equal radii");
+        let constant = fillet_edge(&brep, edge, 0.4, Tol::STANDARD).expect("constant fillet");
+        assert!(
+            (volume(&delegated) - volume(&constant)).abs() < 1e-9, // numeric-const: exact delegation agreement (absolute)
+            "equal-radii delegation must reproduce fillet_edge exactly"
+        );
+        assert!(matches!(
+            fillet_edge_variable(&brep, edge, 0.0, 0.5, Tol::STANDARD),
+            Err(FilletError::InvalidRadius { .. })
+        ));
+        assert!(matches!(
+            fillet_edge_variable(&brep, edge, 0.5, -0.1, Tol::STANDARD),
+            Err(FilletError::InvalidRadius { .. })
+        ));
+        assert!(matches!(
+            fillet_edge_variable(&brep, edge, 0.2, f64::NAN, Tol::STANDARD),
+            Err(FilletError::InvalidRadius { .. })
+        ));
+        // Tangent length 2.5 (at the large end) exceeds the 2.0 face
+        // extent from the edge, in both directions of the law.
+        assert!(matches!(
+            fillet_edge_variable(&brep, edge, 0.2, 2.5, Tol::STANDARD),
+            Err(FilletError::RadiusTooLarge { .. })
+        ));
+        assert!(matches!(
+            fillet_edge_variable(&brep, edge, 2.5, 0.2, Tol::STANDARD),
+            Err(FilletError::RadiusTooLarge { .. })
+        ));
+        // V1 scope: slanted endpoint planes are rejected, not approximated.
+        let slanted = slanted_end_prism();
+        let (a, b) = slanted_edge_endpoints();
+        let slanted_edge = find_edge_between(&slanted, a, b);
+        assert!(matches!(
+            fillet_edge_variable(&slanted, slanted_edge, 0.2, 0.4, Tol::STANDARD),
+            Err(FilletError::DegenerateEdge)
+        ));
+    }
+
+    #[test]
+    fn right_circular_cone_candidate_fails_tangent_checks_for_variable_radius() {
+        // Box edge (1, 1, z), z in [-1, 1], r(z) = 0.2 + 0.3 (z + 1):
+        // the exact arc at station z has centre (1 - r, 1 - r, z).
+        // The candidate right cone has apex where r extrapolates to
+        // zero on the edge line, (1, 1, -1 - 0.2/0.3), axis along the
+        // centre line, and half-angle fitted through the mid-station
+        // tangent point on the x = 1 plane. True arc points satisfy
+        // the tangent conditions (arc ends on the face planes), but
+        // their distance to that cone is far above model tolerance:
+        // no right circular cone is the exact variable fillet.
+        let apex = Vec3::new(1.0, 1.0, -1.0 - 0.2 / 0.3);
+        let centre_line_dir = Vec3::new(-0.6, -0.6, 2.0)
+            .normalized()
+            .expect("centre line direction");
+        let tangent_mid = Vec3::new(1.0, 0.5, 0.0);
+        let generatrix = tangent_mid - apex;
+        let cos_alpha = (generatrix.dot(centre_line_dir) / generatrix.length()).clamp(-1.0, 1.0);
+        let half_angle = std::f64::consts::FRAC_PI_2 - cos_alpha.acos();
+        let cone =
+            plumb_geom::Cone::new(apex, centre_line_dir, half_angle).expect("candidate cone");
+        let mut worst = 0.0_f64;
+        for station in 0..=4 {
+            let z = -1.0 + 0.5 * station as f64; // numeric-const: five stations over z in [-1, 1]
+            let radius = 0.2 + 0.3 * (z + 1.0);
+            let centre = Vec3::new(1.0 - radius, 1.0 - radius, z);
+            for step in 0..=8 {
+                let phi = std::f64::consts::FRAC_PI_2 * step as f64 / 8.0; // numeric-const: nine arc samples over the quarter sweep
+                let radial = Vec3::new(phi.cos(), phi.sin(), 0.0);
+                let point = centre + radial * radius;
+                // Tangent conditions on the exact arc: its ends lie
+                // in the face planes x = 1 and y = 1 respectively.
+                if step == 0 {
+                    assert!((point.x - 1.0).abs() < 1e-12); // numeric-const: exact tangent-point plane distance
+                }
+                if step == 8 {
+                    assert!((point.y - 1.0).abs() < 1e-12); // numeric-const: exact tangent-point plane distance
+                }
+                // Distance to the nearest face plane is <= r, with
+                // equality only in the cross-section limit; the arc
+                // is tangent to both planes at its ends by construction.
+                assert!((point.x - 1.0).abs() <= radius + 1e-12); // numeric-const: arc point inside both half-spaces
+                worst = worst.max(cone.closest_point(point).1);
+            }
+        }
+        assert!(
+            worst > 1e-3, // numeric-const: cone deviation far above the 1e-6 model tolerance
+            "candidate right cone must fail the tangent/arc checks, worst deviation {worst}"
         );
     }
 }
