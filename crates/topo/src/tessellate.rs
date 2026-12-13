@@ -914,8 +914,9 @@ fn side_columns(lines: &[f64], samples: &[f64], eps: f64) -> Option<Vec<usize>> 
 type StructuredGrid = (Vec<Vec3>, Vec<Vec2>, Vec<[u32; 3]>);
 
 /// Structured-grid tessellation for faces whose loop is a full-period
-/// parameter rectangle: a torus face (both parameters periodic) or a
-/// cylinder/cone lateral (`u` a full period, `v` between two constants).
+/// parameter rectangle: a torus face (both parameters periodic), a
+/// torus patch (rim fillet), or a cylinder/cone lateral (`u` a full
+/// period, `v` between two constants).
 ///
 /// Detection is purely from the unwrapped loop: the span covers a full
 /// period in the periodic dimension(s) and every loop point lies on the
@@ -960,10 +961,12 @@ fn structured_grid(
     };
     let (u_full, v_full) = (full(span_u, period_u), full(span_v, period_v));
     match (period_u.is_some(), period_v.is_some()) {
-        // Torus face: a full period in both directions.
-        (true, true) if u_full && v_full => {}
-        // Cylinder/cone lateral: full period in u, bounded in v.
-        (true, false) if u_full => {}
+        // Full period in u, bounded or full in v: a cylinder/cone
+        // lateral, a full torus face, or a torus patch (for example a
+        // rim fillet's quarter torus). All are parameter rectangles
+        // with the u sides identified at the seam; the v sides are
+        // external unless v is also a full period.
+        (true, _) if u_full => {}
         _ => return None,
     }
     let (eps_u, eps_v) = (1e-6 * span_u.max(1.0), 1e-6 * span_v.max(1.0)); // numeric-const: perimeter tolerance in parameter units, scaled to the span
