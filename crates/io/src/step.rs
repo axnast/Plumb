@@ -6,12 +6,20 @@
 //! or curve reachable from a shell is rejected with
 //! [`StepError::Unsupported`] before anything is written. See
 //! `docs/STEP.md` for the entity mapping and limits.
+//!
+//! Edge geometry is wrapped in `SURFACE_CURVE`/`SEAM_CURVE` with one
+//! `PCURVE` per (edge, face) use — a degree-1 B-spline through uv samples
+//! fitted by adaptive bisection (mapped midpoint deviation at most
+//! `tol.len / 4`; see `compute_pcurve_samples`). Edges whose pcurve
+//! cannot be fitted (no surface inverse, a sample off the face surface,
+//! over the sample cap) fall back to the bare master curve.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Write};
 
-use plumb_math::{Tol, Vec3};
+use plumb_geom::{Curve as _, Surface as _, wrap_delta};
+use plumb_math::{Tol, Vec2, Vec3};
 use plumb_topo::{Brep, CurveGeom, SurfaceGeom};
 
 /// Errors produced by the STEP writer.
@@ -403,6 +411,311 @@ fn fmt_refs(ids: &[usize]) -> String {
         .join(",")
 }
 
+/// Cap on the samples in one emitted pcurve; beyond it the edge falls back
+/// to its bare master curve rather than bloating the file.
+const MAX_PCURVE_SAMPLES: usize = 65_536; // numeric-const: pcurve sample cap
+/// Deepest bisection when fitting a pcurve (as in `CurveSamples`).
+const PCURVE_MAX_DEPTH: u32 = 40; // numeric-const: bisection depth cap
+/// A sample whose `Surface::param_metric` is at most this fraction of the
+/// edge's maximum is degenerate (a pole/apex), so its periodic coordinate
+/// is meaningless and is copied from the nearest regular sample.
+const DEGENERATE_METRIC: f64 = 1e-9; // numeric-const: relative degeneracy threshold
+/// A periodic coordinate varying by at most this over an edge counts as
+/// constant when building the period-shifted seam copy.
+const SEAM_CONSTANT_EPS: f64 = 1e-9; // numeric-const: seam constancy threshold
+
+/// One sample of a pcurve: the edge parameter, the raw `Surface::invert`
+/// result, the periodic-unwrapped parameter point, and the 3D edge point.
+#[derive(Clone)]
+struct PcurveSample {
+    t: f64,
+    raw: Vec2,
+    uv: Vec2,
+    point: Vec3,
+}
+
+/// A `(t, raw uv, 3D point)` probe, before periodic unwrapping assigns the
+/// parameter point.
+struct RawSample {
+    t: f64,
+    raw: Vec2,
+    point: Vec3,
+}
+
+/// Probe the edge curve at `t` and invert the point on `surface`. Returns
+/// `None` when the point is non-finite, has no inverse, or lies further
+/// than `threshold` from the surface (the edge is not on this face).
+fn raw_pcurve_sample(
+    curve: &CurveGeom,
+    surface: &SurfaceGeom,
+    t: f64,
+    threshold: f64,
+) -> Option<RawSample> {
+    let point = curve.eval(t);
+    if !finite(point) || !t.is_finite() {
+        return None;
+    }
+    let raw = surface.invert(point)?;
+    if !raw.is_finite() {
+        return None;
+    }
+    let on_surface = surface.eval(raw);
+    if !finite(on_surface) || on_surface.distance(point) > threshold {
+        return None;
+    }
+    Some(RawSample { t, raw, point })
+}
+
+/// The unwrapped parameter point of `raw` chained after `left`.
+fn chained_uv(
+    raw: Vec2,
+    left_raw: Vec2,
+    left_uv: Vec2,
+    periods: (Option<f64>, Option<f64>),
+) -> Vec2 {
+    left_uv + wrap_delta(raw - left_raw, periods)
+}
+
+/// Recursively bisect the edge segment `(left, right]` until the mapped
+/// midpoint deviation of the uv chord is at most `target` (the pcurve
+/// sagitta measured through the surface: `surface.eval(chord_mid)` versus
+/// the true edge midpoint). Samples are appended in parameter order; the
+/// right endpoint's unwrapped point is chained after its segment's left
+/// neighbour, so a closed periodic edge accumulates a whole period.
+#[allow(clippy::too_many_arguments)]
+fn subdivide_pcurve(
+    curve: &CurveGeom,
+    surface: &SurfaceGeom,
+    left: &PcurveSample,
+    right: &RawSample,
+    target: f64,
+    threshold: f64,
+    depth: u32,
+    out: &mut Vec<PcurveSample>,
+) -> Option<()> {
+    let periods = surface.periods();
+    let right_uv = chained_uv(right.raw, left.raw, left.uv, periods);
+    let tm = 0.5 * (left.t + right.t);
+    if depth >= PCURVE_MAX_DEPTH || tm == left.t || tm == right.t {
+        // Cannot bisect further; accept only if the chord already meets
+        // the target at its midpoint (checked against the true midpoint,
+        // which we can still probe when `tm` is strictly inside).
+        if tm > left.t.min(right.t) && tm < left.t.max(right.t) {
+            let mid = raw_pcurve_sample(curve, surface, tm, threshold)?;
+            let chord_mid = left.uv.lerp(right_uv, 0.5);
+            if surface.eval(chord_mid).distance(mid.point) > target {
+                return None;
+            }
+        }
+        out.push(PcurveSample {
+            t: right.t,
+            raw: right.raw,
+            uv: right_uv,
+            point: right.point,
+        });
+        return if out.len() <= MAX_PCURVE_SAMPLES {
+            Some(())
+        } else {
+            None
+        };
+    }
+    let mid_raw = raw_pcurve_sample(curve, surface, tm, threshold)?;
+    let mid = PcurveSample {
+        t: tm,
+        raw: mid_raw.raw,
+        uv: chained_uv(mid_raw.raw, left.raw, left.uv, periods),
+        point: mid_raw.point,
+    };
+    let chord_mid = left.uv.lerp(right_uv, 0.5);
+    if surface.eval(chord_mid).distance(mid.point) <= target {
+        out.push(PcurveSample {
+            t: right.t,
+            raw: right.raw,
+            uv: right_uv,
+            point: right.point,
+        });
+        return if out.len() <= MAX_PCURVE_SAMPLES {
+            Some(())
+        } else {
+            None
+        };
+    }
+    let mid_as_raw = RawSample {
+        t: mid.t,
+        raw: mid.raw,
+        point: mid.point,
+    };
+    subdivide_pcurve(
+        curve,
+        surface,
+        left,
+        &mid_as_raw,
+        target,
+        threshold,
+        depth + 1,
+        out,
+    )?;
+    subdivide_pcurve(
+        curve,
+        surface,
+        &mid,
+        right,
+        target,
+        threshold,
+        depth + 1,
+        out,
+    )
+}
+
+/// Repair periodic coordinates at degenerate samples (poles, apices),
+/// where `invert` returns an arbitrary azimuth: copy each periodic
+/// coordinate from the nearest regular sample (previous preferred).
+/// Returns `false` when every sample is degenerate.
+fn fix_degenerate_pcurve(samples: &mut [PcurveSample], surface: &SurfaceGeom) -> bool {
+    let periods = surface.periods();
+    let metrics: Vec<f64> = samples
+        .iter()
+        .map(|s| surface.param_metric(s.raw))
+        .collect();
+    let max_metric = metrics.iter().copied().fold(0.0_f64, f64::max);
+    if max_metric == 0.0 || !max_metric.is_finite() {
+        return false;
+    }
+    let degenerate: Vec<bool> = metrics
+        .iter()
+        .map(|m| *m <= max_metric * DEGENERATE_METRIC)
+        .collect();
+    if degenerate.iter().all(|d| *d) {
+        return false;
+    }
+    // Snapshot sources first: a repaired sample must not become a source.
+    let snapshot: Vec<(Vec2, Vec2)> = samples.iter().map(|s| (s.raw, s.uv)).collect();
+    for (index, is_degenerate) in degenerate.iter().enumerate() {
+        if !is_degenerate {
+            continue;
+        }
+        let source = (0..index)
+            .rev()
+            .find(|&j| !degenerate[j])
+            .or_else(|| ((index + 1)..samples.len()).find(|&j| !degenerate[j]));
+        let Some(source) = source else {
+            return false;
+        };
+        let (source_raw, source_uv) = snapshot[source];
+        if periods.0.is_some() {
+            samples[index].uv.x = source_uv.x;
+            samples[index].raw.x = source_raw.x;
+        }
+        if periods.1.is_some() {
+            samples[index].uv.y = source_uv.y;
+            samples[index].raw.y = source_raw.y;
+        }
+    }
+    true
+}
+
+/// Fit the pcurve of `edge` on `face`'s surface as uv samples along the
+/// edge parameter (always in the master-curve direction `t0 -> t1`).
+///
+/// Sampling is adaptive bisection on the mapped midpoint deviation:
+/// every emitted segment deviates from the true edge, after mapping
+/// through the surface, by at most `tol.len / 4` at its midpoint.
+/// Returns `None` (fall back to the bare master curve for the whole edge)
+/// when the curve is not a line/circle/ellipse, an `invert` fails, a
+/// sample lies off the surface by more than the widest stored tolerance,
+/// the fit exceeds [`MAX_PCURVE_SAMPLES`], or every sample is degenerate.
+fn compute_pcurve_samples(
+    brep: &Brep,
+    edge_index: usize,
+    face_index: usize,
+    tol: Tol,
+) -> Option<Vec<PcurveSample>> {
+    let edge = brep.edges.get(edge_index)?;
+    let face = brep.faces.get(face_index)?;
+    let surface = brep.surfaces.get(face.surface.index())?;
+    let curve = brep.curves.get(edge.curve.index())?;
+    match curve {
+        CurveGeom::Line(_) | CurveGeom::Circle(_) | CurveGeom::Ellipse(_) => {}
+    }
+    let threshold = tol.len.max(edge.tol).max(face.tol);
+    let target = tol.len / 4.0;
+    let first_raw = raw_pcurve_sample(curve, surface, edge.t0, threshold)?;
+    let last_raw = raw_pcurve_sample(curve, surface, edge.t1, threshold)?;
+    let first = PcurveSample {
+        t: edge.t0,
+        raw: first_raw.raw,
+        uv: first_raw.raw,
+        point: first_raw.point,
+    };
+    let mut samples = vec![first.clone()];
+    subdivide_pcurve(
+        curve,
+        surface,
+        &first,
+        &last_raw,
+        target,
+        threshold,
+        0,
+        &mut samples,
+    )?;
+    if !fix_degenerate_pcurve(&mut samples, surface) {
+        return None;
+    }
+    // Drop consecutive duplicates (zero-length segments carry no geometry
+    // and would repeat a knot value).
+    let mut deduped: Vec<PcurveSample> = Vec::with_capacity(samples.len());
+    for sample in samples {
+        if deduped
+            .last()
+            .is_some_and(|last: &PcurveSample| last.uv == sample.uv)
+        {
+            continue;
+        }
+        deduped.push(sample);
+    }
+    if deduped.len() < 2 || deduped.len() > MAX_PCURVE_SAMPLES {
+        return None;
+    }
+    Some(deduped)
+}
+
+/// The period-shifted copy of a pcurve used twice by one face (a seam):
+/// the same samples with the constant periodic coordinate shifted by one
+/// period (the `u = 2π` side of a cylinder seam, the `v = 2π` side of a
+/// torus major circle, ...). `None` when no periodic coordinate is
+/// constant along the edge.
+fn shifted_seam_copy(samples: &[PcurveSample], surface: &SurfaceGeom) -> Option<Vec<PcurveSample>> {
+    let (period_u, period_v) = surface.periods();
+    let range = |pick: fn(&Vec2) -> f64| {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for sample in samples {
+            let value = pick(&sample.uv);
+            lo = lo.min(value);
+            hi = hi.max(value);
+        }
+        hi - lo
+    };
+    let mut shifted: Vec<PcurveSample> = samples.to_vec();
+    if let Some(period) = period_u {
+        if range(|uv| uv.x) <= SEAM_CONSTANT_EPS {
+            for sample in &mut shifted {
+                sample.uv.x += period;
+            }
+            return Some(shifted);
+        }
+    }
+    if let Some(period) = period_v {
+        if range(|uv| uv.y) <= SEAM_CONSTANT_EPS {
+            for sample in &mut shifted {
+                sample.uv.y += period;
+            }
+            return Some(shifted);
+        }
+    }
+    None
+}
+
 /// Format `value` as a STEP Part 21 string literal (ISO 10303-21 §6.3.3):
 /// wrapped in apostrophes, with an embedded apostrophe doubled (`''`) and
 /// an embedded reverse solidus (backslash) doubled (`\\`).
@@ -435,6 +748,11 @@ impl Entities {
 
     fn point(&mut self, p: Vec3) -> usize {
         self.push(format!("CARTESIAN_POINT('',{})", fmt_vec(p)))
+    }
+
+    fn point2(&mut self, p: Vec2) -> usize {
+        let coords = format!("({},{})", fmt_real(p.x), fmt_real(p.y));
+        self.push(format!("CARTESIAN_POINT('',{coords})"))
     }
 
     fn direction(&mut self, d: Vec3, entity: &str) -> Result<usize, StepError> {
@@ -653,6 +971,136 @@ fn write_step_inner(
         surface_ids[index] = Some(id);
     }
 
+    // Edge geometry: the master curve wrapped in a SURFACE_CURVE (or
+    // SEAM_CURVE for an edge a face uses twice) carrying one PCURVE per
+    // (edge, face) use, cached per pair. This mirrors OCCT's own export:
+    // a single EDGE_CURVE per edge stays shared by both faces (duplicating
+    // it per face would break edge sharing for readers), while the
+    // associated-geometry list holds each face's pcurve. Each pcurve is a
+    // degree-1 B-spline through uv samples (see `compute_pcurve_samples`
+    // for the deviation bound). When any face's pcurve cannot be fitted,
+    // the whole edge falls back to its bare master curve.
+    let mut edge_faces: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut edge_face_uses: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for &face_index in &used.faces {
+        let face = &brep.faces[face_index];
+        for loop_id in &face.loops {
+            for coedge_id in &brep.loops[loop_id.index()].coedges {
+                let edge_index = brep.coedges[coedge_id.index()].edge.index();
+                *edge_face_uses.entry((edge_index, face_index)).or_insert(0) += 1;
+                let faces = edge_faces.entry(edge_index).or_default();
+                if !faces.contains(&face_index) {
+                    faces.push(face_index);
+                }
+            }
+        }
+    }
+    let mut geometry_ids: Vec<Option<usize>> = vec![None; brep.edges.len()];
+    for &index in &used.edges {
+        let edge = &brep.edges[index];
+        let Some(master) = curve_ids[edge.curve.index()] else {
+            return Err(invalid("edge", index, "curve entity was not emitted"));
+        };
+        let mut fitted: Option<Vec<(usize, Vec<PcurveSample>)>> = Some(Vec::new());
+        let mut seam = false;
+        if let Some(faces) = edge_faces.get(&index) {
+            for &face_index in faces {
+                let Some(samples) = compute_pcurve_samples(brep, index, face_index, tol) else {
+                    fitted = None;
+                    break;
+                };
+                let face = &brep.faces[face_index];
+                let surface_index = face.surface.index();
+                let surface = &brep.surfaces[surface_index];
+                let list = fitted.as_mut().expect("fitted is Some until fallback");
+                if edge_face_uses
+                    .get(&(index, face_index))
+                    .copied()
+                    .unwrap_or(0)
+                    >= 2
+                {
+                    if let Some(shifted) = shifted_seam_copy(&samples, surface) {
+                        list.push((surface_index, shifted));
+                        seam = true;
+                    }
+                }
+                list.push((surface_index, samples));
+            }
+        }
+        // Drop exact duplicates (same surface, same uv samples), which
+        // arise when two faces share one surface arena entry.
+        if let Some(list) = &mut fitted {
+            let mut unique: Vec<(usize, Vec<PcurveSample>)> = Vec::with_capacity(list.len());
+            for item in list.drain(..) {
+                let duplicate = unique.iter().any(|kept| {
+                    kept.0 == item.0
+                        && kept.1.len() == item.1.len()
+                        && kept.1.iter().zip(&item.1).all(|(a, b)| a.uv == b.uv)
+                });
+                if !duplicate {
+                    unique.push(item);
+                }
+            }
+            *list = unique;
+        }
+        let geometry = match fitted {
+            Some(list) if !list.is_empty() => {
+                let mut pcurve_ids = Vec::with_capacity(list.len());
+                for (surface_index, samples) in &list {
+                    let Some(surface_id) = surface_ids[*surface_index] else {
+                        return Err(invalid("edge", index, "surface entity was not emitted"));
+                    };
+                    let point_ids: Vec<usize> =
+                        samples.iter().map(|s| entities.point2(s.uv)).collect();
+                    // Degree-1 clamped knots at the samples' normalised
+                    // edge parameters: end multiplicities 2, interior 1.
+                    let span = edge.t1 - edge.t0;
+                    let count = samples.len();
+                    let mut fractions: Vec<f64> = Vec::with_capacity(count);
+                    for (i, sample) in samples.iter().enumerate() {
+                        let fraction = if i == 0 {
+                            0.0
+                        } else if i + 1 == count {
+                            1.0
+                        } else {
+                            (sample.t - edge.t0) / span
+                        };
+                        fractions.push(fraction);
+                    }
+                    let multiplicities = (0..count)
+                        .map(|i| if i == 0 || i + 1 == count { "2" } else { "1" })
+                        .collect::<Vec<&str>>()
+                        .join(",");
+                    let knots = fractions
+                        .iter()
+                        .map(|f| fmt_real(*f))
+                        .collect::<Vec<String>>()
+                        .join(",");
+                    let bspline = entities.push(format!(
+                        "B_SPLINE_CURVE_WITH_KNOTS('',1,({}),.UNSPECIFIED.,.F.,.F.,({multiplicities}),({knots}),.UNSPECIFIED.)",
+                        fmt_refs(&point_ids)
+                    ));
+                    let context = entities.push(
+                        "( GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D SPACE','') )"
+                            .to_string(),
+                    );
+                    let definitional = entities.push(format!(
+                        "DEFINITIONAL_REPRESENTATION('',(#{bspline}),#{context})"
+                    ));
+                    pcurve_ids
+                        .push(entities.push(format!("PCURVE('',#{surface_id},#{definitional})")));
+                }
+                let wrapper = if seam { "SEAM_CURVE" } else { "SURFACE_CURVE" };
+                entities.push(format!(
+                    "{wrapper}('',#{master},({}),.PCURVE_S1.)",
+                    fmt_refs(&pcurve_ids)
+                ))
+            }
+            _ => master,
+        };
+        geometry_ids[index] = Some(geometry);
+    }
+
     // Edges. `t0` is the parameter of `v0` and `t1` of `v1`, so the edge
     // direction (v0 to v1) agrees with the curve's parameter direction
     // exactly when t1 > t0; that agreement is EDGE_CURVE's same_sense.
@@ -661,8 +1109,7 @@ fn write_step_inner(
         let edge = &brep.edges[index];
         let start = vertex_ids[edge.v0.index()];
         let end = vertex_ids[edge.v1.index()];
-        let (Some(start), Some(end), Some(curve)) = (start, end, curve_ids[edge.curve.index()])
-        else {
+        let (Some(start), Some(end), Some(curve)) = (start, end, geometry_ids[index]) else {
             return Err(invalid("edge", index, "edge entity was not emitted"));
         };
         let id = entities.push(format!(
@@ -1014,6 +1461,13 @@ mod tests {
         assert_eq!(text.matches("FACE_OUTER_BOUND(").count(), 6);
         assert_eq!(text.matches("PLANE(").count(), 6);
         assert_eq!(text.matches("EDGE_CURVE(").count(), 12);
+        // One SURFACE_CURVE per edge, one PCURVE per (edge, face) use:
+        // 12 edges x 2 faces, exact for straight lines in uv.
+        assert_eq!(text.matches("SURFACE_CURVE(").count(), 12, "{text}");
+        assert_eq!(text.matches("SEAM_CURVE(").count(), 0, "{text}");
+        assert_eq!(text.matches("PCURVE(").count(), 24, "{text}");
+        assert_eq!(text.matches("DEFINITIONAL_REPRESENTATION(").count(), 24);
+        assert_eq!(text.matches("B_SPLINE_CURVE_WITH_KNOTS(").count(), 24);
         assert_eq!(text.matches("VERTEX_POINT(").count(), 8);
         assert!(text.contains("CLOSED_SHELL("));
         assert!(text.contains("MANIFOLD_SOLID_BREP("));
@@ -1043,6 +1497,14 @@ mod tests {
         assert_eq!(text.matches("CYLINDRICAL_SURFACE(").count(), 1);
         assert_eq!(text.matches("CIRCLE(").count(), 2);
         assert_eq!(text.matches("LINE(").count(), 1);
+        // The two circular edges are SURFACE_CURVEs (cap + lateral
+        // pcurves); the seam is a SEAM_CURVE with both period copies.
+        assert_eq!(text.matches("SURFACE_CURVE(").count(), 2, "{text}");
+        assert_eq!(text.matches("SEAM_CURVE(").count(), 1, "{text}");
+        assert_eq!(text.matches("PCURVE(").count(), 6, "{text}");
+        // Seam copies at u = 0 and u = 2*pi.
+        assert!(text.contains("(0.0,0.0)"), "{text}");
+        assert!(text.contains("(6.283185307179586,0.0)"), "{text}");
         assert!(text.contains("MANIFOLD_SOLID_BREP("));
         assert_references_resolve(&text);
     }
@@ -1052,16 +1514,26 @@ mod tests {
         let cone = write(&cone_brep(1.0, 2.0, 3.0).unwrap()).unwrap();
         assert_eq!(cone.matches("CONICAL_SURFACE(").count(), 1);
         assert_eq!(cone.matches("ADVANCED_FACE(").count(), 3);
+        assert_eq!(cone.matches("SURFACE_CURVE(").count(), 2, "{cone}");
+        assert_eq!(cone.matches("SEAM_CURVE(").count(), 1, "{cone}");
+        assert_eq!(cone.matches("PCURVE(").count(), 6, "{cone}");
         assert_references_resolve(&cone);
 
         let sphere = write(&sphere_brep(2.0).unwrap()).unwrap();
         assert_eq!(sphere.matches("SPHERICAL_SURFACE(").count(), 1);
         assert_eq!(sphere.matches("ADVANCED_FACE(").count(), 8);
+        // 12 edges; each is used by two octant faces on the shared sphere
+        // surface, whose identical pcurves deduplicate to one each.
+        assert_eq!(sphere.matches("SURFACE_CURVE(").count(), 12, "{sphere}");
+        assert_eq!(sphere.matches("PCURVE(").count(), 12, "{sphere}");
         assert_references_resolve(&sphere);
 
         let torus = write(&torus_brep(3.0, 1.0).unwrap()).unwrap();
         assert_eq!(torus.matches("TOROIDAL_SURFACE(").count(), 1);
         assert_eq!(torus.matches("ADVANCED_FACE(").count(), 1);
+        // Both edges are seams of the single face: base + shifted copy.
+        assert_eq!(torus.matches("SEAM_CURVE(").count(), 2, "{torus}");
+        assert_eq!(torus.matches("PCURVE(").count(), 4, "{torus}");
         assert_references_resolve(&torus);
     }
 
@@ -1074,6 +1546,11 @@ mod tests {
         // Semi-axes in STEP argument order (a along ref_direction, b along
         // the derived placement y-axis).
         assert!(text.contains(",3.0,1.5)"), "{text}");
+        // The replaced ellipse does not lie on either face using its edge,
+        // so that edge falls back to the bare master curve: 11 of the
+        // box's 12 edges keep their SURFACE_CURVE.
+        assert_eq!(text.matches("SURFACE_CURVE(").count(), 11, "{text}");
+        assert_eq!(text.matches("PCURVE(").count(), 22, "{text}");
         assert_references_resolve(&text);
     }
 
@@ -1296,6 +1773,77 @@ mod tests {
         // ISO 10303-21: `'` -> `''` and `\` -> `\\` inside the literal.
         assert_eq!(fmt_step_string("a'b\\c"), "'a''b\\\\c'");
         assert_eq!(fmt_step_string("'\\"), "'''\\\\'");
+    }
+
+    #[test]
+    fn plane_cap_pcurve_samples_meet_the_sagitta_bound() {
+        use plumb_geom::Surface as _;
+        let brep = cylinder_brep(2.0, 5.0).unwrap();
+        // Find a (circle edge, plane face) pair whose fitted pcurve has
+        // many samples (a cap circle, curved in uv).
+        let mut found = None;
+        for (face_index, face) in brep.faces.iter().enumerate() {
+            let surface = &brep.surfaces[face.surface.index()];
+            if !matches!(surface, SurfaceGeom::Plane(_)) {
+                continue;
+            }
+            for loop_id in &face.loops {
+                for coedge_id in &brep.loops[loop_id.index()].coedges {
+                    let edge_index = brep.coedges[coedge_id.index()].edge.index();
+                    if let Some(samples) =
+                        compute_pcurve_samples(&brep, edge_index, face_index, Tol::STANDARD)
+                    {
+                        if samples.len() > 100 {
+                            found = Some((edge_index, face_index, samples));
+                        }
+                    }
+                }
+            }
+        }
+        let (edge_index, face_index, samples) = found.expect("a curved cap pcurve");
+        let _ = edge_index;
+        let surface = &brep.surfaces[brep.faces[face_index].surface.index()];
+        let curve = &brep.curves[brep.edges[edge_index].curve.index()];
+        let (center, radius) = match curve {
+            CurveGeom::Circle(circle) => (circle.center, circle.radius),
+            _ => unreachable!("search selected a circle edge"),
+        };
+        let center_uv = surface.invert(center).unwrap();
+        let bound = Tol::STANDARD.len / 4.0;
+        for window in samples.windows(2) {
+            let (a, b) = (&window[0].uv, &window[1].uv);
+            // Samples lie on the cap circle in uv.
+            for uv in [a, b] {
+                let radial = (*uv - center_uv).length();
+                assert!(
+                    (radial - radius).abs() < 1e-9,
+                    "sample {uv:?} radial {radial}"
+                );
+            }
+            let chord_mid = a.lerp(*b, 0.5);
+            let sagitta = radius - (chord_mid - center_uv).length();
+            assert!(
+                sagitta <= bound * 1.000_001 + 1e-12,
+                "sagitta {sagitta} > {bound}"
+            );
+            assert!(sagitta >= 0.0, "chord outside circle: {sagitta}");
+        }
+    }
+
+    #[test]
+    fn pcurved_cylinder_round_trips_through_our_reader() {
+        let brep = cylinder_brep(2.0, 5.0).unwrap();
+        let text = write(&brep).unwrap();
+        assert!(text.contains("SURFACE_CURVE("), "{text}");
+        assert!(text.contains("SEAM_CURVE("), "{text}");
+        let imported = crate::step_read::read_step(&text, Tol::STANDARD).unwrap();
+        let validation = validate(&imported).unwrap();
+        let expected = validate(&brep).unwrap().mass.volume;
+        assert!(
+            (validation.mass.volume - expected).abs() / expected < 1e-9,
+            "round-trip volume {} vs {expected}",
+            validation.mass.volume
+        );
     }
 
     #[test]

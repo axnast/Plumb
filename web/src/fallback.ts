@@ -200,6 +200,21 @@ function primitiveStl(spec: unknown): Uint8Array {
   return boxStl(dx, dy, dz);
 }
 
+/**
+ * Edge dress-up is not available in the fallback.
+ *
+ * The fallback renders primitives as bounding boxes and booleans as solid A
+ * (no mesh CSG — see `booleanMesh`), so there is no B-rep or solid mesh to
+ * fillet/chamfer. Throw the same explicit message `main.ts` uses in its
+ * presence guard, so any caller gets this unsupported error through the
+ * viewer's error label instead of a `TypeError` for a missing method.
+ */
+function dressupUnsupported(): never {
+  throw new Error(
+    'Edge dress-up needs the Rust/WASM kernel — the TypeScript fallback cannot fillet/chamfer.',
+  );
+}
+
 function requestA(req: unknown): ParsedSpec {
   if (typeof req !== 'object' || req === null) {
     throw new Error('boolean request must be an object');
@@ -300,5 +315,7 @@ export function fallbackKernel(): Kernel {
     booleanVolume,
     booleanStl,
     primitiveStl,
+    dressupMesh: dressupUnsupported,
+    dressupStl: dressupUnsupported,
   };
 }

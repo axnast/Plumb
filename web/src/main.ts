@@ -350,7 +350,9 @@ const dressupHint = el(
   'Applies to Primitive A only (set Boolean to “Primitive A only”). ' +
     'Box chamfer cuts all 12 edges; box fillet rounds the 4 upright edges; ' +
     'cylinder/cone dress both rims. Sphere/torus are not supported, and a ' +
-    'box fillet can take a moment. Click the active button again to turn it off.',
+    'box fillet can take a moment. Preview only: the displayed mesh and the ' +
+    'STL download are coarse preview tessellations, not manufacturing-grade. ' +
+    'Click the active button again to turn it off.',
 );
 dressupHint.className = 'hint';
 dressupSection.append(dressupHint);

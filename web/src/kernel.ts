@@ -48,8 +48,11 @@ export interface Kernel {
   primitiveStl(spec: unknown): Uint8Array;
   /**
    * Optional: only the WASM kernel can dress edges. The TypeScript
-   * fallback (`fallback.ts`) does not implement it, so callers must
-   * check for presence and surface a friendly error when absent.
+   * fallback (`fallback.ts`) implements these as explicit unsupported
+   * errors (its primitives are bounding-box approximations with no mesh
+   * CSG to dress), and `loadKernel` does the same for a stale wasm build
+   * without the exports. Callers should still check for presence and
+   * surface a friendly error, as `main.ts` does.
    */
   dressupMesh?(req: unknown): KernelMesh;
   dressupStl?(req: unknown): Uint8Array;

@@ -859,10 +859,17 @@ fn find_target(brep: &Brep, target: &EdgeTarget) -> Option<EdgeId> {
 /// no corner patches where two fillets would meet, and a radius may fit
 /// one cone rim but not the other) and only errors when no edge dressed.
 ///
-/// Both ops run at [`Tol::STANDARD`]: `fillet_edge` stamps `tol.len` onto
-/// the entities it builds and `validate` caps entity tolerances at
-/// `TOL_LEN_MAX`, so a coarser preview tolerance is not available there.
-/// The cost is documented on `dressup_mesh`.
+/// Both ops run at [`Tol::STANDARD`]. The loosest tolerance `validate`
+/// accepts on stamped entities is `TOL_LEN_MAX` (1e-5), and that was
+/// measured here natively (release probe, box 60x40x30 filleted r=5 on its
+/// four upright edges): at 1e-5 the result is valid but identical to the
+/// standard-tolerance result (same face/edge/vertex counts, same coarse
+/// triangle count and volume) and no faster, because the fillet arc
+/// sampler saturates at its 256-segment cap for radii above roughly
+/// 0.53 mm at 1e-5 (and above roughly 0.053 mm at 1e-6). Keeping the
+/// standard tolerance therefore costs no preview speed on the slow case
+/// and avoids giving up rim-fillet accuracy for nothing. The cost is
+/// documented on `dressup_mesh`.
 fn dressup_brep(request: &DressupRequest) -> Result<Brep, JsValue> {
     let tol = Tol::STANDARD;
     let brep = brep_from_spec(&request.spec)?;
@@ -964,11 +971,16 @@ fn dressup_mesh_checked(request: &DressupRequest) -> Result<Mesh, JsValue> {
 /// chamfer cuts all twelve edges, and `cylinder`/`cone` dress both rim
 /// edges. `sphere`/`torus` have no eligible edges and are rejected.
 ///
-/// Cost note: a straight-edge fillet assembles its end arcs from sampled
-/// segments at standard tolerance (hundreds per fillet), so filleting a
-/// box takes noticeably longer — and tessellates far denser — than a
-/// chamfer or a rim fillet. The result is still tessellated at the coarse
-/// preview tolerance; only the B-rep assembly is at standard tolerance.
+/// Cost note: a straight-edge fillet assembles its end arcs from 256
+/// sampled segments (the kernel sampler's cap, reached at standard
+/// tolerance for any radius above roughly 0.053 mm, and still reached at
+/// the loosest valid tolerance 1e-5 for radii above roughly 0.53 mm — see
+/// `dressup_brep`), so filleting a box takes noticeably longer — and
+/// tessellates far denser — than a chamfer or a rim fillet. The result is
+/// still tessellated at the coarse preview tolerance; only the B-rep
+/// assembly is at standard tolerance. Mesh and STL output are therefore
+/// preview-grade tessellations of an exact-tolerance B-rep, not
+/// manufacturing-grade solids.
 #[wasm_bindgen]
 pub fn dressup_mesh(request: &str) -> Result<MeshData, JsValue> {
     let parsed = parse_dressup_request(request)?;

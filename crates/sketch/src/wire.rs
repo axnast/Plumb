@@ -27,10 +27,26 @@
 //!   area) outer containing it, so an island inside a hole is its own outer
 //!   and carries its own holes. Outers are ordered by descending area and
 //!   each outer's holes likewise. A sample point exactly on another wire's
-//!   boundary counts as not contained, so touching or coincident wires are
-//!   classified by position, not by intent; likewise wires that cross each
+//!   boundary counts as not contained; likewise wires that cross each
 //!   other (rather than nest or stay disjoint) have no well-defined depth
 //!   and their classification is unspecified.
+//! * Shared edges: before the degree checks below, every segment is split
+//!   at any vertex lying on it (so partial overlaps are cut at their ends)
+//!   and atomic subsegments used twice -- in either direction -- cancel by
+//!   parity. The remaining graph is then re-walked, so two rectangles
+//!   drawn sharing a full (or partial) edge segment, with that segment
+//!   present once per rectangle, merge into the symmetric-difference
+//!   outline: adjacent rectangles become their union, and an outer plus a
+//!   bore sharing an edge become the single outline of outer minus bore
+//!   (a C-shaped / notched profile: one outer, no hole). A shared edge
+//!   drawn only once is not used twice, so it stays a chord of the planar
+//!   graph and still reports [`WireError::BranchingWire`] (it is
+//!   indistinguishable from a T-junction stem). A vertex that merely
+//!   touches another boundary at a single point (no overlapped subsegment
+//!   to cancel) likewise becomes a degree-4 node after splitting and
+//!   reports [`WireError::BranchingWire`]. Two coincident copies of a
+//!   whole wire cancel entirely and report
+//!   [`WireError::DegenerateWire`].
 //! * A `Point` entity that coincides (within `tol`) with a line/arc endpoint
 //!   cluster is ignored. A `Point` entity that is not an endpoint of any
 //!   line/arc is [`WireError::UnsupportedEntity`] (rather than being silently
@@ -42,15 +58,18 @@
 //! * Clustering is greedy `O(n^2)` against running cluster means (sketches
 //!   are small); a chain of points each within `tol` of a drifting mean can
 //!   in principle merge endpoints farther than `tol` apart.
-//! * Degree errors take precedence in this order: branching (degree > 2)
-//!   before open (degree 1). So a T-junction whose stem is a stub reports
+//! * Degree errors (after shared-edge cancellation, above) take
+//!   precedence in this order: branching (degree > 2) before open
+//!   (degree 1). So a T-junction whose stem is a stub reports
 //!   [`WireError::BranchingWire`], not `OpenWire`.
 //! * [`extract_wire`] reports [`WireError::MultipleWires`] before any cycle
 //!   is checked for self-intersection; [`extract_wires`] checks each wire
 //!   and reports the first [`WireError::SelfIntersecting`] it finds.
 //! * Self-intersection is only a *proper* crossing test (exact
-//!   `plumb_math::orient2d`): collinear overlaps and a vertex lying exactly
-//!   on a non-adjacent edge are not flagged.
+//!   `plumb_math::orient2d`): collinear overlaps are resolved by the
+//!   shared-edge cancellation above, and a vertex lying exactly on a
+//!   non-adjacent edge is split there, so a pinched single wire reports
+//!   [`WireError::BranchingWire`] instead of `SelfIntersecting`.
 //! * Polygon orientation is normalised to counter-clockwise (positive signed
 //!   area); a clockwise walk is reversed.
 //! * Arc sweep is taken as stored (`end_angle - start_angle`, directed); it
@@ -68,6 +87,10 @@ use crate::{Entity, Sketch};
 const MIN_ARC_SEGMENTS: usize = 1;
 /// Maximum number of chords used to discretise one arc.
 const MAX_ARC_SEGMENTS: usize = 4096; // numeric-const: cap on discretised arc segments per entity
+/// Strict-interior bounds (as a chord parameter) for a touch point that
+/// splits a chord: endpoints themselves are already graph nodes.
+const SPLIT_PARAM_MIN: f64 = 1e-12; // numeric-const: strict-interior lower bound for split parameters
+const SPLIT_PARAM_MAX: f64 = 1.0 - 1e-12; // numeric-const: strict-interior upper bound for split parameters
 
 /// A closed profile extracted from a sketch.
 ///
@@ -460,6 +483,14 @@ fn collect_raw_wires(sketch: &Sketch, tol: f64) -> Result<Vec<Wire>, WireError> 
         return Err(WireError::DegenerateWire);
     }
 
+    // Shared-edge resolution (module docs): split at touch points, cancel
+    // atomic subsegments used twice (either direction), and rebuild the
+    // graph nodes from what remains. This must precede the degree checks:
+    // a duplicated shared edge would otherwise read as branching.
+    let (shared_clusters, shared_segments) = split_and_cancel_shared_segments(&segments, tol)?;
+    clusters = shared_clusters;
+    segments = shared_segments;
+
     let mut degrees = vec![0usize; clusters.len()];
     for segment in &segments {
         degrees[segment.start_cluster] += 1;
@@ -524,6 +555,156 @@ fn collect_raw_wires(sketch: &Sketch, tol: f64) -> Result<Vec<Wire>, WireError> 
     }
     raw_wires.extend(circles);
     Ok(raw_wires)
+}
+
+/// Split every segment at vertices lying on it and cancel subsegments
+/// used twice (see the module docs), returning rebuilt endpoint clusters
+/// and atomic segments over them.
+///
+/// Each discretised chord is cut at every vertex of every segment that
+/// lies strictly inside it (within `tol`), which turns partial overlaps
+/// into atomic subsegments whose endpoints coincide. Atomic subsegments
+/// are then grouped by unordered endpoint pair (endpoints matching
+/// within `tol`, either orientation): groups with an even use count
+/// cancel entirely, groups with an odd count keep their first use.
+/// Proper crossings are deliberately not split points, so a bowtie still
+/// walks as one cycle and reports [`WireError::SelfIntersecting`].
+fn split_and_cancel_shared_segments(
+    segments: &[Segment],
+    tol: f64,
+) -> Result<(Vec<Cluster>, Vec<Segment>), WireError> {
+    let tol_squared = tol * tol;
+
+    // Touch candidates: every discretised vertex of every segment.
+    let mut candidates: Vec<Vec2> = Vec::new();
+    for segment in segments {
+        candidates.extend(segment.points.iter().copied());
+    }
+
+    // Atomic subsegments after splitting each chord at interior touches.
+    let mut atomic: Vec<(Vec2, Vec2)> = Vec::new();
+    for segment in segments {
+        for chord in segment.points.windows(2) {
+            let (a, b) = (chord[0], chord[1]);
+            let direction = b - a;
+            let length_squared = direction.length_squared();
+            if length_squared == 0.0 {
+                continue;
+            }
+            let lo = a.min(b);
+            let hi = a.max(b);
+            let mut splits: Vec<(f64, Vec2)> = Vec::new();
+            for &point in &candidates {
+                // Cheap bounding-box reject (expanded by `tol`) first.
+                if point.x < lo.x - tol
+                    || point.x > hi.x + tol
+                    || point.y < lo.y - tol
+                    || point.y > hi.y + tol
+                {
+                    continue;
+                }
+                if (point - a).length_squared() <= tol_squared
+                    || (point - b).length_squared() <= tol_squared
+                {
+                    continue;
+                }
+                let parameter = (point - a).dot(direction) / length_squared;
+                if parameter <= SPLIT_PARAM_MIN || parameter >= SPLIT_PARAM_MAX {
+                    continue;
+                }
+                let closest = a + direction * parameter;
+                if (point - closest).length_squared() > tol_squared {
+                    continue;
+                }
+                splits.push((parameter, point));
+            }
+            splits.sort_by(|left, right| left.0.total_cmp(&right.0));
+            let mut chain: Vec<Vec2> = vec![a];
+            for &(_, point) in &splits {
+                let duplicate = chain
+                    .last()
+                    .is_some_and(|last| (point - *last).length_squared() <= tol_squared);
+                if !duplicate {
+                    chain.push(point);
+                }
+            }
+            if chain
+                .last()
+                .is_some_and(|last| (b - *last).length_squared() > 0.0)
+            {
+                chain.push(b);
+            }
+            for piece in chain.windows(2) {
+                if (piece[1] - piece[0]).length_squared() > 0.0 {
+                    atomic.push((piece[0], piece[1]));
+                }
+            }
+        }
+    }
+
+    // Parity cancellation across both orientations: group by unordered
+    // endpoint pair (within `tol`), drop even-count groups entirely and
+    // keep the first use of odd-count groups.
+    struct UsageGroup {
+        a: Vec2,
+        b: Vec2,
+        count: usize,
+        first: usize,
+    }
+    let mut groups: Vec<UsageGroup> = Vec::new();
+    for (index, &(a, b)) in atomic.iter().enumerate() {
+        let found = groups.iter().position(|group| {
+            ((group.a - a).length_squared() <= tol_squared
+                && (group.b - b).length_squared() <= tol_squared)
+                || ((group.a - b).length_squared() <= tol_squared
+                    && (group.b - a).length_squared() <= tol_squared)
+        });
+        match found {
+            Some(position) => groups[position].count += 1,
+            None => groups.push(UsageGroup {
+                a,
+                b,
+                count: 1,
+                first: index,
+            }),
+        }
+    }
+    let retained: Vec<(Vec2, Vec2)> = groups
+        .iter()
+        .filter(|group| group.count % 2 == 1)
+        .map(|group| atomic[group.first])
+        .collect();
+    if retained.is_empty() {
+        // Every boundary cancelled (e.g. two coincident copies of one
+        // closed wire): nothing remains to walk.
+        return Err(WireError::DegenerateWire);
+    }
+
+    // Rebuild endpoint clusters over the retained atomics and rebase
+    // their endpoints on the final representatives, exactly as the
+    // entity-level segments were rebased before this step.
+    let mut clusters: Vec<Cluster> = Vec::new();
+    let mut rebuilt: Vec<Segment> = Vec::with_capacity(retained.len());
+    for (a, b) in retained {
+        let start_cluster = cluster_for(&mut clusters, a, tol);
+        let end_cluster = cluster_for(&mut clusters, b, tol);
+        if start_cluster == end_cluster {
+            continue;
+        }
+        rebuilt.push(Segment {
+            start_cluster,
+            end_cluster,
+            points: vec![a, b],
+        });
+    }
+    if rebuilt.is_empty() {
+        return Err(WireError::DegenerateWire);
+    }
+    for segment in &mut rebuilt {
+        segment.points[0] = clusters[segment.start_cluster].representative();
+        segment.points[1] = clusters[segment.end_cluster].representative();
+    }
+    Ok((clusters, rebuilt))
 }
 
 /// One endpoint cluster: the running mean of its member points.
@@ -988,5 +1169,135 @@ mod tests {
         assert_eq!(set.outers.len(), 1);
         assert!(set.holes[0].is_empty());
         assert!(extract_wire(&sketch, TOL).is_ok());
+    }
+
+    /// Sorted `(x, y)` corners of a polygon wire, for order-free checks.
+    fn sorted_corners(wire: &Wire) -> Vec<(f64, f64)> {
+        let mut corners: Vec<(f64, f64)> = polygon_of(wire).iter().map(|p| (p.x, p.y)).collect();
+        corners.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        corners.dedup();
+        corners
+    }
+
+    #[test]
+    fn adjacent_rectangles_sharing_full_edge_merge_into_single_outer() {
+        // Two 10x10 squares sharing the full vertical edge x=10, drawn
+        // once per square. The shared edge is traversed upward by the
+        // left square and downward by the right square, so it cancels
+        // and the union outline is the single 20x10 outer rectangle.
+        let mut entities = rect_entities(0.0, 0.0, 10.0, 10.0);
+        entities.extend(rect_entities(10.0, 0.0, 20.0, 10.0));
+        let sketch = sketch_of(entities);
+        let set = extract_wires(&sketch, TOL).expect("adjacent squares merge");
+        assert_eq!(set.wire_count(), 1);
+        assert_eq!(set.outers.len(), 1);
+        assert!(set.holes[0].is_empty());
+        assert!((wire_area(&set.outers[0]) - 200.0).abs() < 1e-9);
+        // Merged to exactly one wire, so the single-wire API accepts it.
+        let wire = extract_wire(&sketch, TOL).expect("merged single wire");
+        assert!((wire_area(&wire) - 200.0).abs() < 1e-9);
+
+        // Same-direction sharing also cancels: draw the right square so
+        // its left edge runs upward too (same direction as the left
+        // square's right edge).
+        let mut entities = rect_entities(0.0, 0.0, 10.0, 10.0);
+        entities.extend(vec![
+            line(10.0, 0.0, 10.0, 10.0),
+            line(10.0, 10.0, 20.0, 10.0),
+            line(20.0, 10.0, 20.0, 0.0),
+            line(20.0, 0.0, 10.0, 0.0),
+        ]);
+        let set = extract_wires(&sketch_of(entities), TOL).expect("same-direction merge");
+        assert_eq!(set.wire_count(), 1);
+        assert_eq!(set.outers.len(), 1);
+        assert!((wire_area(&set.outers[0]) - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bore_sharing_full_top_edge_merges_to_single_outer() {
+        // Outer 20x10 (area 200) with a 20x5 bore sharing the full top
+        // edge (area 100): the shared top and the overlapping upper
+        // side pieces cancel, leaving the single outline of the
+        // remaining 20x5 strip -- outer minus bore, no hole wire.
+        let mut entities = rect_entities(0.0, 0.0, 20.0, 10.0);
+        entities.extend(rect_entities(0.0, 5.0, 20.0, 10.0));
+        let sketch = sketch_of(entities);
+        let set = extract_wires(&sketch, TOL).expect("bore sharing top merges");
+        assert_eq!(set.wire_count(), 1);
+        assert_eq!(set.outers.len(), 1);
+        assert!(set.holes[0].is_empty());
+        assert!((wire_area(&set.outers[0]) - 100.0).abs() < 1e-9);
+        assert_eq!(
+            sorted_corners(&set.outers[0]),
+            vec![(0.0, 0.0), (0.0, 5.0), (20.0, 0.0), (20.0, 5.0)]
+        );
+        let wire = extract_wire(&sketch, TOL).expect("merged single wire");
+        assert!((wire_area(&wire) - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bore_sharing_partial_top_edge_merges_to_notched_outer() {
+        // Partial overlap (T-touch along a subsegment): a 10x7 bore
+        // opening through the top edge of a 20x10 plate (area 200).
+        // The overlapped top subsegment x in [5, 15] cancels after
+        // splitting the plate top at the bore corners, leaving one
+        // notched outer of area 200 - 70 = 130 and no hole wire.
+        let mut entities = rect_entities(0.0, 0.0, 20.0, 10.0);
+        entities.extend(rect_entities(5.0, 3.0, 15.0, 10.0));
+        let set = extract_wires(&sketch_of(entities), TOL).expect("partial bore merges");
+        assert_eq!(set.wire_count(), 1);
+        assert_eq!(set.outers.len(), 1);
+        assert!(set.holes[0].is_empty());
+        assert!((wire_area(&set.outers[0]) - 130.0).abs() < 1e-9);
+        assert_eq!(
+            sorted_corners(&set.outers[0]),
+            vec![
+                (0.0, 0.0),
+                (0.0, 10.0),
+                (5.0, 3.0),
+                (5.0, 10.0),
+                (15.0, 3.0),
+                (15.0, 10.0),
+                (20.0, 0.0),
+                (20.0, 10.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn tube_profile_bore_open_at_cap_merges_to_single_outer() {
+        // Tube-style revolve profile (radius x height): a 10x20
+        // profile (area 200) with a 4x11 bore opening through its
+        // bottom cap (area 44), sharing the bottom subsegment
+        // x in [5, 9]. Wire-level sanity for the revolved C/notched
+        // profile: one outer of area 200 - 44 = 156, no hole wire,
+        // so a revolve of this single wire yields the tube wall
+        // instead of a solid profile minus a separately classified
+        // hole tool.
+        let mut entities = rect_entities(2.0, 0.0, 12.0, 20.0);
+        entities.extend(rect_entities(5.0, 0.0, 9.0, 11.0));
+        let set = extract_wires(&sketch_of(entities), TOL).expect("tube profile merges");
+        assert_eq!(set.wire_count(), 1);
+        assert_eq!(set.outers.len(), 1);
+        assert!(set.holes[0].is_empty());
+        assert!((wire_area(&set.outers[0]) - 156.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn point_only_touch_is_branching_wire() {
+        // Documented choice: a triangular bore whose apex touches the
+        // plate's top edge at a single point (no overlapped subsegment
+        // to cancel) is a degree-4 node after splitting, hence
+        // BranchingWire rather than a merged wire or a hole.
+        let mut entities = rect_entities(0.0, 0.0, 20.0, 10.0);
+        entities.extend(vec![
+            line(10.0, 10.0, 5.0, 3.0),
+            line(5.0, 3.0, 15.0, 3.0),
+            line(15.0, 3.0, 10.0, 10.0),
+        ]);
+        assert_eq!(
+            extract_wires(&sketch_of(entities), TOL),
+            Err(WireError::BranchingWire)
+        );
     }
 }
