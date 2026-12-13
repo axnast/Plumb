@@ -2,14 +2,22 @@
 
 A robust B-rep CAD kernel written in Rust, with a TypeScript/Three.js debugger.
 
-**Status: `v0.4.0` — Phase 4 (viewer and I/O).**
-Still not a usable CAD kernel: Phase 1 added the exact predicates every
-topology decision depends on, Phase 2 the curve and surface primitives plus the
-generic marching intersector, Phase 3 the arena B-rep, validator, trim-aware
-tessellation and analytic mass properties, and Phase 4 wires the viewer and
-exporters to the B-rep pipeline. The walking skeleton
-(Rust → WASM → Three.js → GitHub Pages), tolerance policy, evaluation protocol
-and OpenCascade oracle are unchanged.
+**Status: `v0.5.0` tagged — Phases 5–9 implemented.**
+Phase 1 added the exact predicates every topology decision depends on,
+Phase 2 the curve and surface primitives plus the generic marching
+intersector, Phase 3 the arena B-rep, validator, trim-aware tessellation
+and analytic mass properties, Phase 4 the viewer and exporters, Phase 5
+general booleans (BSP for planar solids, parameter-space arrangement for
+curved ones; pre-registered corpus gate passed: C1 1981/2000 = 99.05%
+within 1e-6 of OpenCascade, C2 210/210, zero panics), Phase 6 edge
+dress-up (fillets/chamfers: straight, rim, arc and plane–cylinder
+edges, sequential chains), Phase 7 sketching (constraints + solver,
+extrude/revolve features, feature-tree rebuild), Phase 8 STEP
+import/export and the sealed C5 held-out evaluation, and Phase 9
+hardening (structured-grid tessellation, fused mass quadrature,
+stitch performance, viewer dress-up). The walking skeleton
+(Rust → WASM → Three.js → GitHub Pages), tolerance policy, evaluation
+protocol and OpenCascade oracle are unchanged.
 
 ## What works today
 
@@ -22,16 +30,31 @@ and OpenCascade oracle are unchanged.
   intersector (`intersect_surfaces`), closed-form line/plane intersections
   against every analytic surface, adaptive curve sampling, and the `Mesh`
   exchange format with watertightness validation.
-- `plumb-topo`: the arena B-rep with typed indices, the validator, a box B-rep
-  primitive, trim-aware tessellation (watertight by construction) and analytic
-  mass properties by parameter-space quadrature.
+- `plumb-topo`: the arena B-rep with typed indices, the validator, box /
+  cylinder / cone / sphere / torus primitives, trim-aware tessellation
+  (structured grids for periodic parameter rectangles and sphere poles,
+  watertight by construction) and analytic mass properties by
+  parameter-space quadrature (Green's theorem, complement-region and
+  seam-slit handling included).
 - `plumb-ops`: a deterministic AABB BVH and the boolean engine
-  (`boolean_solids` for union/difference/intersection of planar solids via BSP,
-  plus a convex-specific intersection path), validated before it returns.
-- `plumb-io`: binary STL and Wavefront OBJ export.
-- `plumb-wasm` + `/web`: the box, rendered live, with wireframe, dimensions,
-  picking-free inspector stub, and STL download. Falls back to a TypeScript box
-  when the WASM bundle has not been built.
+  (`boolean_solids` BSP for planar solids, parameter-space arrangement
+  for curved ones, opt-in tolerant stitch merging), fillets and
+  chamfers (straight, rim, arc and plane–cylinder edges, sequential
+  chains with variable sizes), sketch-based features (extrude / sweep /
+  revolve with holes) and a deterministic feature-tree rebuild. Every
+  operation validates its result before returning.
+- `plumb-sketch`: sketch entities, constraints (coincident, horizontal,
+  vertical, distance, radius, angle, parallel, perpendicular, equal,
+  point-on-object, symmetric, fixed) with an analytic-Jacobian LM
+  solver, DOF analysis, and wire extraction (including shared-edge
+  merging for touching-bore profiles).
+- `plumb-io`: binary STL and Wavefront OBJ export, plus STEP AP214
+  write/read for the analytic subset (plane/cylinder/cone/sphere/torus,
+  line/circle/ellipse, pcurves and per-solid colours on write;
+  B-spline curves/surfaces and hyperbolas imported by subdivision).
+- `plumb-wasm` + `/web`: primitives, booleans and edge dress-up rendered
+  live, with STL download. Falls back to a TypeScript approximation when
+  the WASM bundle has not been built.
 - `oracle/`: a pinned OpenCascade (OCP) JSON-lines oracle for volume, area and
   validity.
 - `docs/`: architecture, tolerance policy, decisions log, pre-registered
