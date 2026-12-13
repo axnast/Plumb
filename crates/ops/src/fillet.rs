@@ -2491,6 +2491,694 @@ pub fn fillet_arc_edge(
     Ok(result)
 }
 
+/// Fillet a straight edge shared by one planar face and one
+/// cylindrical face whose axis is parallel to the edge (the straight
+/// analogue of [`fillet_arc_edge`]): the patch is a cylinder sector
+/// whose axis runs through the cross-section arc centres, trimmed by
+/// the meridian planes at the edge ends. Endpoint faces must be
+/// planar and perpendicular to the edge. Convex edges remove the
+/// corner prism; reflex edges gain the mirror round. General
+/// rolling-ball surface fillets (arbitrary surface pairs, curved
+/// edges) remain unsupported.
+pub fn fillet_plane_cylinder_edge(
+    brep: &Brep,
+    edge: EdgeId,
+    radius: f64,
+    tol: Tol,
+) -> Result<Brep, FilletError> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Err(FilletError::InvalidRadius { value: radius });
+    }
+    let edge_ref = *brep.edge(edge).ok_or(FilletError::DanglingReference)?;
+    if !matches!(brep.curve(edge_ref.curve), Some(CurveGeom::Line(_))) {
+        return Err(FilletError::NonStraightEdge);
+    }
+    let mut adjacent: Vec<usize> = Vec::new();
+    for (index, face) in brep.faces.iter().enumerate() {
+        for &loop_id in &face.loops {
+            let loop_ = brep.loop_(loop_id).ok_or(FilletError::DanglingReference)?;
+            for &coedge_id in &loop_.coedges {
+                let coedge = brep
+                    .coedge(coedge_id)
+                    .ok_or(FilletError::DanglingReference)?;
+                if coedge.edge == edge && !adjacent.contains(&index) {
+                    adjacent.push(index);
+                }
+            }
+        }
+    }
+    if adjacent.len() != 2 {
+        return Err(FilletError::DegenerateEdge);
+    }
+    let mut cap_index: Option<usize> = None;
+    let mut lat_index: Option<usize> = None;
+    for &index in &adjacent {
+        match brep.surface(brep.faces[index].surface) {
+            Some(SurfaceGeom::Plane(_)) => cap_index = Some(index),
+            Some(SurfaceGeom::Cylinder(_)) => lat_index = Some(index),
+            Some(SurfaceGeom::Cone(_)) => lat_index = Some(index),
+            _ => {
+                return Err(FilletError::NonPlanarFace {
+                    face: FaceId(index as u32),
+                });
+            }
+        }
+    }
+    let (cap_index, lat_index) = match (cap_index, lat_index) {
+        (Some(cap), Some(lat)) => (cap, lat),
+        _ => return Err(FilletError::DegenerateEdge),
+    };
+    let scope_fail = |lat_index: usize| FilletError::NonPlanarFace {
+        face: FaceId(lat_index as u32),
+    };
+    let cap_face = &brep.faces[cap_index];
+    let lat_face = &brep.faces[lat_index];
+    let plane = brep
+        .surface(cap_face.surface)
+        .and_then(SurfaceGeom::as_plane)
+        .copied()
+        .ok_or(FilletError::DegenerateEdge)?;
+    let lat_geom = match brep.surface(lat_face.surface) {
+        Some(geom @ (SurfaceGeom::Cylinder(_) | SurfaceGeom::Cone(_))) => *geom,
+        _ => return Err(FilletError::DegenerateEdge),
+    };
+    let (lat_axis, lat_origin) = match lat_geom {
+        SurfaceGeom::Cylinder(cylinder) => (cylinder.axis, cylinder.origin),
+        SurfaceGeom::Cone(cone) => (cone.axis, cone.apex),
+        _ => unreachable!("checked above"),
+    };
+    let end_points = [
+        brep.vertex(edge_ref.v0)
+            .ok_or(FilletError::DanglingReference)?
+            .point,
+        brep.vertex(edge_ref.v1)
+            .ok_or(FilletError::DanglingReference)?
+            .point,
+    ];
+    if edge_ref.v0 == edge_ref.v1 {
+        return Err(scope_fail(lat_index));
+    }
+    let edge_dir = (end_points[1] - end_points[0])
+        .normalized()
+        .ok_or(FilletError::DegenerateEdge)?;
+    if (end_points[1] - end_points[0])
+        .length()
+        .partial_cmp(&(tol.len))
+        != Some(std::cmp::Ordering::Greater)
+    {
+        return Err(FilletError::DegenerateEdge);
+    }
+    // Cylinder (and cone generatrix) must run parallel to the edge.
+    let axis_plane_tol = 1e-6; // numeric-const: axis/edge parallelism tolerance
+    if lat_axis.dot(edge_dir).abs() < 1.0 - axis_plane_tol {
+        return Err(scope_fail(lat_index));
+    }
+    // Cylinder radius (cone: local radius at the edge); the edge lies
+    // on the lateral surface.
+    let rim_radius = match lat_geom {
+        SurfaceGeom::Cylinder(cylinder) => cylinder.radius,
+        SurfaceGeom::Cone(cone) => {
+            let (uv, distance) = cone.closest_point(end_points[0]);
+            if distance > tol.len * 4.0 {
+                return Err(scope_fail(lat_index));
+            }
+            uv.y * cone.half_angle.cos()
+        }
+        _ => unreachable!("checked above"),
+    };
+    if rim_radius.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater) {
+        return Err(scope_fail(lat_index));
+    }
+    let arc_ends = [edge_ref.v0, edge_ref.v1];
+    let mut radials: Vec<Vec3> = Vec::with_capacity(2);
+    for &point in &end_points {
+        let rel = point - lat_origin;
+        let radial = rel - lat_axis * rel.dot(lat_axis);
+        if (radial.length() - rim_radius).abs() > tol.len * 4.0 {
+            return Err(scope_fail(lat_index));
+        }
+        radials.push(radial.normalized().ok_or(FilletError::DegenerateEdge)?);
+    }
+    let e_r = [radials[0], radials[1]];
+
+    // Meridian cross-section at the start endpoint, as in
+    // `fillet_arc_edge`.
+    let cap_out = if cap_face.same_sense {
+        plane.normal()
+    } else {
+        -plane.normal()
+    };
+    let lat_uv = lat_geom
+        .invert(end_points[0])
+        .unwrap_or_else(|| lat_geom.closest_point(end_points[0]).0);
+    let lat_surf_normal = lat_geom.normal(lat_uv).ok_or(FilletError::DegenerateEdge)?;
+    let lat_out = if lat_face.same_sense {
+        lat_surf_normal
+    } else {
+        -lat_surf_normal
+    };
+    let rim_sense = |face_index: usize| -> Result<bool, FilletError> {
+        let face = &brep.faces[face_index];
+        let mut found: Option<bool> = None;
+        for &loop_id in &face.loops {
+            let loop_ = brep.loop_(loop_id).ok_or(FilletError::DanglingReference)?;
+            for &coedge_id in &loop_.coedges {
+                let coedge = brep
+                    .coedge(coedge_id)
+                    .ok_or(FilletError::DanglingReference)?;
+                if coedge.edge == edge {
+                    if found.is_some() {
+                        return Err(FilletError::DegenerateEdge);
+                    }
+                    found = Some(coedge.sense);
+                }
+            }
+        }
+        found.ok_or(FilletError::DegenerateEdge)
+    };
+    let cap_sense = rim_sense(cap_index)?;
+    let lat_sense = rim_sense(lat_index)?;
+    let tangent_dir = edge_dir;
+    let inward_cap = cap_out
+        .cross(if cap_sense { tangent_dir } else { -tangent_dir })
+        .normalized()
+        .ok_or(FilletError::DegenerateEdge)?;
+    let inward_lat = lat_out
+        .cross(if lat_sense { tangent_dir } else { -tangent_dir })
+        .normalized()
+        .ok_or(FilletError::DegenerateEdge)?;
+    let step_cap = inward_cap.dot(lat_out);
+    let step_lat = inward_lat.dot(cap_out);
+    if step_cap.abs() <= tol.ang || step_lat.abs() <= tol.ang {
+        return Err(FilletError::DegenerateEdge);
+    }
+    let reflex = if step_cap < 0.0 && step_lat < 0.0 {
+        false
+    } else if step_cap > 0.0 && step_lat > 0.0 {
+        true
+    } else {
+        return Err(FilletError::NonConvex);
+    };
+    let ic_dot = inward_cap.dot(e_r[0]);
+    let meridian_tol = 1e-6; // numeric-const: meridian-plane tolerance
+    if ic_dot.abs() < 0.5 || inward_lat.dot(tangent_dir).abs() > meridian_tol {
+        return Err(FilletError::DegenerateEdge);
+    }
+    let s = if reflex { 1.0 } else { -1.0 };
+    // Cross-section at the start end (basis: e_r[0] radial, cap_out,
+    // both perpendicular to the edge): the arc centre O sits at signed
+    // distance s*r from the cap plane and at distance R + s*r from
+    // the cylinder axis point C0. With V = end_points[0] on both
+    // traces, O = V + alpha*inward_cap + s*r*cap_out and
+    // |O - C0|^2 = (R + s*r)^2 is quadratic in alpha; take the
+    // smaller positive root (the near tangent point).
+    let c0 = end_points[0] - e_r[0] * rim_radius;
+    let c1 = end_points[1] - e_r[1] * rim_radius;
+    let w = e_r[0] * rim_radius + cap_out * (s * radius);
+    let target_r = rim_radius + s * radius;
+    if target_r.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater) {
+        return Err(FilletError::RadiusTooLarge { radius });
+    }
+    let bq = w.dot(inward_cap);
+    let cq = w.length_squared() - target_r * target_r;
+    let disc = bq * bq - cq;
+    if disc.partial_cmp(&(0.0)) != Some(std::cmp::Ordering::Greater) {
+        return Err(FilletError::DegenerateEdge);
+    }
+    let sq = disc.sqrt();
+    let alpha1 = -bq + sq;
+    let alpha2 = -bq - sq;
+    let alpha = if alpha2 > 0.0 && (alpha1 <= 0.0 || alpha2 < alpha1) {
+        alpha2
+    } else {
+        alpha1
+    };
+    if alpha.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater) {
+        return Err(FilletError::RadiusTooLarge { radius });
+    }
+    let cap_pts = [
+        end_points[0] + inward_cap * alpha,
+        end_points[1] + inward_cap * alpha,
+    ];
+    let arc_centres = [
+        end_points[0] + inward_cap * alpha + cap_out * (s * radius),
+        end_points[1] + inward_cap * alpha + cap_out * (s * radius),
+    ];
+    let lat_pts = [
+        c0 + (arc_centres[0] - c0)
+            .normalized()
+            .ok_or(FilletError::DegenerateEdge)?
+            * rim_radius,
+        c1 + (arc_centres[1] - c1)
+            .normalized()
+            .ok_or(FilletError::DegenerateEdge)?
+            * rim_radius,
+    ];
+    let lat_tangent_distance = (lat_pts[0] - end_points[0]).dot(inward_lat);
+    if lat_tangent_distance.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater) {
+        return Err(FilletError::RadiusTooLarge { radius });
+    }
+
+    // Endpoint faces: exactly one other face at each end, planar and
+    // perpendicular to the edge (its normal parallel to the edge).
+    let mut edge_owners: std::collections::BTreeMap<EdgeId, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (face_index, face) in brep.faces.iter().enumerate() {
+        for &loop_id in &face.loops {
+            let loop_ = brep.loop_(loop_id).ok_or(FilletError::DanglingReference)?;
+            for &coedge_id in &loop_.coedges {
+                let coedge = brep
+                    .coedge(coedge_id)
+                    .ok_or(FilletError::DanglingReference)?;
+                let owners = edge_owners.entry(coedge.edge).or_default();
+                if !owners.contains(&face_index) {
+                    owners.push(face_index);
+                }
+            }
+        }
+    }
+    let mut endpoint_at: [usize; 2] = [cap_index, cap_index];
+    for end_idx in 0..2 {
+        let vertex = arc_ends[end_idx];
+        let mut candidates: Vec<usize> = Vec::new();
+        for (face_index, face) in brep.faces.iter().enumerate() {
+            if face_index == cap_index || face_index == lat_index {
+                continue;
+            }
+            let mut incident = false;
+            for &loop_id in &face.loops {
+                let loop_ = brep.loop_(loop_id).ok_or(FilletError::DanglingReference)?;
+                for &coedge_id in &loop_.coedges {
+                    let coedge = brep
+                        .coedge(coedge_id)
+                        .ok_or(FilletError::DanglingReference)?;
+                    let incident_edge = brep
+                        .edge(coedge.edge)
+                        .ok_or(FilletError::DanglingReference)?;
+                    if incident_edge.v0 == vertex || incident_edge.v1 == vertex {
+                        incident = true;
+                    }
+                }
+            }
+            if incident {
+                candidates.push(face_index);
+            }
+        }
+        if candidates.len() != 1 {
+            return Err(FilletError::DegenerateEdge);
+        }
+        let endpoint_face = candidates[0];
+        let endpoint_surface = brep
+            .surface(brep.faces[endpoint_face].surface)
+            .copied()
+            .ok_or(FilletError::DanglingReference)?;
+        let endpoint_plane = endpoint_surface
+            .as_plane()
+            .copied()
+            .ok_or(FilletError::DegenerateEdge)?;
+        let axis_plane_tol = 1e-6; // numeric-const: endpoint-plane parallelism tolerance
+        if endpoint_plane.normal().dot(edge_dir).abs() < 1.0 - axis_plane_tol
+            || (endpoint_plane.origin - end_points[end_idx])
+                .dot(endpoint_plane.normal())
+                .abs()
+                > tol.len * 4.0
+        {
+            return Err(FilletError::DegenerateEdge);
+        }
+        endpoint_at[end_idx] = endpoint_face;
+    }
+
+    let mut sub_map: std::collections::BTreeMap<(u32, u32), RimSub> =
+        std::collections::BTreeMap::new();
+    for (edge_index, orig) in brep.edges.iter().enumerate() {
+        let this_edge = EdgeId(edge_index as u32);
+        if this_edge == edge {
+            continue;
+        }
+        let Some(owners) = edge_owners.get(&this_edge) else {
+            continue;
+        };
+        for end_idx in 0..2 {
+            let vertex = arc_ends[end_idx];
+            if orig.v0 != vertex && orig.v1 != vertex {
+                continue;
+            }
+            if orig.v0 == orig.v1 {
+                return Err(FilletError::DegenerateEdge);
+            }
+            let has_cap = owners.contains(&cap_index);
+            let has_lat = owners.contains(&lat_index);
+            let others_ok = owners.iter().all(|&owner| {
+                owner == cap_index || owner == lat_index || owner == endpoint_at[end_idx]
+            });
+            let sub = if has_cap && !has_lat && others_ok {
+                RimSub::Cap
+            } else if has_lat && !has_cap && others_ok {
+                RimSub::Lat
+            } else {
+                return Err(FilletError::DegenerateEdge);
+            };
+            let tangent_pt = match sub {
+                RimSub::Cap => cap_pts[end_idx],
+                RimSub::Lat => lat_pts[end_idx],
+            };
+            let other = if orig.v0 == vertex { orig.v1 } else { orig.v0 };
+            let other_point = brep
+                .vertex(other)
+                .ok_or(FilletError::DanglingReference)?
+                .point;
+            if matches!(brep.curve(orig.curve), Some(CurveGeom::Line(_))) {
+                if point_segment_distance(tangent_pt, end_points[end_idx], other_point)
+                    > tol.len * 4.0
+                {
+                    return Err(FilletError::DegenerateEdge);
+                }
+                let to_tangent = tangent_pt - end_points[end_idx];
+                let to_tangent_len = to_tangent.length();
+                let dir = to_tangent.normalized().ok_or(FilletError::DegenerateEdge)?;
+                let extent = (other_point - end_points[end_idx]).dot(dir);
+                if extent.partial_cmp(&(to_tangent_len + tol.len))
+                    != Some(std::cmp::Ordering::Greater)
+                {
+                    return Err(FilletError::RadiusTooLarge { radius });
+                }
+            } else if let Some(curve_geom) = brep.curve(orig.curve) {
+                // Curved incident edge (e.g. the rim arc at the edge
+                // end): the tangent point must lie on the curve within
+                // its parameter range, short of the far vertex.
+                let t_tan = curve_geom.closest_point(tangent_pt).0;
+                let t_vertex = if orig.v0 == vertex { orig.t0 } else { orig.t1 };
+                let t_other = if orig.v0 == vertex { orig.t1 } else { orig.t0 };
+                if curve_geom.eval(t_tan).distance(tangent_pt) > tol.len * 4.0
+                    || (t_tan - t_vertex).abs() >= (t_other - t_vertex).abs() - tol.ang
+                {
+                    return Err(FilletError::RadiusTooLarge { radius });
+                }
+            } else {
+                return Err(FilletError::DegenerateEdge);
+            }
+            sub_map.insert((this_edge.0, vertex.0), sub);
+        }
+    }
+
+    let shell_index = brep
+        .shells
+        .iter()
+        .position(|shell| {
+            shell.faces.contains(&FaceId(cap_index as u32))
+                && shell.faces.contains(&FaceId(lat_index as u32))
+        })
+        .ok_or(FilletError::DegenerateEdge)?;
+
+    // Patch: cylinder through the arc centres, axis along the edge.
+    let patch_geom = {
+        let cyl =
+            Cylinder::new(arc_centres[0], edge_dir, radius).ok_or(FilletError::DegenerateEdge)?;
+        SurfaceGeom::Cylinder(cyl)
+    };
+    let mid_pt = (cap_pts[0] + lat_pts[0]) * 0.5;
+    let rel_mid = (mid_pt - arc_centres[0])
+        .normalized()
+        .ok_or(FilletError::DegenerateEdge)?;
+    let desired_outward = if reflex { -rel_mid } else { rel_mid };
+    let mid_uv = patch_geom
+        .invert(mid_pt)
+        .unwrap_or_else(|| patch_geom.closest_point(mid_pt).0);
+    let patch_surf_normal = patch_geom
+        .normal(mid_uv)
+        .ok_or(FilletError::DegenerateEdge)?;
+    let patch_same_sense = patch_surf_normal.dot(desired_outward) > 0.0;
+
+    let mut builder = BrepBuilder::new();
+    let cap_vertices = [
+        builder.add_vertex(cap_pts[0], tol.len),
+        builder.add_vertex(cap_pts[1], tol.len),
+    ];
+    let lat_vertices = [
+        builder.add_vertex(lat_pts[0], tol.len),
+        builder.add_vertex(lat_pts[1], tol.len),
+    ];
+    let cap_curve_id = builder.add_curve(CurveGeom::Line(
+        Line::new(cap_pts[0], cap_pts[1] - cap_pts[0]).ok_or(FilletError::DegenerateEdge)?,
+    ));
+    let cap_arc_edge = builder.add_edge(
+        cap_curve_id,
+        cap_vertices[0],
+        cap_vertices[1],
+        0.0,
+        cap_pts[0].distance(cap_pts[1]),
+        tol.len,
+    );
+    let lat_curve_id = builder.add_curve(CurveGeom::Line(
+        Line::new(lat_pts[0], lat_pts[1] - lat_pts[0]).ok_or(FilletError::DegenerateEdge)?,
+    ));
+    let lat_arc_edge = builder.add_edge(
+        lat_curve_id,
+        lat_vertices[0],
+        lat_vertices[1],
+        0.0,
+        lat_pts[0].distance(lat_pts[1]),
+        tol.len,
+    );
+    let meridian_edge =
+        |builder: &mut BrepBuilder, end_idx: usize| -> Result<EdgeId, FilletError> {
+            let curve_id = builder.add_curve(CurveGeom::Line(
+                Line::new(cap_pts[end_idx], lat_pts[end_idx] - cap_pts[end_idx])
+                    .ok_or(FilletError::DegenerateEdge)?,
+            ));
+            Ok(builder.add_edge(
+                curve_id,
+                cap_vertices[end_idx],
+                lat_vertices[end_idx],
+                0.0,
+                cap_pts[end_idx].distance(lat_pts[end_idx]),
+                tol.len,
+            ))
+        };
+    let meridian_edge0 = meridian_edge(&mut builder, 0)?;
+    let meridian_edge1 = meridian_edge(&mut builder, 1)?;
+    let meridian_edges = [meridian_edge0, meridian_edge1];
+    let patch_surface = builder.add_surface(patch_geom);
+
+    let tangent_vertex_for = |old: VertexId, sub: RimSub| -> Option<VertexId> {
+        let end_idx = if old == arc_ends[0] {
+            0
+        } else if old == arc_ends[1] {
+            1
+        } else {
+            return None;
+        };
+        Some(match sub {
+            RimSub::Cap => cap_vertices[end_idx],
+            RimSub::Lat => lat_vertices[end_idx],
+        })
+    };
+    let tangent_point_for = |old: VertexId, sub: RimSub| -> Option<Vec3> {
+        let end_idx = if old == arc_ends[0] {
+            0
+        } else if old == arc_ends[1] {
+            1
+        } else {
+            return None;
+        };
+        Some(match sub {
+            RimSub::Cap => cap_pts[end_idx],
+            RimSub::Lat => lat_pts[end_idx],
+        })
+    };
+
+    let mut vertex_map: std::collections::BTreeMap<VertexId, VertexId> =
+        std::collections::BTreeMap::new();
+    let mut edge_map: std::collections::BTreeMap<EdgeId, EdgeId> =
+        std::collections::BTreeMap::new();
+    let mut surface_map: std::collections::BTreeMap<SurfaceId, SurfaceId> =
+        std::collections::BTreeMap::new();
+    let mut new_face_ids: Vec<FaceId> = Vec::with_capacity(brep.faces.len());
+
+    for (face_index, face) in brep.faces.iter().enumerate() {
+        let mapped_surface = match surface_map.get(&face.surface) {
+            Some(&mapped) => mapped,
+            None => {
+                let geometry = *brep
+                    .surface(face.surface)
+                    .ok_or(FilletError::DanglingReference)?;
+                let mapped = builder.add_surface(geometry);
+                surface_map.insert(face.surface, mapped);
+                mapped
+            }
+        };
+        let mut loop_ids: Vec<plumb_topo::LoopId> = Vec::with_capacity(face.loops.len());
+        for &loop_id in &face.loops {
+            let loop_ = brep.loop_(loop_id).ok_or(FilletError::DanglingReference)?;
+            let mut uses: Vec<(EdgeId, bool)> = Vec::with_capacity(loop_.coedges.len() + 2);
+            for (coedge_pos, &coedge_id) in loop_.coedges.iter().enumerate() {
+                let coedge = brep
+                    .coedge(coedge_id)
+                    .ok_or(FilletError::DanglingReference)?;
+                let new_edge = if coedge.edge == edge {
+                    if face_index == cap_index {
+                        cap_arc_edge
+                    } else if face_index == lat_index {
+                        lat_arc_edge
+                    } else {
+                        return Err(FilletError::DegenerateEdge);
+                    }
+                } else if let Some(&mapped) = edge_map.get(&coedge.edge) {
+                    mapped
+                } else {
+                    let orig = *brep
+                        .edge(coedge.edge)
+                        .ok_or(FilletError::DanglingReference)?;
+                    let curve_geom = *brep
+                        .curve(orig.curve)
+                        .ok_or(FilletError::DanglingReference)?;
+                    let endpoint =
+                        |builder: &mut BrepBuilder,
+                         vertex_map: &mut std::collections::BTreeMap<VertexId, VertexId>,
+                         old: VertexId,
+                         this_edge: EdgeId|
+                         -> Result<VertexId, FilletError> {
+                            if old == arc_ends[0] || old == arc_ends[1] {
+                                let sub = sub_map
+                                    .get(&(this_edge.0, old.0))
+                                    .copied()
+                                    .ok_or(FilletError::DegenerateEdge)?;
+                                return tangent_vertex_for(old, sub)
+                                    .ok_or(FilletError::DegenerateEdge);
+                            }
+                            Ok(match vertex_map.get(&old) {
+                                Some(&mapped) => mapped,
+                                None => {
+                                    let point = brep
+                                        .vertex(old)
+                                        .ok_or(FilletError::DanglingReference)?
+                                        .point;
+                                    let mapped = builder.add_vertex(point, tol.len);
+                                    vertex_map.insert(old, mapped);
+                                    mapped
+                                }
+                            })
+                        };
+                    let new_v0 = endpoint(&mut builder, &mut vertex_map, orig.v0, coedge.edge)?;
+                    let new_v1 = endpoint(&mut builder, &mut vertex_map, orig.v1, coedge.edge)?;
+                    let (mut t0, mut t1) = (orig.t0, orig.t1);
+                    if orig.v0 == arc_ends[0] || orig.v0 == arc_ends[1] {
+                        let sub = sub_map
+                            .get(&(coedge.edge.0, orig.v0.0))
+                            .copied()
+                            .ok_or(FilletError::DegenerateEdge)?;
+                        let point =
+                            tangent_point_for(orig.v0, sub).ok_or(FilletError::DegenerateEdge)?;
+                        t0 = curve_geom.closest_point(point).0;
+                        if curve_geom.eval(t0).distance(point) > tol.len * 4.0 {
+                            return Err(FilletError::DegenerateEdge);
+                        }
+                    }
+                    if orig.v1 == arc_ends[0] || orig.v1 == arc_ends[1] {
+                        let sub = sub_map
+                            .get(&(coedge.edge.0, orig.v1.0))
+                            .copied()
+                            .ok_or(FilletError::DegenerateEdge)?;
+                        let point =
+                            tangent_point_for(orig.v1, sub).ok_or(FilletError::DegenerateEdge)?;
+                        t1 = curve_geom.closest_point(point).0;
+                        if curve_geom.eval(t1).distance(point) > tol.len * 4.0 {
+                            return Err(FilletError::DegenerateEdge);
+                        }
+                    }
+                    if (t1 - t0).partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater) {
+                        return Err(FilletError::DegenerateEdge);
+                    }
+                    let curve_id = builder.add_curve(curve_geom);
+                    let mapped = builder.add_edge(curve_id, new_v0, new_v1, t0, t1, orig.tol);
+                    edge_map.insert(coedge.edge, mapped);
+                    mapped
+                };
+                uses.push((new_edge, coedge.sense));
+                let trans_edge = *brep
+                    .edge(coedge.edge)
+                    .ok_or(FilletError::DanglingReference)?;
+                let trans_vertex = if coedge.sense {
+                    trans_edge.v1
+                } else {
+                    trans_edge.v0
+                };
+                let end_idx = if trans_vertex == arc_ends[0] {
+                    Some(0usize)
+                } else if trans_vertex == arc_ends[1] {
+                    Some(1usize)
+                } else {
+                    None
+                };
+                if let Some(end_idx) = end_idx {
+                    if face_index == endpoint_at[end_idx] {
+                        let next_id = loop_.coedges[(coedge_pos + 1) % loop_.coedges.len()];
+                        let next_coedge =
+                            brep.coedge(next_id).ok_or(FilletError::DanglingReference)?;
+                        let prev_sub = sub_map
+                            .get(&(coedge.edge.0, trans_vertex.0))
+                            .copied()
+                            .ok_or(FilletError::DegenerateEdge)?;
+                        let next_sub = sub_map
+                            .get(&(next_coedge.edge.0, trans_vertex.0))
+                            .copied()
+                            .ok_or(FilletError::DegenerateEdge)?;
+                        let prev_vertex = tangent_vertex_for(trans_vertex, prev_sub)
+                            .ok_or(FilletError::DegenerateEdge)?;
+                        let next_vertex = tangent_vertex_for(trans_vertex, next_sub)
+                            .ok_or(FilletError::DegenerateEdge)?;
+                        if prev_vertex == cap_vertices[end_idx]
+                            && next_vertex == lat_vertices[end_idx]
+                        {
+                            uses.push((meridian_edges[end_idx], true));
+                        } else if prev_vertex == lat_vertices[end_idx]
+                            && next_vertex == cap_vertices[end_idx]
+                        {
+                            uses.push((meridian_edges[end_idx], false));
+                        } else {
+                            return Err(FilletError::DegenerateEdge);
+                        }
+                    }
+                }
+            }
+            loop_ids.push(builder.add_loop(&uses));
+        }
+        new_face_ids.push(builder.add_face(mapped_surface, face.same_sense, &loop_ids, face.tol));
+    }
+
+    let patch_loop = if cap_sense {
+        builder.add_loop(&[
+            (cap_arc_edge, false),
+            (meridian_edge0, true),
+            (lat_arc_edge, true),
+            (meridian_edge1, false),
+        ])
+    } else {
+        builder.add_loop(&[
+            (cap_arc_edge, true),
+            (meridian_edge1, true),
+            (lat_arc_edge, false),
+            (meridian_edge0, false),
+        ])
+    };
+    let patch_face = builder.add_face(patch_surface, patch_same_sense, &[patch_loop], tol.len);
+
+    for (shell_idx, shell) in brep.shells.iter().enumerate() {
+        let mut faces: Vec<FaceId> = shell
+            .faces
+            .iter()
+            .map(|face_id| new_face_ids[face_id.index()])
+            .collect();
+        if shell_idx == shell_index {
+            faces.push(patch_face);
+        }
+        builder.add_shell(&faces, shell.orientation);
+    }
+    let result = builder.finish().map_err(|_| FilletError::DegenerateEdge)?;
+    validate(&result).map_err(FilletError::InvalidResult)?;
+    Ok(result)
+}
+
 /// Fillet the straight `edge` of `brep` with the given `radius`: a convex
 /// edge loses its corner prism, a reflex (concave) edge gains the mirror
 /// prism as a round.
@@ -2568,6 +3256,36 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
                     return fillet_rim_edge(brep, edge, radius, tol, &adjacent_indices, circle);
                 }
                 return fillet_arc_edge(brep, edge, radius, tol);
+            }
+        }
+    }
+    // Straight plane+cylinder edge with the cylinder axis parallel to
+    // the edge: dispatch to the cylindrical-patch assembly before the
+    // planar-only rejection below.
+    if adjacent_indices.len() == 2 && matches!(brep.curve(edge_ref.curve), Some(CurveGeom::Line(_)))
+    {
+        let mut planes = 0usize;
+        let mut cylinders = 0usize;
+        let mut lat_axis: Option<Vec3> = None;
+        for &index in &adjacent_indices {
+            match brep.surface(brep.faces[index].surface) {
+                Some(SurfaceGeom::Plane(_)) => planes += 1,
+                Some(SurfaceGeom::Cylinder(cylinder)) => {
+                    cylinders += 1;
+                    lat_axis = Some(cylinder.axis);
+                }
+                _ => {}
+            }
+        }
+        if planes == 1 && cylinders == 1 {
+            if let Some(axis_dir) = lat_axis {
+                let edge_dir = (end - start).normalized();
+                let parallel_tol = 1e-6; // numeric-const: cylinder-axis/edge parallelism tolerance
+                if let Some(dir) = edge_dir
+                    && dir.dot(axis_dir).abs() >= 1.0 - parallel_tol
+                {
+                    return fillet_plane_cylinder_edge(brep, edge, radius, tol);
+                }
             }
         }
     }
@@ -6335,6 +7053,62 @@ mod tests {
         assert!(matches!(
             fillet_edge(&brep, edge, 0.5, Tol::STANDARD),
             Err(FilletError::NonPlanarFace { .. })
+        ));
+    }
+    #[test]
+    fn half_cylinder_generatrix_edge_fillets_with_cylinder_patch() {
+        // The vertical generatrix edge at (0, 3) of the half-cylinder
+        // fixture: plane (rect) face meets the cylindrical face along
+        // a straight line with the cylinder axis parallel to it.
+        let brep = half_cylinder_brep(3.0, 4.0, 0.0);
+        validate(&brep).expect("fixture must validate");
+        let original = std::f64::consts::PI * 9.0 * 4.0 / 2.0;
+        let edge = find_edge_between(&brep, Vec3::new(0.0, 3.0, 0.0), Vec3::new(0.0, 3.0, 4.0));
+        let radius = 0.5;
+        let result = fillet_plane_cylinder_edge(&brep, edge, radius, Tol::STANDARD)
+            .expect("plane-cylinder fillet");
+        validate(&result).expect("result must validate");
+        let actual = volume(&result);
+        // Removed cross-section is inside the corner triangle
+        // (0,3)-(0,2.449)-(0.6,2.939) (area ~0.1653), swept over the
+        // 4mm edge length.
+        assert!(
+            actual < original,
+            "fillet must remove material: {actual} vs {original}"
+        );
+        assert!(
+            actual > original - 0.67, // numeric-const: corner-triangle area bound x edge length (analytic)
+            "{actual} vs {original}"
+        );
+        let cylinders = result
+            .surfaces
+            .iter()
+            .filter(|s| matches!(s, SurfaceGeom::Cylinder(_)))
+            .count();
+        assert!(
+            cylinders >= 2,
+            "fillet patch must be a cylinder surface, count={cylinders}"
+        );
+        let tol = Tol::new(1e-3, plumb_math::TOL_ANG); // numeric-const: coarse tolerance keeps the test fast
+        let mesh = tessellate(&result, tol).expect("tessellate");
+        assert!(
+            mesh.is_watertight(),
+            "plane-cylinder fillet tessellation must be watertight"
+        );
+        // Dispatch through `fillet_edge` reaches the same result.
+        let dispatched =
+            fillet_edge(&brep, edge, radius, Tol::STANDARD).expect("dispatched fillet");
+        assert_eq!(volume(&dispatched), actual);
+    }
+
+    #[test]
+    fn plane_cylinder_fillet_too_large_is_rejected() {
+        let brep = half_cylinder_brep(3.0, 4.0, 0.0);
+        let edge = find_edge_between(&brep, Vec3::new(0.0, 3.0, 0.0), Vec3::new(0.0, 3.0, 4.0));
+        // Radius reaching the cylinder axis (R - r <= 0 at r = 3.5).
+        assert!(matches!(
+            fillet_plane_cylinder_edge(&brep, edge, 3.5, Tol::STANDARD),
+            Err(FilletError::RadiusTooLarge { .. })
         ));
     }
 }
