@@ -578,11 +578,11 @@ pub fn boolean_volume(request: &str) -> Result<f64, JsValue> {
 /// Match tolerance (mm) when re-finding a target edge in an evolved B-rep.
 /// numeric-const: endpoints trimmed by a dress-up stay on the original
 /// supporting line up to construction noise, far below this.
-const EDGE_MATCH_TOL: f64 = 1e-6;
+const EDGE_MATCH_TOL: f64 = 1e-6; // numeric-const: dress-up edge relocation match tolerance (mm)
 
 /// Component tolerance on a *normalised* direction for "parallel to Z".
 /// numeric-const: `box_brep` edges are axis-exact by construction.
-const AXIS_PARALLEL_TOL: f64 = 1e-9;
+const AXIS_PARALLEL_TOL: f64 = 1e-9; // numeric-const: axis parallelism tolerance
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DressupOp {

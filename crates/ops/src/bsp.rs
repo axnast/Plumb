@@ -582,6 +582,11 @@ pub(crate) fn stitch(
         ids.dedup();
         ids
     };
+    // Built once per stitch: welding is finished above, so `welder.points`
+    // and `all_ids` never change while stitching (the builder never mutates
+    // the welder), and every T-junction pass can reuse this grid.
+    let jtol = junction_tol(tol);
+    let mut junction_grid = JunctionGrid::new(&all_ids, &welder.points, jtol);
     let mut builder = BrepBuilder::new();
     let mut edge_map: BTreeMap<(u32, u32), EdgeId> = BTreeMap::new();
     let mut vertex_map: BTreeMap<u32, VertexId> = BTreeMap::new();
@@ -610,8 +615,9 @@ pub(crate) fn stitch(
             &rings[0],
             &all_ids,
             &welder.points,
-            junction_tol(tol),
+            jtol,
             &exclude_for(0),
+            &mut junction_grid,
         );
         if ids.len() < 3 {
             continue;
@@ -656,13 +662,21 @@ pub(crate) fn stitch(
         let mut loops = Vec::with_capacity(rings.len());
         let mut all_edges = Vec::new();
         for (ring_index, ring) in rings.iter().enumerate() {
-            let ring_ids = resolve_t_junctions(
-                ring,
-                &all_ids,
-                &welder.points,
-                junction_tol(tol),
-                &exclude_for(ring_index),
-            );
+            // Ring 0 was already resolved above with identical arguments
+            // (`welder.points`/`all_ids` are unchanged in between), so reuse
+            // it instead of resolving the outer ring a second time.
+            let ring_ids = if ring_index == 0 {
+                ids.clone()
+            } else {
+                resolve_t_junctions(
+                    ring,
+                    &all_ids,
+                    &welder.points,
+                    jtol,
+                    &exclude_for(ring_index),
+                    &mut junction_grid,
+                )
+            };
             if ring_ids.len() < 3 && loops.is_empty() {
                 // Degenerate outer ring: skip the whole piece.
                 loops.clear();
@@ -788,6 +802,61 @@ fn junction_tol(tol: Tol) -> f64 {
     tol.len * 10.0
 }
 
+/// Spatial hash over the welded points for T-junction candidate gathering,
+/// built once per `stitch` call and reused across every ring and every
+/// fixed-point pass (the welded points do not change within a stitch).
+/// Each cell carries a stamp index into `stamps`; one generation value per
+/// edge replaces the per-edge cell-seen set, so a cell already visited for
+/// the current edge is skipped in O(1) instead of a tree insertion.
+struct JunctionGrid {
+    cell: f64,
+    /// Cell key -> (stamp index, point ids in the cell).
+    cells: Option<std::collections::HashMap<(i64, i64, i64), (u32, Vec<u32>)>>,
+    stamps: Vec<u32>,
+    generation: u32,
+}
+
+impl JunctionGrid {
+    fn new(all_ids: &[u32], points: &[Vec3], tol: f64) -> Self {
+        // numeric-const: grid cell is 256x the junction tolerance (unchanged
+        // from the per-pass construction this replaces).
+        let cell = tol * 256.0;
+        if all_ids.len() <= 8192 {
+            return Self {
+                cell,
+                cells: None,
+                stamps: Vec::new(),
+                generation: 0,
+            };
+        }
+        use std::collections::hash_map::Entry;
+        let mut cells: std::collections::HashMap<(i64, i64, i64), (u32, Vec<u32>)> =
+            std::collections::HashMap::new();
+        let mut next_index = 0u32;
+        for &id in all_ids {
+            let p = points[id as usize];
+            let key = (
+                (p.x / cell).floor() as i64,
+                (p.y / cell).floor() as i64,
+                (p.z / cell).floor() as i64,
+            );
+            match cells.entry(key) {
+                Entry::Occupied(mut entry) => entry.get_mut().1.push(id),
+                Entry::Vacant(entry) => {
+                    entry.insert((next_index, vec![id]));
+                    next_index += 1;
+                }
+            }
+        }
+        Self {
+            cell,
+            stamps: vec![0; next_index as usize],
+            generation: 0,
+            cells: Some(cells),
+        }
+    }
+}
+
 /// Insert any welded vertex that lies strictly inside an edge, in order.
 /// Vertices in `exclude` (another ring of the same face) are not inserted.
 ///
@@ -804,6 +873,7 @@ fn resolve_t_junctions(
     points: &[Vec3],
     tol: f64,
     exclude: &[u32],
+    grid: &mut JunctionGrid,
 ) -> Vec<u32> {
     let mut current = ids.to_vec();
     let mut first = true;
@@ -826,7 +896,7 @@ fn resolve_t_junctions(
             v.dedup();
             v
         };
-        let next = resolve_t_junctions_once(&current, all_ids, points, tol, &pass_exclude);
+        let next = resolve_t_junctions_once(&current, all_ids, points, tol, &pass_exclude, grid);
         first = false;
         if next.len() == current.len() {
             return next;
@@ -841,30 +911,19 @@ fn resolve_t_junctions_once(
     points: &[Vec3],
     tol: f64,
     exclude: &[u32],
+    grid: &mut JunctionGrid,
 ) -> Vec<u32> {
-    // For large welded sets, gather candidates through a spatial grid instead
-    // of scanning every point for every edge. Candidates are sorted and
-    // deduplicated before use, so hash iteration order cannot leak into the
-    // output.
-    let cell = tol * 256.0;
-    let grid: Option<std::collections::HashMap<(i64, i64, i64), Vec<u32>>> = if all_ids.len() > 8192
-    {
-        let mut grid: std::collections::HashMap<(i64, i64, i64), Vec<u32>> =
-            std::collections::HashMap::new();
-        for &id in all_ids {
-            let p = points[id as usize];
-            grid.entry((
-                (p.x / cell).floor() as i64,
-                (p.y / cell).floor() as i64,
-                (p.z / cell).floor() as i64,
-            ))
-            .or_default()
-            .push(id);
-        }
-        Some(grid)
-    } else {
-        None
-    };
+    // For large welded sets, gather candidates through the prebuilt spatial
+    // grid instead of scanning every point for every edge. Candidates are
+    // sorted and deduplicated before use, so hash iteration order cannot
+    // leak into the output.
+    let JunctionGrid {
+        cell,
+        cells,
+        stamps,
+        generation,
+    } = grid;
+    let cell = *cell;
     let cell_of = |p: Vec3| {
         (
             (p.x / cell).floor() as i64,
@@ -887,14 +946,25 @@ fn resolve_t_junctions_once(
         }
         // Candidate vertices: grid neighbourhood along the segment, or all.
         let mut candidates: Vec<u32> = Vec::new();
-        let use_grid = match &grid {
-            Some(grid) => {
+        let use_grid = match cells {
+            Some(cells) => {
+                // numeric-const: samples spaced at half a cell along the
+                // edge (unchanged).
                 let steps = (length_squared.sqrt() / (cell * 0.5)).ceil() as i64;
                 if steps > all_ids.len() as i64 {
                     false
                 } else {
-                    let mut seen: std::collections::BTreeSet<(i64, i64, i64)> =
-                        std::collections::BTreeSet::new();
+                    // One generation per edge: `stamps[idx] == generation`
+                    // marks a cell already gathered for this edge, exactly
+                    // the set the former per-edge seen-set held. Absent
+                    // cells have no stamp slot and are simply re-probed;
+                    // they contribute no candidates either way.
+                    *generation = generation.wrapping_add(1);
+                    if *generation == 0 {
+                        stamps.iter_mut().for_each(|stamp| *stamp = 0);
+                        *generation = 1;
+                    }
+                    let generation = *generation;
                     for step in 0..=steps {
                         let sample = p0.lerp(p1, step as f64 / steps.max(1) as f64);
                         let (cx, cy, cz) = cell_of(sample);
@@ -902,10 +972,11 @@ fn resolve_t_junctions_once(
                             for dy in -1..=1 {
                                 for dz in -1..=1 {
                                     let key = (cx + dx, cy + dy, cz + dz);
-                                    if !seen.insert(key) {
-                                        continue;
-                                    }
-                                    if let Some(ids_in_cell) = grid.get(&key) {
+                                    if let Some(&(index, ref ids_in_cell)) = cells.get(&key) {
+                                        if stamps[index as usize] == generation {
+                                            continue;
+                                        }
+                                        stamps[index as usize] = generation;
                                         candidates.extend(ids_in_cell.iter().copied());
                                     }
                                 }
