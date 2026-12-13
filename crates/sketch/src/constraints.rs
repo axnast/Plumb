@@ -35,7 +35,9 @@
 //!
 //! All of [`Constraint::Coincident`], [`Constraint::Horizontal`],
 //! [`Constraint::Vertical`], [`Constraint::Distance`],
-//! [`Constraint::Radius`] and [`Constraint::Angle`] are invariant under a
+//! [`Constraint::Radius`], [`Constraint::Angle`],
+//! [`Constraint::Parallel`], [`Constraint::Perpendicular`] and
+//! [`Constraint::Equal`] are invariant under a
 //! global translation of the sketch. Without an absolute anchor, a fully
 //! shaped sketch therefore
 //! always retains at least the two translation degrees of freedom.
@@ -406,6 +408,41 @@ pub enum Constraint {
         /// Target signed angle from A to B, in degrees.
         degrees: f64,
     },
+    /// Lines `a` and `b` are parallel (directions `start -> end`).
+    /// Residual: `cross(dir_a, dir_b) / (|dir_a| * |dir_b|)`, i.e. the
+    /// z-component of the cross product of the unit directions
+    /// (`sin` of the angle from A to B). Both entities must be lines
+    /// (see [`Constraint::validate`]), as for [`Constraint::Angle`].
+    Parallel {
+        /// First line (direction `start -> end`).
+        a: usize,
+        /// Second line (direction `start -> end`).
+        b: usize,
+    },
+    /// Lines `a` and `b` are perpendicular (directions `start -> end`).
+    /// Residual: `dot(dir_a, dir_b) / (|dir_a| * |dir_b|)`, i.e. the
+    /// dot product of the unit directions (`cos` of the angle from A
+    /// to B). Both entities must be lines (see
+    /// [`Constraint::validate`]), as for [`Constraint::Angle`].
+    Perpendicular {
+        /// First line (direction `start -> end`).
+        a: usize,
+        /// Second line (direction `start -> end`).
+        b: usize,
+    },
+    /// The measured size of `a` equals that of `b`: line length for
+    /// two lines, radius for two circles, or radius for two arcs.
+    /// Residual: `size(a) - size(b)`. The two entities must be of the
+    /// same kind (line/line, circle/circle or arc/arc); mixed kinds
+    /// (e.g. a line and a circle) and `Point` entities are rejected by
+    /// [`Constraint::validate`] — there is no line-length/circle-radius
+    /// comparison.
+    Equal {
+        /// First entity.
+        a: usize,
+        /// Second entity, of the same kind as `a`.
+        b: usize,
+    },
 }
 
 impl Constraint {
@@ -418,7 +455,10 @@ impl Constraint {
             | Self::Vertical(_)
             | Self::Distance { .. }
             | Self::Radius { .. }
-            | Self::Angle { .. } => 1,
+            | Self::Angle { .. }
+            | Self::Parallel { .. }
+            | Self::Perpendicular { .. }
+            | Self::Equal { .. } => 1,
         }
     }
 
@@ -444,9 +484,11 @@ impl Constraint {
 
     /// Check that every entity index exists, every [`PointRef`] is valid
     /// for its entity kind, the entity kind suits the constraint (e.g.
-    /// horizontal/vertical/angle need a line, radius needs a circle or
-    /// arc), and dimensional values are sane (finite; distance `>= 0`;
-    /// radius `> 0`; angle `|degrees| <= 180`).
+    /// horizontal/vertical/angle/parallel/perpendicular need a line,
+    /// radius needs a circle or arc, equal needs two entities of the
+    /// same kind: line/line, circle/circle or arc/arc), and dimensional
+    /// values are sane (finite; distance `>= 0`; radius `> 0`; angle
+    /// `|degrees| <= 180`).
     ///
     /// # Errors
     /// Returns the appropriate [`SolveError`] variant on the first problem.
@@ -515,6 +557,41 @@ impl Constraint {
                         entity: entity_a,
                         constraint: "angle",
                         value: degrees,
+                    });
+                }
+            }
+            Self::Parallel { a, b } => {
+                check_line(sketch, a, "parallel")?;
+                check_line(sketch, b, "parallel")?;
+            }
+            Self::Perpendicular { a, b } => {
+                check_line(sketch, a, "perpendicular")?;
+                check_line(sketch, b, "perpendicular")?;
+            }
+            Self::Equal { a, b } => {
+                let kind_a = check_entity(sketch, a)?;
+                let kind_b = check_entity(sketch, b)?;
+                // Only same-kind pairs compare: line lengths, circle
+                // radii or arc radii. A mixed pair (line/circle,
+                // circle/arc, ...) or a point has no common size, so
+                // it is rejected rather than compared across kinds.
+                let same_kind = matches!(
+                    (kind_a, kind_b),
+                    (Entity::Line { .. }, Entity::Line { .. })
+                        | (Entity::Circle { .. }, Entity::Circle { .. })
+                        | (Entity::Arc { .. }, Entity::Arc { .. })
+                );
+                if !same_kind {
+                    // Report the point entity if either is a point,
+                    // otherwise the second entity mismatching the first.
+                    let entity = if matches!(kind_a, Entity::Point(_)) {
+                        a
+                    } else {
+                        b
+                    };
+                    return Err(SolveError::InvalidEntityKind {
+                        entity,
+                        constraint: "equal",
                     });
                 }
             }
@@ -630,6 +707,66 @@ impl Constraint {
                     _ => vec![f64::NAN],
                 })
             }
+            Self::Parallel { a, b } => {
+                let dir_a = sketch
+                    .entities
+                    .get(a)
+                    .and_then(line_endpoints)
+                    .map(|(start, end)| end - start);
+                let dir_b = sketch
+                    .entities
+                    .get(b)
+                    .and_then(line_endpoints)
+                    .map(|(start, end)| end - start);
+                Ok(match (dir_a, dir_b) {
+                    // Normalised cross product: `sin` of the angle from
+                    // A to B. A zero-length line has no direction; the
+                    // quotient is then NaN, matching the empty analytic
+                    // Jacobian row (undefined derivative there).
+                    (Some(dir_a), Some(dir_b)) => {
+                        vec![dir_a.cross(dir_b) / (dir_a.length() * dir_b.length())]
+                    }
+                    _ => vec![f64::NAN],
+                })
+            }
+            Self::Perpendicular { a, b } => {
+                let dir_a = sketch
+                    .entities
+                    .get(a)
+                    .and_then(line_endpoints)
+                    .map(|(start, end)| end - start);
+                let dir_b = sketch
+                    .entities
+                    .get(b)
+                    .and_then(line_endpoints)
+                    .map(|(start, end)| end - start);
+                Ok(match (dir_a, dir_b) {
+                    // Normalised dot product: `cos` of the angle from
+                    // A to B. Zero-length lines give NaN, as above.
+                    (Some(dir_a), Some(dir_b)) => {
+                        vec![dir_a.dot(dir_b) / (dir_a.length() * dir_b.length())]
+                    }
+                    _ => vec![f64::NAN],
+                })
+            }
+            Self::Equal { a, b } => Ok(vec![match (sketch.entities[a], sketch.entities[b]) {
+                // Validation above guarantees same-kind pairs.
+                (
+                    Entity::Line {
+                        start: s_a,
+                        end: e_a,
+                    },
+                    Entity::Line {
+                        start: s_b,
+                        end: e_b,
+                    },
+                ) => (e_a - s_a).length() - (e_b - s_b).length(),
+                (Entity::Circle { radius: r_a, .. }, Entity::Circle { radius: r_b, .. }) => {
+                    r_a - r_b
+                }
+                (Entity::Arc { radius: r_a, .. }, Entity::Arc { radius: r_b, .. }) => r_a - r_b,
+                _ => f64::NAN,
+            }]),
         }
     }
 
@@ -646,8 +783,10 @@ impl Constraint {
     /// `residual_index` is out of range, a referenced entity/point is
     /// invalid, `params` has the wrong length, or the derivative is
     /// undefined at `params` -- a `Distance` between coincident points
-    /// or an `Angle` involving a zero-length line (the same points at
-    /// which a central-difference estimate also yields ~0). Callers
+    /// or a direction-based constraint (`Angle`, `Parallel`,
+    /// `Perpendicular`, line `Equal`) involving a zero-length line
+    /// (the same points at which a central-difference estimate also
+    /// yields ~0). Callers
     /// that need validation errors should call
     /// [`Constraint::validate`] first, as the solver does.
     #[must_use]
@@ -795,6 +934,73 @@ impl Constraint {
                             (offset_b + 2, grad_v.x),
                             (offset_b + 3, grad_v.y),
                         ])
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            Self::Parallel { a, b } => {
+                direction_residual_row(sketch, params, a, b, DirectionResidual::Parallel)
+            }
+            Self::Perpendicular { a, b } => {
+                direction_residual_row(sketch, params, a, b, DirectionResidual::Perpendicular)
+            }
+            Self::Equal { a, b } => {
+                let entity_a = entity_at_params(sketch, params, a);
+                let entity_b = entity_at_params(sketch, params, b);
+                match (entity_a, entity_b) {
+                    (
+                        Some((
+                            Entity::Line {
+                                start: start_a,
+                                end: end_a,
+                            },
+                            offset_a,
+                        )),
+                        Some((
+                            Entity::Line {
+                                start: start_b,
+                                end: end_b,
+                            },
+                            offset_b,
+                        )),
+                    ) => {
+                        let u = end_a - start_a;
+                        let v = end_b - start_b;
+                        let len_u_sq = u.length_squared();
+                        let len_v_sq = v.length_squared();
+                        if len_u_sq <= 0.0
+                            || len_v_sq <= 0.0
+                            || !len_u_sq.is_finite()
+                            || !len_v_sq.is_finite()
+                        {
+                            return Vec::new();
+                        }
+                        // r = |u| - |v|: d|w|/dw = w/|w|; a line's
+                        // start contributes the negated end gradient.
+                        let unit_u = Vec2::new(u.x / len_u_sq.sqrt(), u.y / len_u_sq.sqrt());
+                        let unit_v = Vec2::new(v.x / len_v_sq.sqrt(), v.y / len_v_sq.sqrt());
+                        sparse_merge(vec![
+                            (offset_a, -unit_u.x),
+                            (offset_a + 1, -unit_u.y),
+                            (offset_a + 2, unit_u.x),
+                            (offset_a + 3, unit_u.y),
+                            (offset_b, unit_v.x),
+                            (offset_b + 1, unit_v.y),
+                            (offset_b + 2, -unit_v.x),
+                            (offset_b + 3, -unit_v.y),
+                        ])
+                    }
+                    (
+                        Some((Entity::Circle { .. }, offset_a)),
+                        Some((Entity::Circle { .. }, offset_b)),
+                    )
+                    | (
+                        Some((Entity::Arc { .. }, offset_a)),
+                        Some((Entity::Arc { .. }, offset_b)),
+                    ) => {
+                        // r = r_a - r_b: radius is param offset + 2 for
+                        // both circles and arcs.
+                        sparse_merge(vec![(offset_a + 2, 1.0), (offset_b + 2, -1.0)])
                     }
                     _ => Vec::new(),
                 }
@@ -988,6 +1194,82 @@ fn y_derivs(derivs: &[(usize, Vec2)]) -> Vec<(usize, f64)> {
         .iter()
         .map(|(index, value)| (*index, value.y))
         .collect()
+}
+
+/// Which direction-based residual a [`direction_residual_row`] call
+/// differentiates: `Parallel` is `sin(delta)`, `Perpendicular` is
+/// `cos(delta)`, for `delta = phi_b - phi_a` the direction angles.
+#[derive(Clone, Copy)]
+enum DirectionResidual {
+    Parallel,
+    Perpendicular,
+}
+
+/// Analytic Jacobian row for [`Constraint::Parallel`] /
+/// [`Constraint::Perpendicular`] between lines `a` and `b` at `params`.
+///
+/// Derivation: with `phi_w` the direction angle of vector `w`,
+/// `theta = phi_v - phi_u`, `d(phi_w)/dw = perp(w) / |w|^2` (as in the
+/// `Angle` row, with `perp(w) = (-w.y, w.x)`), and `d(theta) =
+/// d(phi_v) - d(phi_u)`. `Parallel` differentiates `sin(theta)`,
+/// giving gradients `-cos(theta) * perp(u)/|u|^2` (w.r.t. `u`) and
+/// `+cos(theta) * perp(v)/|v|^2` (w.r.t. `v`); `Perpendicular`
+/// differentiates `cos(theta)`, giving `+sin(theta) * perp(u)/|u|^2`
+/// and `-sin(theta) * perp(v)/|v|^2`. A line's start parameter
+/// contributes the negated gradient of its direction vector, its end
+/// the gradient itself. Empty when either entity is not a line at
+/// `params`, `params` has the wrong length, or a line is zero-length
+/// (direction undefined, as for `Angle`).
+fn direction_residual_row(
+    sketch: &Sketch,
+    params: &[f64],
+    a: usize,
+    b: usize,
+    kind: DirectionResidual,
+) -> Vec<(usize, f64)> {
+    let (Some((entity_a, offset_a)), Some((entity_b, offset_b))) = (
+        entity_at_params(sketch, params, a),
+        entity_at_params(sketch, params, b),
+    ) else {
+        return Vec::new();
+    };
+    let (Some((start_a, end_a)), Some((start_b, end_b))) =
+        (line_endpoints(&entity_a), line_endpoints(&entity_b))
+    else {
+        return Vec::new();
+    };
+    let u = end_a - start_a;
+    let v = end_b - start_b;
+    let len_u_sq = u.length_squared();
+    let len_v_sq = v.length_squared();
+    if len_u_sq <= 0.0 || len_v_sq <= 0.0 || !len_u_sq.is_finite() || !len_v_sq.is_finite() {
+        return Vec::new();
+    }
+    let len_product = len_u_sq.sqrt() * len_v_sq.sqrt();
+    let (factor_u, factor_v) = match kind {
+        // d(sin theta): -cos(theta) for u, +cos(theta) for v.
+        DirectionResidual::Parallel => {
+            let cos_theta = u.dot(v) / len_product;
+            (-cos_theta, cos_theta)
+        }
+        // d(cos theta): +sin(theta) for u, -sin(theta) for v.
+        DirectionResidual::Perpendicular => {
+            let sin_theta = u.cross(v) / len_product;
+            (sin_theta, -sin_theta)
+        }
+    };
+    let grad_u = u.perp() * (factor_u / len_u_sq);
+    let grad_v = v.perp() * (factor_v / len_v_sq);
+    sparse_merge(vec![
+        (offset_a, -grad_u.x),
+        (offset_a + 1, -grad_u.y),
+        (offset_a + 2, grad_u.x),
+        (offset_a + 3, grad_u.y),
+        (offset_b, -grad_v.x),
+        (offset_b + 1, -grad_v.y),
+        (offset_b + 2, grad_v.x),
+        (offset_b + 3, grad_v.y),
+    ])
 }
 
 /// `unit . d(position)/d(param)` per parameter, for `Distance` rows.
@@ -1348,6 +1630,216 @@ mod tests {
         assert!(normalized.validate(&sketch).is_ok());
         let r = normalized.residual(&sketch).expect("ok");
         assert!(r[0].abs() < 1e-12, "residual {r:?}");
+    }
+
+    #[test]
+    fn parallel_perpendicular_equal_residuals_and_validation() {
+        const TOL: f64 = 1e-12; // numeric-const: residual/Jacobian spot-check agreement
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.0, 0.0, 2.0, 0.0)); // 0: east, length 2
+        sketch.push(line(0.0, 0.0, 1.0, 1.0)); // 1: northeast, length sqrt(2)
+        sketch.push(line(0.0, 0.0, 0.0, 3.0)); // 2: north, length 3
+        sketch.push(Entity::Circle {
+            center: Vec2::ZERO,
+            radius: 2.0,
+        }); // 3
+        sketch.push(Entity::Circle {
+            center: Vec2::ZERO,
+            radius: 2.5,
+        }); // 4
+        sketch.push(Entity::Arc {
+            center: Vec2::ZERO,
+            radius: 4.0,
+            start_angle: 0.0,
+            end_angle: 1.0,
+        }); // 5
+        sketch.push(Entity::Arc {
+            center: Vec2::ZERO,
+            radius: 4.5,
+            start_angle: 0.0,
+            end_angle: 1.0,
+        }); // 6
+        sketch.push(line(0.0, 0.0, -1.0, 0.0)); // 7: west (anti-parallel to east)
+        sketch.push(Entity::Point(Vec2::ZERO)); // 8
+
+        let residual = |constraint: Constraint| constraint.residual(&sketch).expect("ok")[0];
+        // Parallel is sin(delta): east->northeast = sin(45deg),
+        // east->north = 1, east->west (anti-parallel) = 0.
+        let sin45 = (45.0f64.to_radians()).sin();
+        assert!(
+            (residual(Constraint::Parallel { a: 0, b: 1 }) - sin45).abs() < TOL,
+            "parallel east->northeast"
+        );
+        assert!((residual(Constraint::Parallel { a: 0, b: 2 }) - 1.0).abs() < TOL);
+        assert!(residual(Constraint::Parallel { a: 0, b: 7 }).abs() < TOL);
+        assert!(
+            (residual(Constraint::Parallel { a: 0, b: 0 })).abs() < TOL,
+            "a line is parallel to itself"
+        );
+        // Perpendicular is cos(delta): east->north = 0,
+        // east->northeast = cos(45deg), east->west = -1.
+        assert!(residual(Constraint::Perpendicular { a: 0, b: 2 }).abs() < TOL);
+        assert!(
+            (residual(Constraint::Perpendicular { a: 0, b: 1 }) - sin45).abs() < TOL,
+            "cos(45deg) == sin(45deg)"
+        );
+        assert!((residual(Constraint::Perpendicular { a: 0, b: 7 }) + 1.0).abs() < TOL);
+        assert_eq!(Constraint::Parallel { a: 0, b: 1 }.residual_count(), 1);
+        assert_eq!(Constraint::Perpendicular { a: 0, b: 1 }.residual_count(), 1);
+        assert_eq!(Constraint::Equal { a: 0, b: 1 }.residual_count(), 1);
+
+        // Normalisation: scaling a line must not scale the residual.
+        let mut scaled = Sketch::new();
+        scaled.push(line(0.0, 0.0, 10.0, 0.0));
+        scaled.push(line(5.0, 5.0, 5.0, 105.0));
+        let r = Constraint::Parallel { a: 0, b: 1 }
+            .residual(&scaled)
+            .expect("ok");
+        assert!((r[0] - 1.0).abs() < TOL, "scaled parallel residual {r:?}");
+
+        // Equal: line lengths, circle radii and arc radii.
+        assert!((residual(Constraint::Equal { a: 0, b: 2 }) + 1.0).abs() < TOL);
+        assert!(
+            (residual(Constraint::Equal { a: 0, b: 1 }) - (2.0 - std::f64::consts::SQRT_2)).abs()
+                < TOL
+        );
+        assert!((residual(Constraint::Equal { a: 3, b: 4 }) + 0.5).abs() < TOL);
+        assert!((residual(Constraint::Equal { a: 5, b: 6 }) + 0.5).abs() < TOL);
+        assert!(residual(Constraint::Equal { a: 3, b: 3 }).abs() < TOL);
+
+        // Parallel/Perpendicular require lines on both sides (like
+        // Angle): circles and arcs are validation errors.
+        for constraint in [
+            Constraint::Parallel { a: 0, b: 3 },
+            Constraint::Parallel { a: 3, b: 0 },
+            Constraint::Perpendicular { a: 0, b: 5 },
+            Constraint::Perpendicular { a: 5, b: 0 },
+        ] {
+            assert!(
+                matches!(
+                    constraint.validate(&sketch),
+                    Err(SolveError::InvalidEntityKind { .. })
+                ),
+                "{constraint:?} must be rejected"
+            );
+        }
+        assert!(matches!(
+            Constraint::Parallel { a: 0, b: 3 }.validate(&sketch),
+            Err(SolveError::InvalidEntityKind {
+                entity: 3,
+                constraint: "parallel"
+            })
+        ));
+        assert!(matches!(
+            Constraint::Perpendicular { a: 0, b: 5 }.validate(&sketch),
+            Err(SolveError::InvalidEntityKind {
+                entity: 5,
+                constraint: "perpendicular"
+            })
+        ));
+        assert!(matches!(
+            Constraint::Parallel { a: 0, b: 99 }.validate(&sketch),
+            Err(SolveError::DanglingEntity { entity: 99 })
+        ));
+
+        // Equal rejects mixed kinds (line/circle, circle/arc, ...) and
+        // points: only line/line, circle/circle, arc/arc compare.
+        for (a, b) in [(0, 3), (3, 0), (0, 5), (3, 5), (5, 3), (8, 0), (0, 8)] {
+            assert!(
+                matches!(
+                    Constraint::Equal { a, b }.validate(&sketch),
+                    Err(SolveError::InvalidEntityKind {
+                        constraint: "equal",
+                        ..
+                    })
+                ),
+                "Equal {{ a: {a}, b: {b} }} must be rejected"
+            );
+        }
+        assert!(matches!(
+            Constraint::Equal { a: 0, b: 3 }.validate(&sketch),
+            Err(SolveError::InvalidEntityKind {
+                entity: 3,
+                constraint: "equal"
+            })
+        ));
+        assert!(matches!(
+            Constraint::Equal { a: 8, b: 0 }.validate(&sketch),
+            Err(SolveError::InvalidEntityKind {
+                entity: 8,
+                constraint: "equal"
+            })
+        ));
+        assert!(Constraint::Equal { a: 0, b: 2 }.validate(&sketch).is_ok());
+        assert!(Constraint::Equal { a: 3, b: 4 }.validate(&sketch).is_ok());
+        assert!(Constraint::Equal { a: 5, b: 6 }.validate(&sketch).is_ok());
+        assert!(matches!(
+            Constraint::Equal { a: 0, b: 99 }.validate(&sketch),
+            Err(SolveError::DanglingEntity { entity: 99 })
+        ));
+        // Residuals surface the same validation errors.
+        assert!(matches!(
+            Constraint::Parallel { a: 0, b: 3 }.residual(&sketch),
+            Err(SolveError::InvalidEntityKind { entity: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn parallel_perpendicular_equal_jacobian_rows_spot_check() {
+        const TOL: f64 = 1e-12; // numeric-const: Jacobian spot-check agreement
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.0, 0.0, 2.0, 0.0)); // 0: east, length 2 (params 0..4)
+        sketch.push(line(0.0, 0.0, 0.0, 3.0)); // 1: north, length 3 (params 4..8)
+        sketch.push(Entity::Circle {
+            center: Vec2::ZERO,
+            radius: 2.0,
+        }); // 2: radius param 10
+        sketch.push(Entity::Circle {
+            center: Vec2::ZERO,
+            radius: 5.0,
+        }); // 3: radius param 13
+        let params = sketch.params();
+
+        let assert_row = |constraint: Constraint, expected: &[(usize, f64)]| {
+            let row = constraint.jacobian_row(&sketch, &params, 0);
+            assert_eq!(row.len(), expected.len(), "{constraint:?} row {row:?}");
+            for ((index, value), (expected_index, expected_value)) in
+                row.iter().zip(expected.iter())
+            {
+                assert_eq!(index, expected_index, "{constraint:?}");
+                assert!(
+                    (value - expected_value).abs() < TOL,
+                    "{constraint:?} entry {index}: {value} vs {expected_value}"
+                );
+            }
+        };
+
+        // Perpendicular at delta=90deg: cos row gradients are
+        // sin(delta)*perp(u)/|u|^2 = (0, 1/2) for A and
+        // -sin(delta)*perp(v)/|v|^2 = (1/3, 0) for B.
+        assert_row(
+            Constraint::Perpendicular { a: 0, b: 1 },
+            &[(1, -0.5), (3, 0.5), (4, -1.0 / 3.0), (6, 1.0 / 3.0)],
+        );
+        // Parallel at delta=90deg: cos(delta)=0 kills both gradients.
+        assert!(
+            Constraint::Parallel { a: 0, b: 1 }
+                .jacobian_row(&sketch, &params, 0)
+                .is_empty()
+        );
+        // Equal lines: unit deltas (1, 0) and (0, 1), negated at starts.
+        assert_row(
+            Constraint::Equal { a: 0, b: 1 },
+            &[(0, -1.0), (2, 1.0), (5, 1.0), (7, -1.0)],
+        );
+        // Equal circles: +1 / -1 on the radius params only.
+        assert_row(Constraint::Equal { a: 2, b: 3 }, &[(10, 1.0), (13, -1.0)]);
+        // Out-of-range row -> empty (zero) row.
+        assert!(
+            Constraint::Perpendicular { a: 0, b: 1 }
+                .jacobian_row(&sketch, &params, 4)
+                .is_empty()
+        );
     }
 
     #[test]

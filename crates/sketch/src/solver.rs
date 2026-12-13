@@ -1012,6 +1012,219 @@ mod tests {
     }
 
     #[test]
+    fn parallel_and_perpendicular_solve_rectangle_to_exact_corners() {
+        const COORD_TOL: f64 = 1e-9; // numeric-const: solved coordinates must match the target rectangle
+        const RESIDUAL_TOL: f64 = 1e-12; // numeric-const: tighter than default solver tolerance, so coordinates land within COORD_TOL
+        use PointRef::{End, Start};
+        // Target: (0,0)-(10,0)-(10,6)-(0,6). Perturbed start is a skewed
+        // quadrilateral near it; every line endpoint is perturbed
+        // independently so coincident corners start apart.
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.4, -0.3, 10.6, 0.5)); // bottom 0
+        sketch.push(line(9.5, 0.2, 10.4, 6.6)); // right 1
+        sketch.push(line(10.7, 5.5, -0.5, 6.4)); // top 2
+        sketch.push(line(0.3, 6.8, -0.4, -0.6)); // left 3
+        let constraints = vec![
+            // Coincident corners.
+            Constraint::Coincident {
+                entity_a: 0,
+                point_a: End,
+                entity_b: 1,
+                point_b: Start,
+            },
+            Constraint::Coincident {
+                entity_a: 1,
+                point_a: End,
+                entity_b: 2,
+                point_b: Start,
+            },
+            Constraint::Coincident {
+                entity_a: 2,
+                point_a: End,
+                entity_b: 3,
+                point_b: Start,
+            },
+            Constraint::Coincident {
+                entity_a: 3,
+                point_a: End,
+                entity_b: 0,
+                point_b: Start,
+            },
+            // Opposite sides parallel, one corner perpendicular: a
+            // parallelogram with a right angle is a rectangle.
+            Constraint::Parallel { a: 0, b: 2 },
+            Constraint::Parallel { a: 1, b: 3 },
+            Constraint::Perpendicular { a: 0, b: 1 },
+            // Height, plus anchors fixing the bottom side to lie along
+            // the x-axis from the origin (removes translation and the
+            // remaining global rotation; bottom length then follows).
+            Constraint::Distance {
+                entity_a: 1,
+                point_a: Start,
+                entity_b: 1,
+                point_b: End,
+                value: 6.0,
+            },
+            Constraint::Fix {
+                entity: 0,
+                point: Start,
+                x: 0.0,
+                y: 0.0,
+            },
+            Constraint::Fix {
+                entity: 0,
+                point: End,
+                x: 10.0,
+                y: 0.0,
+            },
+        ];
+        let options = SolverOptions {
+            tolerance: RESIDUAL_TOL,
+            ..SolverOptions::default()
+        };
+        let (solved, report) = solve_with_options(&sketch, &constraints, &options)
+            .expect("parallel/perpendicular solves");
+        assert!(report.converged);
+        assert!(
+            report.final_residual_norm < 1e-9, // numeric-const: solved residual must be at coordinate tolerance scale
+            "residual {}",
+            report.final_residual_norm
+        );
+        let expected = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(10.0, 6.0),
+            Vec2::new(0.0, 6.0),
+        ];
+        for (i, entity) in solved.entities.iter().enumerate() {
+            let Entity::Line { start, end } = entity else {
+                panic!("expected line {i}");
+            };
+            assert!(
+                close_point(*start, expected[i], COORD_TOL),
+                "line {i} start {start:?}"
+            );
+            assert!(
+                close_point(*end, expected[(i + 1) % 4], COORD_TOL),
+                "line {i} end {end:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn equal_length_constraints_solve_square_rectangle() {
+        const COORD_TOL: f64 = 1e-9; // numeric-const: solved coordinates must match the target square
+        const RESIDUAL_TOL: f64 = 1e-12; // numeric-const: tighter than default solver tolerance, so coordinates land within COORD_TOL
+        use PointRef::{End, Start};
+        // Target square (0,0)-(5,0)-(5,5)-(0,5). Sizes come from one
+        // Distance (bottom = right = 5) plus Equal constraints tying
+        // the top and left sides to the bottom, so the Equal rows —
+        // not redundant H/V pairs — are what close the far corner.
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.3, -0.4, 5.5, 0.3)); // bottom 0
+        sketch.push(line(4.6, 0.4, 5.4, 5.6)); // right 1
+        sketch.push(line(5.6, 4.5, -0.4, 5.4)); // top 2
+        sketch.push(line(0.4, 5.7, -0.3, -0.5)); // left 3
+        let constraints = vec![
+            Constraint::Coincident {
+                entity_a: 0,
+                point_a: End,
+                entity_b: 1,
+                point_b: Start,
+            },
+            Constraint::Coincident {
+                entity_a: 1,
+                point_a: End,
+                entity_b: 2,
+                point_b: Start,
+            },
+            Constraint::Coincident {
+                entity_a: 2,
+                point_a: End,
+                entity_b: 3,
+                point_b: Start,
+            },
+            Constraint::Coincident {
+                entity_a: 3,
+                point_a: End,
+                entity_b: 0,
+                point_b: Start,
+            },
+            Constraint::Fix {
+                entity: 0,
+                point: Start,
+                x: 0.0,
+                y: 0.0,
+            },
+            Constraint::Distance {
+                entity_a: 0,
+                point_a: Start,
+                entity_b: 0,
+                point_b: End,
+                value: 5.0,
+            },
+            Constraint::Horizontal(0),
+            Constraint::Distance {
+                entity_a: 1,
+                point_a: Start,
+                entity_b: 1,
+                point_b: End,
+                value: 5.0,
+            },
+            Constraint::Vertical(1),
+            // The Equal rows under test: left and top match the bottom.
+            Constraint::Equal { a: 3, b: 0 },
+            Constraint::Equal { a: 2, b: 0 },
+        ];
+        let options = SolverOptions {
+            tolerance: RESIDUAL_TOL,
+            ..SolverOptions::default()
+        };
+        let (solved, report) = solve_with_options(&sketch, &constraints, &options)
+            .expect("equal-length rectangle solves");
+        assert!(report.converged);
+        assert!(
+            report.final_residual_norm < 1e-9, // numeric-const: solved residual must be at coordinate tolerance scale
+            "residual {}",
+            report.final_residual_norm
+        );
+        let expected = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(5.0, 0.0),
+            Vec2::new(5.0, 5.0),
+            Vec2::new(0.0, 5.0),
+        ];
+        for (i, entity) in solved.entities.iter().enumerate() {
+            let Entity::Line { start, end } = entity else {
+                panic!("expected line {i}");
+            };
+            assert!(
+                close_point(*start, expected[i], COORD_TOL),
+                "line {i} start {start:?}"
+            );
+            assert!(
+                close_point(*end, expected[(i + 1) % 4], COORD_TOL),
+                "line {i} end {end:?}"
+            );
+        }
+        // Side lengths really are all equal in the solution.
+        let lengths: Vec<f64> = solved
+            .entities
+            .iter()
+            .map(|entity| match *entity {
+                Entity::Line { start, end } => (end - start).length(),
+                _ => panic!("expected line"),
+            })
+            .collect();
+        for length in &lengths {
+            assert!(
+                (length - 5.0).abs() < COORD_TOL, // numeric-const: side length must match the 5-unit square
+                "side length {length}"
+            );
+        }
+    }
+
+    #[test]
     fn analytic_jacobian_matches_numeric_on_fixed_sketch() {
         // Fixed non-degenerate sketch exercising every constraint
         // variant and every point-derivative kind (Point, Line ends,
@@ -1030,6 +1243,16 @@ mod tests {
             start_angle: 0.7,
             end_angle: 2.1,
         }); // 4
+        sketch.push(Entity::Circle {
+            center: Vec2::new(-0.6, 1.9),
+            radius: 0.9,
+        }); // 5: second circle, for Equal
+        sketch.push(Entity::Arc {
+            center: Vec2::new(0.8, 0.6),
+            radius: 3.1,
+            start_angle: -0.4,
+            end_angle: 1.2,
+        }); // 6: second arc, for Equal
         let constraints = [
             Constraint::Coincident {
                 entity_a: 1,
@@ -1078,6 +1301,11 @@ mod tests {
                 entity_b: 2,
                 degrees: -50.0,
             },
+            Constraint::Parallel { a: 1, b: 2 },
+            Constraint::Perpendicular { a: 1, b: 2 },
+            Constraint::Equal { a: 1, b: 2 },
+            Constraint::Equal { a: 3, b: 5 },
+            Constraint::Equal { a: 4, b: 6 },
         ];
         let params = sketch.params();
         let analytic =
@@ -1137,6 +1365,59 @@ mod tests {
             degrees: 30.0,
         });
         assert_eq!(degrees_of_freedom(&sketch, &with_angle), Some(3));
+    }
+
+    #[test]
+    fn dof_drops_by_one_with_parallel_perpendicular_and_equal() {
+        // Two lines (8 params); fixing line 0 fully removes 4 DOF.
+        // Each new constraint must remove exactly one more at a
+        // generic (non-degenerate, non-special-angle) position.
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.0, 0.0, 2.0, 0.5));
+        sketch.push(line(0.5, 1.0, 2.5, 3.0));
+        let fully_fix_line_0 = [
+            Constraint::Fix {
+                entity: 0,
+                point: PointRef::Start,
+                x: 0.0,
+                y: 0.0,
+            },
+            Constraint::Fix {
+                entity: 0,
+                point: PointRef::End,
+                x: 2.0,
+                y: 0.5,
+            },
+        ];
+        assert_eq!(degrees_of_freedom(&sketch, &fully_fix_line_0), Some(4));
+        for extra in [
+            Constraint::Parallel { a: 0, b: 1 },
+            Constraint::Perpendicular { a: 0, b: 1 },
+            Constraint::Equal { a: 0, b: 1 },
+        ] {
+            let mut with_extra = fully_fix_line_0.to_vec();
+            with_extra.push(extra);
+            assert_eq!(
+                degrees_of_freedom(&sketch, &with_extra),
+                Some(3),
+                "{extra:?} must remove exactly one DOF"
+            );
+        }
+
+        // Equal circles: two circles (6 params), radii tied -> 5 DOF.
+        let mut circles = Sketch::new();
+        circles.push(Entity::Circle {
+            center: Vec2::new(0.0, 0.0),
+            radius: 1.0,
+        });
+        circles.push(Entity::Circle {
+            center: Vec2::new(3.0, 1.0),
+            radius: 2.0,
+        });
+        assert_eq!(
+            degrees_of_freedom(&circles, &[Constraint::Equal { a: 0, b: 1 }]),
+            Some(5)
+        );
     }
 
     #[test]
