@@ -33,6 +33,9 @@ const MARCH_STEP: f64 = 0.0002;
 /// Round-off scale in parameter space when matching a recomputed point.
 const UV_ROUNDOFF: f64 = 1e-9; // numeric-const: parameter-space round-off, not a model tolerance
 
+/// uv snap band at marching scale for `Region::resolve` candidate gathering.
+const RESOLVE_SNAP: f64 = 1e-2; // numeric-const: uv snap band at marching scale
+
 /// A face prepared for the arrangement: its surface, its loop in parameter
 /// space (seam-unwrapped) and the matching 3D loop.
 struct FaceData {
@@ -1866,6 +1869,18 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
     chains
 }
 
+/// Spatial hash over `Region.known` for candidate gathering in
+/// `resolve`: cell size is the snap band, buckets keyed by raw
+/// (unwrapped) cell coordinates; queries also probe period-shifted
+/// copies so wrapped candidates within the band are never missed.
+/// Candidates are re-sorted by known index and fed through the
+/// original scan verbatim, so results are bit-identical.
+struct ResolveGrid {
+    origin: Vec2,
+    cell: f64,
+    map: std::collections::HashMap<(i64, i64), Vec<u32>>,
+}
+
 /// A region of a face after splitting, in parameter space.
 struct Region {
     solid: usize,
@@ -1879,9 +1894,90 @@ struct Region {
     holes_uv: Vec<Vec<Vec2>>,
     /// Every uv vertex with its 3D point, used to resolve the final polygon.
     known: Vec<(Vec2, Vec3)>,
+    /// Lazily built candidate grid over `known` (rebuilt when the
+    /// known count changes); `None` inside = linear-scan fallback.
+    resolve_grid: std::cell::RefCell<Option<(usize, Option<ResolveGrid>)>>,
 }
 
 impl Region {
+    /// Candidate known indices for `resolve`: a superset of the points
+    /// within `RESOLVE_SNAP` (period-wrapped), sorted by index, or all
+    /// indices when the grid fallback applies. The original scan runs
+    /// over these in index order, so results are unchanged.
+    fn resolve_candidates(&self, point: Vec2, periods: (Option<f64>, Option<f64>)) -> Vec<u32> {
+        let all: Vec<u32> = (0..self.known.len() as u32).collect();
+        if self.known.len() < 64 || !point.x.is_finite() || !point.y.is_finite() {
+            return all;
+        }
+        let mut slot = self.resolve_grid.borrow_mut();
+        let stale = match &*slot {
+            Some((built_len, _)) => *built_len != self.known.len(),
+            None => true,
+        };
+        if stale {
+            *slot = Some((self.known.len(), self.build_resolve_grid()));
+        }
+        let Some((_, Some(grid))) = &*slot else {
+            return all;
+        };
+        let cell = grid.cell;
+        let shifts_u: [f64; 3] = match periods.0 {
+            Some(period) => [-period, 0.0, period],
+            None => [0.0, 0.0, 0.0],
+        };
+        let shifts_v: [f64; 3] = match periods.1 {
+            Some(period) => [-period, 0.0, period],
+            None => [0.0, 0.0, 0.0],
+        };
+        let mut found: Vec<u32> = Vec::new();
+        for &su in &shifts_u {
+            for &sv in &shifts_v {
+                let cx = ((point.x + su - grid.origin.x) / cell).floor() as i64;
+                let cy = ((point.y + sv - grid.origin.y) / cell).floor() as i64;
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        if let Some(bucket) = grid.map.get(&(cx + dx, cy + dy)) {
+                            found.extend(bucket.iter().copied());
+                        }
+                    }
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    fn build_resolve_grid(&self) -> Option<ResolveGrid> {
+        let cell = RESOLVE_SNAP;
+        let mut origin = Vec2::new(f64::INFINITY, f64::INFINITY);
+        let mut max = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for &(uv, _) in &self.known {
+            if !uv.x.is_finite() || !uv.y.is_finite() {
+                return None;
+            }
+            origin = origin.min(uv);
+            max = max.max(uv);
+        }
+        if !origin.x.is_finite() || !origin.y.is_finite() {
+            return None;
+        }
+        let span = max - origin;
+        if !span.x.is_finite() || !span.y.is_finite() || span.x < 0.0 || span.y < 0.0 {
+            return None;
+        }
+        let mut map: std::collections::HashMap<(i64, i64), Vec<u32>> =
+            std::collections::HashMap::new();
+        for (index, &(uv, _)) in self.known.iter().enumerate() {
+            let key = (
+                ((uv.x - origin.x) / cell).floor() as i64,
+                ((uv.y - origin.y) / cell).floor() as i64,
+            );
+            map.entry(key).or_default().push(index as u32);
+        }
+        Some(ResolveGrid { origin, cell, map })
+    }
+
     fn resolve(&self, point: Vec2) -> Vec3 {
         // Tolerance-based, not float equality: at a seam crossing the arc
         // endpoint uv and this face's loop-sample uv for the same crossing
@@ -1892,7 +1988,9 @@ impl Region {
         // seam-first where it matters, so the first within round-off
         // (modulo whole periods) wins consistently for every copy.
         let periods_early = self.surface.periods();
-        for &(uv, xyz) in &self.known {
+        let candidates = self.resolve_candidates(point, periods_early);
+        for &idx in &candidates {
+            let (uv, xyz) = self.known[idx as usize];
             if plumb_geom::wrap_delta(point - uv, periods_early).length() <= UV_ROUNDOFF {
                 return xyz;
             }
@@ -1907,7 +2005,6 @@ impl Region {
         // minimum must snap to the first known point above it, an exit at the
         // maximum to the last known point below it, so the two faces sharing
         // the seam traverse identical point sequences in opposite directions.
-        const RESOLVE_SNAP: f64 = 1e-2; // numeric-const: uv snap band at marching scale
         // Two tiers: prefer a correct-side candidate within the band, but
         // fall back to the nearest candidate within the band. The side test
         // uses the sign of a wrapped delta that is ~1e-13 at a seam crossing
@@ -1918,7 +2015,9 @@ impl Region {
         // entry and exit copies both land on the shared circle sequence.
         let mut best_side: Option<(f64, Vec3)> = None;
         let mut best_any: Option<(f64, Vec3)> = None;
-        for &(uv, xyz) in &self.known {
+        for &idx in &candidates {
+            let (uv, xyz) = &self.known[idx as usize];
+            let (uv, xyz) = (*uv, *xyz);
             let delta = plumb_geom::wrap_delta(point - uv, periods);
             let distance = delta.length();
             if distance > RESOLVE_SNAP {
@@ -2710,6 +2809,7 @@ fn base_region(face: &FaceData, uv: Vec<Vec2>) -> Region {
         uv_range: range,
         holes_uv: Vec::new(),
         known: Vec::new(),
+        resolve_grid: std::cell::RefCell::new(None),
     }
 }
 
@@ -3112,6 +3212,7 @@ fn regions_from_loops_and_chords(
                 uv_range: (loop_min(&prep.uv), loop_max(&prep.uv)),
                 holes_uv: inner_holes,
                 known: known.clone(),
+                resolve_grid: std::cell::RefCell::new(None),
             };
             parent.holes_uv = outer_holes;
             parent.known = known;
@@ -3293,6 +3394,7 @@ fn regions_from_loops_and_chords(
                 uv_range: (Vec2::ZERO, Vec2::ZERO),
                 holes_uv: holes_first,
                 known: known.clone(),
+                resolve_grid: std::cell::RefCell::new(None),
             };
             let mut region_second = Region {
                 solid: face.solid,
@@ -3303,6 +3405,7 @@ fn regions_from_loops_and_chords(
                 uv_range: (Vec2::ZERO, Vec2::ZERO),
                 holes_uv: holes_second,
                 known,
+                resolve_grid: std::cell::RefCell::new(None),
             };
             refresh_range(&mut region_first);
             refresh_range(&mut region_second);
@@ -3452,6 +3555,7 @@ fn regions_from_loops_and_chords(
                 uv_range: (Vec2::ZERO, Vec2::ZERO),
                 holes_uv: piece_holes,
                 known: known.clone(),
+                resolve_grid: std::cell::RefCell::new(None),
             };
             refresh_range(&mut piece);
             region.holes_uv = rest_holes;
