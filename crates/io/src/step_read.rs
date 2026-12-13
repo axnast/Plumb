@@ -5337,9 +5337,9 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         let text = text.replace(
             "ENDSEC;\nEND-ISO-10303-21;",
-            "#9001 = PRODUCT('extra','extra','',(#9002));\nENDSEC;\nEND-ISO-10303-21;",
+            "#900001 = PRODUCT('extra','extra','',(#900002));\nENDSEC;\nEND-ISO-10303-21;",
         );
-        assert!(text.contains("#9001"));
+        assert!(text.contains("#900001"));
         let imported = read_step(&text, Tol::STANDARD).unwrap();
         let validation = validate(&imported).unwrap();
         assert!((validation.mass.volume - 24_000.0).abs() / 24_000.0 < 1e-9);
@@ -5563,13 +5563,13 @@ mod tests {
         panic!("no VERTEX_POINT entity in written STEP");
     }
 
-    /// Append a lone `VERTEX_LOOP` entity (#9002) naming `vertex_id`, and
+    /// Append a lone `VERTEX_LOOP` entity (#900002) naming `vertex_id`, and
     /// return the new text. Callers also splice in a bound referencing it.
     fn with_vertex_loop_entity(text: &str, vertex_id: u32) -> String {
-        assert!(!text.contains("#9002"), "test entity ids must be fresh");
+        assert!(!text.contains("#900002"), "test entity ids must be fresh");
         text.replace(
             "ENDSEC;\nEND-ISO-10303-21;",
-            &format!("#9002 = VERTEX_LOOP('',#{vertex_id});\nENDSEC;\nEND-ISO-10303-21;"),
+            &format!("#900002 = VERTEX_LOOP('',#{vertex_id});\nENDSEC;\nEND-ISO-10303-21;"),
         )
     }
 
@@ -5583,15 +5583,15 @@ mod tests {
         let mut text = with_vertex_loop_entity(&text, vertex_id);
         text = text.replace(
             "ENDSEC;\nEND-ISO-10303-21;",
-            "#9001 = FACE_BOUND('',#9002,.T.);\nENDSEC;\nEND-ISO-10303-21;",
+            "#900001 = FACE_BOUND('',#900002,.T.);\nENDSEC;\nEND-ISO-10303-21;",
         );
-        // Add #9001 to the first ADVANCED_FACE bound list.
+        // Add #900001 to the first ADVANCED_FACE bound list.
         let face_start = text.find("ADVANCED_FACE('',(").expect("advanced face");
         let list_close = text[face_start..]
             .find("),#")
             .map(|offset| face_start + offset)
             .expect("face bound list");
-        text.insert_str(list_close, ",#9001");
+        text.insert_str(list_close, ",#900001");
         let imported = read_step(&text, Tol::STANDARD).unwrap();
         let validation = validate(&imported).unwrap();
         let expected = std::f64::consts::PI * 4.0 * 5.0;
@@ -5616,7 +5616,7 @@ mod tests {
             .find(',')
             .map(|offset| digits_start + offset)
             .expect("bound argument separator");
-        text.replace_range(digits_start..digits_end, "9002");
+        text.replace_range(digits_start..digits_end, "900002");
         let err = read_step(&text, Tol::STANDARD).unwrap_err();
         assert!(
             matches!(&err, StepReadError::Unsupported { entity } if entity.contains("VERTEX_LOOP")),
