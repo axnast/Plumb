@@ -124,10 +124,22 @@ Two mapping choices worth knowing:
   unsupported (both directions) — the B-rep has none yet. Ellipse
   curves are supported: they arise e.g. where a slanted plane cuts a
   fillet cylinder.
-- No colours or presentation: each solid (and its closed shell) is named
-  `PlumbSolid1`, `PlumbSolid2`, … in shell order, and the shared product
-  is `plumb 1`; every other named entity is written with an empty name,
-  and there are no `STYLED_ITEM`/`COLOUR_RGB` or layer entities.
+- Colours (optional, writer only): `write_step_with_colours(brep, tol,
+  colours, out)` takes one `Option<(r, g, b)>` per shell in shell order
+  (`None` = unstyled; components must be finite and in `0..=1`). Each
+  `Some` emits `COLOUR_RGB('', r, g, b)`,
+  `PRESENTATION_STYLE_ASSIGNMENT((#rgb))` and
+  `STYLED_ITEM('', (#psa), #solid)` for that shell's
+  `MANIFOLD_SOLID_BREP`, linked by one
+  `MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION` (emitted
+  only when at least one solid is coloured). `write_step` is unchanged
+  and emits no styling entities. Errors:
+  `StepError::ColourCountMismatch`, `StepError::InvalidColour` (nothing
+  written). The reader ignores styling. Each solid (and its closed
+  shell) is named `PlumbSolid1`, `PlumbSolid2`, … in shell order; the
+  shared product is `plumb 1`. OCCT's XCAF reader does not recover a
+  colour from a bare `COLOUR_RGB` assignment (known limit; plain STEP
+  import reads the solid back exactly).
 - Shell orientation (`Shell.orientation`) is not encoded separately;
   the solid's orientation comes entirely from the faces. Shells are
   assumed outward-oriented, as produced by the primitives. A B-rep with

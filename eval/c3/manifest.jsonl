@@ -9,7 +9,7 @@
 {"area": 1407.4335088082273, "description": "box 20^3 intersect cylinder r=8 h=30 along z", "file": "box_intersect_cylinder.step", "schema": "AP214IS", "unit": "MM", "volume": 4021.2385965949343}
 {"area": 942.4777960769378, "description": "sphere r=10 minus box 10x20x20 centred (5,0,0) (x>=0 half)", "file": "sphere_minus_box.step", "schema": "AP214IS", "unit": "MM", "volume": 2094.3951023931954}
 {"area": 492.62737640806074, "description": "cylinder r=5 h=20 intersect sphere r=7 at (0,0,2) (lens)", "file": "cylinder_intersect_sphere.step", "schema": "AP214IS", "unit": "MM", "volume": 944.2559054595779}
-{"area": 835.0001057454675, "description": "cylinder r=5 h=20 minus sphere r=6 at (4,0,2)", "file": "cylinder_minus_sphere.step", "schema": "AP214IS", "unit": "MM", "volume": 1124.8205053916258}
+{"area": 834.9895257999399, "description": "cylinder r=5 h=20 minus sphere r=6 at (4,0,2)", "file": "cylinder_minus_sphere.step", "schema": "AP214IS", "unit": "MM", "volume": 1124.8211537480302}
 {"area": 663.9652763261992, "description": "cone frustum r1=2 r2=9 h=16 intersect box 16x16x12 centred (2,0,0)", "file": "cone_intersect_box.step", "schema": "AP214IS", "unit": "MM", "volume": 1196.7863832494224}
 {"area": 262.00324685486294, "description": "torus R=6 r=2 minus box 8x20x20 centred (4,0,0)", "file": "torus_minus_box.step", "schema": "AP214IS", "unit": "MM", "volume": 236.87050562614453}
 {"area": 446.42089505972314, "description": "torus R=6 r=2 intersect box 20x20x4 centred (0,0,1)", "file": "torus_intersect_box.step", "schema": "AP214IS", "unit": "MM", "volume": 381.1241179472914}

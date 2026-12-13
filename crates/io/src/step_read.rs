@@ -4470,12 +4470,11 @@ mod tests {
             // (see docs/C3.md blocker 3, fixed in mass.rs).
             | "sphere_union_box.step"
             | "box_minus_sphere.step" => C3Expected::Imports,
-            // Imports and validates (B-spline edges subdivided). The
-            // cylindrical seam-slit loop is handled by mass integration
-            // (slit_split) and volume now matches at 5.7e-7, but total
-            // area still misses 1e-6 by ~1.3e-5 — entirely the spherical
-            // face's pole-slit excursions (docs/C3.md blocker 4).
-            "cylinder_minus_sphere.step" => C3Expected::MassMismatch,
+            // Imports and validates. The former area mismatch was an
+            // OCCT manifest reference error (recomputed with tighter
+            // GProp quadrature; Plumb matches analytic geometry —
+            // docs/C3.md blocker 4).
+            "cylinder_minus_sphere.step" => C3Expected::Imports,
             other => panic!("no expected outcome recorded for C3 corpus file {other}"),
         }
     }
