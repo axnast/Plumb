@@ -534,10 +534,9 @@ pub fn boolean_solids(a: &Brep, b: &Brep, op: BooleanOp, tol: Tol) -> Result<Bre
 /// edge.
 ///
 /// Limitations: the analytic tangent-sphere shortcut is unaffected
-/// (`merge_tol` is irrelevant there), and non-planar inputs take the
-/// arrangement path, whose stitch is not yet threaded with `merge_tol`
-/// (see [`stitch_with_weld_radius`] for the hook); for those inputs this
-/// function currently behaves exactly like [`boolean_solids`].
+/// (`merge_tol` is irrelevant there). Non-planar inputs take the
+/// arrangement path, whose stitch honours the same weld radius; the
+/// arrangement's own seam/junction tolerances stay at `tol`.
 ///
 /// # Errors
 ///
@@ -601,9 +600,7 @@ fn boolean_solids_with_weld_radius(
         })
     };
     if !all_planar(a) || !all_planar(b) {
-        // `weld_radius` is not threaded into the arrangement yet: its stitch
-        // still welds at `tol.len` (see `boolean_solids_tolerant`).
-        return crate::arrangement::boolean_arrangement(a, b, op, tol);
+        return crate::arrangement::boolean_arrangement(a, b, op, tol, weld_radius);
     }
     let polygons_a = solid_polygons(a, tol, 0)?;
     let polygons_b = solid_polygons(b, tol, 1)?;

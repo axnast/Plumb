@@ -956,6 +956,27 @@ pub fn write_step_multi_product(
     write_step_inner(brep, tol, None, Some(names), out)
 }
 
+/// Write `brep` as a STEP AP214 file with one `PRODUCT` per shell
+/// ([`write_step_multi_product`]) and per-shell colours
+/// ([`write_step_with_colours`]) combined: caller-supplied product
+/// names (empty slice or empty entry = default `PlumbSolidN`) and one
+/// optional colour per shell, in shell order. Both count checks apply
+/// ([`StepError::NameCountMismatch`], [`StepError::ColourCountMismatch`],
+/// [`StepError::InvalidColour`]); nothing is written on error.
+pub fn write_step_named_coloured(
+    brep: &Brep,
+    tol: Tol,
+    names: &[String],
+    colours: &[Option<(f64, f64, f64)>],
+    out: &mut impl Write,
+) -> Result<(), StepError> {
+    if colours.iter().any(|colour| colour.is_some()) || !names.is_empty() {
+        write_step_inner(brep, tol, Some(colours), Some(names), out)
+    } else {
+        write_step_inner(brep, tol, None, None, out)
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn write_step_inner(
     brep: &Brep,
@@ -1947,6 +1968,25 @@ mod tests {
         assert_eq!(predefined_colour_name((0.5, 0.5, 0.5)), None);
         assert_eq!(linear_to_srgb(0.0), 0.0);
         assert!((linear_to_srgb(1.0) - 1.0).abs() < 1e-12); // numeric-const: sRGB(1) == 1 up to rounding
+    }
+
+    #[test]
+    fn named_coloured_combines_names_and_colours() {
+        let brep = two_box_brep();
+        let names = vec!["Alpha".to_string(), String::new()];
+        let colours = [Some((1.0, 0.0, 0.0)), None];
+        let mut out = Vec::new();
+        write_step_named_coloured(&brep, Tol::STANDARD, &names, &colours, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("PRODUCT('Alpha','Alpha',''"), "{text}");
+        assert!(
+            text.contains("PRODUCT('PlumbSolid2','PlumbSolid2',''"),
+            "{text}"
+        );
+        assert_eq!(text.matches("STYLED_ITEM(").count(), 1, "{text}");
+        assert_references_resolve(&text);
+        let imported = crate::step_read::read_step(&text, Tol::STANDARD).unwrap();
+        assert_eq!(imported.shells.len(), 2);
     }
 
     #[test]

@@ -47,10 +47,12 @@ write_step(&brep, Tol::STANDARD, &mut out)?;
 Only entities reachable from a shell are emitted (unreferenced arena
 entries are dropped), in arena scan order, with deterministic entity
 numbers assigned sequentially as entities are allocated:
-vertices → curves → surfaces → edges → coedges (oriented edges) → loops →
-face bounds → faces → shells → solids → global placement, units,
-uncertainty, representation context → representation → the product
-linkage that ties the representation to a `PRODUCT`.
+vertices → curves → surfaces → pcurves → edges → coedges (oriented
+edges) → loops → face bounds → faces → shells → solids → global
+placement, units, uncertainty, representation context → representation
+→ the product linkage that ties the representation to a `PRODUCT`.
+With colours or explicit names (below) each shell instead gets its own
+`PRODUCT` chain and its own `ADVANCED_BREP_SHAPE_REPRESENTATION`.
 
 The B-rep stores no file-level tolerance, so `tol.len` is written as the
 file uncertainty (`UNCERTAINTY_MEASURE_WITH_UNIT` with
@@ -117,29 +119,36 @@ Two mapping choices worth knowing:
 
 ## Known limits
 
-- No trimmed curves beyond the stored line/circle/ellipse edges: pcurves
-  (`Coedge.pcurve`) are not written (no `SURFACE_CURVE`/`PCURVE`), so
-  consumers re-derive the edge-on-surface geometry from the 3D edges.
-- B-spline curves/surfaces and blended geometry generally are
-  unsupported (both directions) — the B-rep has none yet. Ellipse
-  curves are supported: they arise e.g. where a slanted plane cuts a
-  fillet cylinder.
-- Colours (optional, writer only): `write_step_with_colours(brep, tol,
-  colours, out)` takes one `Option<(r, g, b)>` per shell in shell order
-  (`None` = unstyled; components must be finite and in `0..=1`). Each
-  `Some` emits `COLOUR_RGB('', r, g, b)`,
-  `PRESENTATION_STYLE_ASSIGNMENT((#rgb))` and
-  `STYLED_ITEM('', (#psa), #solid)` for that shell's
-  `MANIFOLD_SOLID_BREP`, linked by one
-  `MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION` (emitted
-  only when at least one solid is coloured). `write_step` is unchanged
-  and emits no styling entities. Errors:
-  `StepError::ColourCountMismatch`, `StepError::InvalidColour` (nothing
-  written). The reader ignores styling. Each solid (and its closed
-  shell) is named `PlumbSolid1`, `PlumbSolid2`, … in shell order; the
-  shared product is `plumb 1`. OCCT's XCAF reader does not recover a
-  colour from a bare `COLOUR_RGB` assignment (known limit; plain STEP
-  import reads the solid back exactly).
+- Pcurves are written per (edge, face) use: one shared `EDGE_CURVE`
+  per edge whose geometry is a `SURFACE_CURVE` (or `SEAM_CURVE` for
+  seam edges, with a period-shifted second pcurve) carrying a
+  degree-1 `B_SPLINE_CURVE_WITH_KNOTS` pcurve per use, sampled at
+  `tol/4` sagitta. Uses that cannot be inverted onto the surface fall
+  back to the bare master curve, as do non-analytic curves.
+- The B-rep has no B-spline geometry, so the writer never emits any;
+  ellipse curves are supported (they arise e.g. where a slanted plane
+  cuts a fillet cylinder). The reader imports B-spline master curves
+  and hyperbola branches by subdivision into line chains, and
+  B-spline surfaces as welded planar facets (parameter-rectangle and
+  convex trimmed boundaries; holes and non-convex boundaries remain
+  `Unsupported`).
+- Colours and names (optional, writer only): `write_step_with_colours(
+  brep, tol, colours, out)` takes one `Option<(r, g, b)>` per shell in
+  shell order (linear RGB; `None` = unstyled; components must be
+  finite and in `0..=1`) and emits OCCT's own styling chain
+  (`SURFACE_STYLE_USAGE` → `FILL_AREA_STYLE_COLOUR` with a named
+  `DRAUGHTING_PRE_DEFINED_COLOUR` for the eight RGB corners or an
+  sRGB-encoded `COLOUR_RGB`, plus a `CURVE_STYLE`), per-styled-item
+  `MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION`. Coloured
+  output switches to one `PRODUCT` per shell (what OCCT's XCAF reader
+  recovers colours from); `write_step_multi_product(brep, tol, names,
+  out)` does the same with caller-supplied product names (empty
+  entries or an empty slice default to `PlumbSolid<N>`). `write_step`
+  is unchanged (one shared product, no styling). Errors:
+  `StepError::ColourCountMismatch`, `StepError::InvalidColour`,
+  `StepError::NameCountMismatch` (nothing written). The reader ignores
+  styling. There is no `NEXT_ASSEMBLY_USAGE_OCCURRENCE` assembly
+  linkage — per-shell products mirror OCCT's multi-label export.
 - Shell orientation (`Shell.orientation`) is not encoded separately;
   the solid's orientation comes entirely from the faces. Shells are
   assumed outward-oriented, as produced by the primitives. A B-rep with
@@ -277,16 +286,20 @@ truncated input), `Unsupported { entity }` (a reachable entity outside
 the subset), `DanglingReference { id }`, and `Invalid { message }`
 (inconsistent arguments, sense disagreements, failed validation).
 
-Known import limits (second slice): only plane/cylinder/cone/sphere/
-torus surfaces and line/circle/ellipse curves (bare or behind
+Known import limits: plane/cylinder/cone/sphere/torus surfaces
+analytically; B-spline surfaces (rational included) import as welded
+planar facets over parameter-rectangle or convex trimmed boundaries
+(holes and non-convex boundaries are `Unsupported`). Curves:
+line/circle/ellipse analytically (bare or behind
 `SURFACE_CURVE`/`SEAM_CURVE` wrappers, whose pcurves are ignored
-rather than interpreted) — B-spline *master* curves, trimmed
-curves whose 3D geometry is not a line/circle/ellipse, sole-`VERTEX_LOOP`
-faces that are not whole spheres, and open shells are `Unsupported`.
-(OCCT writes B-spline pcurves for the spherical patch edges of a
-sphere∩box boolean, but only inside `PCURVE`/`DEFINITIONAL_REPRESENTATION`
-(payload the reader never follows); the 3D master curves there are
-circles, so the file imports.) Units in the file are not converted
+rather than interpreted); B-spline master curves and hyperbola
+branches are subdivided into line chains at `tol/4` sagitta (4096
+segments per edge cap). Sole-`VERTEX_LOOP` faces that are not whole
+spheres, and open shells, are `Unsupported`. (OCCT writes B-spline
+pcurves for the spherical patch edges of a sphere∩box boolean, but
+only inside `PCURVE`/`DEFINITIONAL_REPRESENTATION` (payload the
+reader never follows); the 3D master curves there are circles, so
+the file imports.) Units in the file are not converted
 (millimetres are assumed, matching the writer), named entities carry
 no meaning, and shell orientation is taken as outward, as in the
 writer.

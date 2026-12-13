@@ -2322,6 +2322,7 @@ pub(crate) fn boolean_arrangement(
     b: &Brep,
     op: BooleanOp,
     tol: Tol,
+    weld_radius: f64,
 ) -> Result<Brep, BooleanError> {
     // Identical inputs are their own arrangement: coincident faces have no
     // seam to march and would be kept twice by classification.
@@ -2691,7 +2692,7 @@ pub(crate) fn boolean_arrangement(
     if pieces.is_empty() {
         return Err(BooleanError::Empty);
     }
-    stitch(pieces, tol, &[a, b])
+    crate::bsp::stitch_with_weld_radius(pieces, tol, &[a, b], weld_radius)
 }
 
 fn base_region(face: &FaceData, uv: Vec<Vec2>) -> Region {
