@@ -2,7 +2,7 @@
 //!
 //! The writer emits a single `MANIFOLD_SOLID_BREP` per shell for closed
 //! manifold solids whose faces are planes, circular cylinders, cones,
-//! spheres or tori and whose edges are lines or circles. Any other surface
+//! spheres or tori and whose edges are lines, circles or ellipses. Any other surface
 //! or curve reachable from a shell is rejected with
 //! [`StepError::Unsupported`] before anything is written. See
 //! `docs/STEP.md` for the entity mapping and limits.
@@ -26,7 +26,7 @@ pub enum StepError {
     },
     /// A reachable entity is outside the supported AP214 subset.
     Unsupported {
-        /// The entity, e.g. `surface 0 (Sphere)` or `curve 2 (Ellipse)`.
+        /// The entity, e.g. `surface 0` or `curve 2`.
         entity: String,
     },
     /// An entity's geometry cannot be represented (zero radius, a zero
@@ -178,7 +178,7 @@ fn finite(v: Vec3) -> bool {
     v.is_finite()
 }
 
-/// Reject reachable geometry outside the analytic + line/circle subset.
+/// Reject reachable geometry outside the analytic + line/circle/ellipse subset.
 fn validate_geometry(brep: &Brep, used: &Used) -> Result<(), StepError> {
     for &index in &used.vertices {
         if !finite(brep.vertices[index].point) {
@@ -298,10 +298,21 @@ fn validate_geometry(brep: &Brep, used: &Used) -> Result<(), StepError> {
                     });
                 }
             }
-            CurveGeom::Ellipse(_) => {
-                return Err(StepError::Unsupported {
-                    entity: format!("curve {index} (Ellipse)"),
-                });
+            CurveGeom::Ellipse(ellipse) => {
+                let axes_ok = ellipse.a.is_finite()
+                    && ellipse.a > 0.0
+                    && ellipse.b.is_finite()
+                    && ellipse.b > 0.0;
+                let bad = !axes_ok
+                    || !finite(ellipse.center)
+                    || !finite(ellipse.u_axis)
+                    || !finite(ellipse.v_axis)
+                    || ellipse.u_axis.cross(ellipse.v_axis).normalized().is_none();
+                if bad {
+                    return Err(StepError::Degenerate {
+                        entity: format!("curve {index} (Ellipse)"),
+                    });
+                }
             }
         }
     }
@@ -449,10 +460,21 @@ pub fn write_step(brep: &Brep, tol: Tol, out: &mut impl Write) -> Result<(), Ste
                     fmt_real(circle.radius)
                 ))
             }
-            CurveGeom::Ellipse(_) => {
-                return Err(StepError::Unsupported {
-                    entity: format!("curve {index} (Ellipse)"),
-                });
+            CurveGeom::Ellipse(ellipse) => {
+                // `eval(t) = centre + u*a*cos t + v*b*sin t`, so the STEP
+                // placement (ref_direction = u, axis = u x v, derived
+                // y = v) carries semi-axis a along ref_direction and b
+                // along the derived y-axis, exactly the ELLIPSE argument
+                // order. The edge `same_sense` below is generic (the
+                // eccentric parameter increases exactly when t1 > t0).
+                let normal = ellipse.u_axis.cross(ellipse.v_axis);
+                let placement =
+                    entities.placement(ellipse.center, ellipse.u_axis, normal, &entity)?;
+                entities.push(format!(
+                    "ELLIPSE('',#{placement},{},{})",
+                    fmt_real(ellipse.a),
+                    fmt_real(ellipse.b)
+                ))
             }
         };
         curve_ids[index] = Some(id);
@@ -812,12 +834,26 @@ mod tests {
     }
 
     #[test]
-    fn ellipse_curve_is_unsupported() {
+    fn ellipse_curve_is_emitted_as_ellipse_entity() {
         let mut brep = box_brep(Vec3::new(10.0, 20.0, 30.0)).unwrap();
         brep.curves[0] = CurveGeom::Ellipse(Ellipse::new(Vec3::ZERO, Vec3::Z, 3.0, 1.5).unwrap());
+        let text = write(&brep).unwrap();
+        assert_eq!(text.matches("ELLIPSE(").count(), 1, "{text}");
+        // Semi-axes in STEP argument order (a along ref_direction, b along
+        // the derived placement y-axis).
+        assert!(text.contains(",3.0,1.5)"), "{text}");
+        assert_references_resolve(&text);
+    }
+
+    #[test]
+    fn degenerate_ellipse_curve_is_rejected() {
+        let mut brep = box_brep(Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let mut ellipse = Ellipse::new(Vec3::ZERO, Vec3::Z, 3.0, 1.5).unwrap();
+        ellipse.a = 0.0;
+        brep.curves[0] = CurveGeom::Ellipse(ellipse);
         let err = write(&brep).unwrap_err();
         assert!(
-            matches!(&err, StepError::Unsupported { entity } if entity.contains("Ellipse")),
+            matches!(&err, StepError::Degenerate { entity } if entity.contains("Ellipse")),
             "{err:?}"
         );
     }

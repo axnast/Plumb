@@ -4,7 +4,7 @@
 //! by id, and interprets only the entity chain reachable from a
 //! `MANIFOLD_SOLID_BREP`: closed shell → advanced faces → face bounds →
 //! edge loops → oriented edges → edge curves → vertices and
-//! line/circle curves, and plane/cylindrical/conical/spherical/toroidal
+//! line/circle/ellipse curves, and plane/cylindrical/conical/spherical/toroidal
 //! surfaces. `EDGE_CURVE`s may also reference a `SURFACE_CURVE` or
 //! `SEAM_CURVE` wrapper (as OCCT writes for almost every edge): the
 //! wrapper's master curve (argument 1) is used and its pcurve list and
@@ -25,7 +25,8 @@
 //!   Plumb edge with `v0 = edge_start`, `v1 = edge_end`, `t0` the curve
 //!   parameter of `v0` and `t1` that of `v1`; `same_sense` records
 //!   whether the parameter increases from `v0` to `v1`, and for circles
-//!   it selects the sign of the angular sweep from `v0` to `v1`.
+//!   and ellipses it selects the sign of the eccentric-angle sweep from
+//!   `v0` to `v1`.
 //! - An `ORIENTED_EDGE` with orientation `.T.` traverses its edge curve
 //!   from `edge_start` to `edge_end`, i.e. from Plumb `v0` to `v1` —
 //!   exactly Plumb's coedge sense. (The `EDGE_CURVE` `same_sense` plays
@@ -54,7 +55,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-use plumb_geom::{Circle, Cone, Cylinder, Line, Plane, Sphere, Torus};
+use plumb_geom::{Circle, Cone, Cylinder, Ellipse, Line, Plane, Sphere, Torus};
 use plumb_math::{Tol, Vec3};
 use plumb_topo::{
     Brep, BrepBuilder, CurveGeom, CurveId, EdgeId, FaceId, LoopId, SurfaceGeom, SurfaceId,
@@ -730,6 +731,53 @@ struct Frame {
     z: Vec3,
 }
 
+/// `(t0, t1)` for a circle/ellipse edge from `p0` to `p1` in the frame
+/// `centre + u*a*cos t + v*b*sin t` (a circle is `a == b == radius`): `t`
+/// is the eccentric angle, recovered by the scaled `atan2`, unwrapped by
+/// `+2π`/`−2π` against `same_sense` — including a whole turn when the
+/// edge is closed (`closed`, i.e. `v0 == v1`).
+#[allow(clippy::too_many_arguments)]
+fn eccentric_range(
+    center: Vec3,
+    u_axis: Vec3,
+    v_axis: Vec3,
+    a: f64,
+    b: f64,
+    p0: Vec3,
+    p1: Vec3,
+    closed: bool,
+    same_sense: bool,
+) -> (f64, f64) {
+    let angle = |p: Vec3| {
+        let rel = p - center;
+        (rel.dot(v_axis) / b).atan2(rel.dot(u_axis) / a)
+    };
+    let a0 = angle(p0);
+    if closed {
+        let delta = if same_sense {
+            std::f64::consts::TAU
+        } else {
+            -std::f64::consts::TAU
+        };
+        (a0, a0 + delta)
+    } else {
+        let a1 = angle(p1);
+        let ccw = (a1 - a0).rem_euclid(std::f64::consts::TAU);
+        let delta = if ccw == 0.0 {
+            if same_sense {
+                std::f64::consts::TAU
+            } else {
+                -std::f64::consts::TAU
+            }
+        } else if same_sense {
+            ccw
+        } else {
+            ccw - std::f64::consts::TAU
+        };
+        (a0, a0 + delta)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct EdgeInfo {
     id: EdgeId,
@@ -914,14 +962,17 @@ impl Reader {
                 "curve entity #{id}: SURFACE_CURVE/SEAM_CURVE wrapping is nested too deeply"
             )));
         }
-        let (name, args) = self.args_for(id, &["LINE", "CIRCLE", "SURFACE_CURVE", "SEAM_CURVE"])?;
+        let (name, args) = self.args_for(
+            id,
+            &["LINE", "CIRCLE", "ELLIPSE", "SURFACE_CURVE", "SEAM_CURVE"],
+        )?;
         if name == "SURFACE_CURVE" || name == "SEAM_CURVE" {
             // `SURFACE_CURVE('', master_curve, (pcurve, ...), equality)`:
             // OCCT wraps almost every EDGE_CURVE geometry (and every seam)
             // this way. Use the master (3D) curve and ignore the pcurves
             // and the equality enumeration (`.PCURVE_S1.` etc.); edge ranges
             // are recovered from the 3D curve and the edge vertices, as for
-            // a bare LINE/CIRCLE. Wrappers may nest, hence the recursion.
+            // a bare LINE/CIRCLE/ELLIPSE. Wrappers may nest, hence the recursion.
             let inner_ref = ref_arg(&args, 1, &format!("{name} #{id}"))?;
             let resolved = self.curve_inner(inner_ref, depth + 1)?;
             self.curves.insert(id, resolved);
@@ -953,6 +1004,29 @@ impl Reader {
                     u_axis: frame.x,
                     v_axis: frame.y,
                     radius,
+                })
+            }
+            "ELLIPSE" => {
+                // `ELLIPSE('', placement, semi_axis_a, semi_axis_b)`: the
+                // placement ref_direction (unit) is the u-axis direction
+                // and the radii are separate, so `a` runs along
+                // `frame.x` and `b` along `frame.y = axis × ref_direction`.
+                let what = format!("ELLIPSE #{id}");
+                let placement_ref = ref_arg(&args, 1, &what)?;
+                let frame = self.placement(placement_ref)?;
+                let a = number_of(arg_at(&args, 2, &what)?)
+                    .ok_or_else(|| invalid(format!("{what}: missing semi-axis a")))?;
+                let b = number_of(arg_at(&args, 3, &what)?)
+                    .ok_or_else(|| invalid(format!("{what}: missing semi-axis b")))?;
+                if !a.is_finite() || a <= 0.0 || !b.is_finite() || b <= 0.0 {
+                    return Err(invalid(format!("{what} has invalid semi-axes")));
+                }
+                CurveGeom::Ellipse(Ellipse {
+                    center: frame.location,
+                    u_axis: frame.x,
+                    v_axis: frame.y,
+                    a,
+                    b,
                 })
             }
             _ => unreachable!("args_for restricts the type"),
@@ -1121,40 +1195,28 @@ impl Reader {
                 }
                 (t0, t1)
             }
-            CurveGeom::Circle(circle) => {
-                let angle = |p: Vec3| {
-                    let rel = p - circle.center;
-                    rel.dot(circle.v_axis).atan2(rel.dot(circle.u_axis))
-                };
-                let a0 = angle(p0);
-                if v0 == v1 {
-                    // Full-circle edge: one whole turn, signed by same_sense.
-                    let delta = if same_sense {
-                        std::f64::consts::TAU
-                    } else {
-                        -std::f64::consts::TAU
-                    };
-                    (a0, a0 + delta)
-                } else {
-                    let a1 = angle(p1);
-                    let ccw = (a1 - a0).rem_euclid(std::f64::consts::TAU);
-                    let delta = if ccw == 0.0 {
-                        if same_sense {
-                            std::f64::consts::TAU
-                        } else {
-                            -std::f64::consts::TAU
-                        }
-                    } else if same_sense {
-                        ccw
-                    } else {
-                        ccw - std::f64::consts::TAU
-                    };
-                    (a0, a0 + delta)
-                }
-            }
-            CurveGeom::Ellipse(_) => {
-                return Err(unsupported(format!("#{curve_ref} ELLIPSE")));
-            }
+            CurveGeom::Circle(circle) => eccentric_range(
+                circle.center,
+                circle.u_axis,
+                circle.v_axis,
+                circle.radius,
+                circle.radius,
+                p0,
+                p1,
+                v0 == v1,
+                same_sense,
+            ),
+            CurveGeom::Ellipse(ellipse) => eccentric_range(
+                ellipse.center,
+                ellipse.u_axis,
+                ellipse.v_axis,
+                ellipse.a,
+                ellipse.b,
+                p0,
+                p1,
+                v0 == v1,
+                same_sense,
+            ),
         };
         let edge_id = self
             .builder
@@ -1642,7 +1704,7 @@ pub fn read_step(input: &str, tol: Tol) -> Result<Brep, StepReadError> {
 mod tests {
     use super::*;
     use crate::step::write_step;
-    use plumb_math::Vec3;
+    use plumb_math::{Quat, Transform, Vec2, Vec3};
     use plumb_topo::{box_brep, cone_brep, cylinder_brep, sphere_brep, torus_brep, validate};
 
     fn round_trip(brep: &Brep) -> Brep {
@@ -1694,6 +1756,233 @@ mod tests {
             "volume {} vs {expected}",
             validation.mass.volume
         );
+    }
+
+    #[test]
+    fn slanted_fillet_round_trip_preserves_volume() {
+        // Mirrors the slanted-end prism fixture in plumb-ops' fillet
+        // tests: a 2x2 square prism extruded along Z, intersected with
+        // a slab rotated 45 degrees about X (faces `z - y = ±2√2`), so
+        // the long edge at (1, 1) ends on slanted faces. Filleting it
+        // must survive STEP export/import.
+        let profile = [
+            Vec2::new(-1.0, -1.0),
+            Vec2::new(1.0, -1.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(-1.0, 1.0),
+        ];
+        let prism = plumb_ops::extrude_wire(&profile, 10.0, Tol::STANDARD)
+            .unwrap()
+            .transformed(Transform::from_parts(
+                Quat::IDENTITY,
+                Vec3::new(0.0, 0.0, -5.0),
+                1.0,
+            ));
+        let slab = box_brep(Vec3::new(8.0, 8.0, 4.0))
+            .unwrap()
+            .transformed(Transform::from_parts(
+                Quat::from_axis_angle(Vec3::X, std::f64::consts::FRAC_PI_4),
+                Vec3::ZERO,
+                1.0,
+            ));
+        let brep = plumb_ops::boolean_solids(
+            &prism,
+            &slab,
+            plumb_ops::BooleanOp::Intersection,
+            Tol::STANDARD,
+        )
+        .unwrap();
+        let dz = 2.0 * std::f64::consts::SQRT_2;
+        let a = Vec3::new(1.0, 1.0, 1.0 - dz);
+        let b = Vec3::new(1.0, 1.0, 1.0 + dz);
+        let target = brep
+            .edges
+            .iter()
+            .position(|edge| {
+                let p = brep.vertices[edge.v0.index()].point;
+                let q = brep.vertices[edge.v1.index()].point;
+                (p.distance(a) < 1e-9 && q.distance(b) < 1e-9)
+                    || (p.distance(b) < 1e-9 && q.distance(a) < 1e-9)
+            })
+            .expect("long slanted-prism edge");
+        let filleted =
+            plumb_ops::fillet_edge(&brep, plumb_topo::EdgeId(target as u32), 0.2, Tol::STANDARD)
+                .unwrap();
+        let expected = plumb_topo::mass_properties(&filleted).unwrap().volume;
+        let imported = round_trip(&filleted);
+        let validation = validate(&imported).unwrap();
+        assert!(
+            (validation.mass.volume - expected).abs() / expected < 1e-9,
+            "volume {} vs {expected}",
+            validation.mass.volume
+        );
+    }
+
+    /// A circular cylinder (radius 2, axis Z) capped below by `z = 0`
+    /// and above by the plane `z = 5 - x`: the slanted top cuts the
+    /// lateral surface in an ellipse (centre `(0,0,5)`, semi-major
+    /// `2√2` along `(-√2/2, 0, √2/2)`, semi-minor 2 along `(0,-1,0)`),
+    /// carried by two bounded semicircle edges. Volume is
+    /// `∫(5 - x) dA = 5·π·2² = 20π` over the base disk; area is
+    /// lateral `20π` + elliptical top `π·2√2·2` + base `4π`.
+    fn slanted_top_cylinder() -> Brep {
+        use plumb_geom::Curve as _;
+        let radius = 2.0_f64;
+        let tol = Tol::STANDARD.len;
+        let (s, c) = std::f64::consts::FRAC_PI_4.sin_cos();
+        let centre = Vec3::new(0.0, 0.0, 5.0);
+        let ellipse = Ellipse {
+            center: centre,
+            u_axis: Vec3::new(-c, 0.0, s),
+            v_axis: Vec3::new(0.0, -1.0, 0.0),
+            a: radius / c,
+            b: radius,
+        };
+        let bottom_circle = Circle::new(Vec3::ZERO, Vec3::Z, radius).unwrap();
+        // Seam endpoints from the curves themselves (frame conventions
+        // of `Circle::new`/`Ellipse` eval need not be second-guessed):
+        // bottom t=0 and t=π, top eccentric angles 3π/2 and π/2.
+        let a_bottom = bottom_circle.eval(0.0);
+        let b_bottom = bottom_circle.eval(std::f64::consts::PI);
+        let a_top = ellipse.eval(3.0 * std::f64::consts::FRAC_PI_2);
+        let b_top = ellipse.eval(std::f64::consts::FRAC_PI_2);
+        assert!(
+            (a_top - Vec3::new(0.0, 2.0, 5.0)).length() < 1e-12,
+            "{a_top:?}"
+        );
+        assert!(
+            (b_top - Vec3::new(0.0, -2.0, 5.0)).length() < 1e-12,
+            "{b_top:?}"
+        );
+
+        let mut builder = BrepBuilder::new();
+        let va_bottom = builder.add_vertex(a_bottom, tol);
+        let vb_bottom = builder.add_vertex(b_bottom, tol);
+        let va_top = builder.add_vertex(a_top, tol);
+        let vb_top = builder.add_vertex(b_top, tol);
+        let bottom_curve = builder.add_curve(CurveGeom::Circle(bottom_circle));
+        let top_curve = builder.add_curve(CurveGeom::Ellipse(ellipse));
+        let seam_a_curve =
+            builder.add_curve(CurveGeom::Line(Line::new(a_bottom, Vec3::Z).unwrap()));
+        let seam_b_curve =
+            builder.add_curve(CurveGeom::Line(Line::new(b_bottom, Vec3::Z).unwrap()));
+        let pi = std::f64::consts::PI;
+        let bottom_arc1 = builder.add_edge(bottom_curve, va_bottom, vb_bottom, 0.0, pi, tol);
+        let bottom_arc2 = builder.add_edge(bottom_curve, vb_bottom, va_bottom, pi, 2.0 * pi, tol);
+        let top_arc1 = builder.add_edge(
+            top_curve,
+            vb_top,
+            va_top,
+            std::f64::consts::FRAC_PI_2,
+            3.0 * std::f64::consts::FRAC_PI_2,
+            tol,
+        );
+        let top_arc2 = builder.add_edge(
+            top_curve,
+            va_top,
+            vb_top,
+            3.0 * std::f64::consts::FRAC_PI_2,
+            5.0 * std::f64::consts::FRAC_PI_2,
+            tol,
+        );
+        let seam_height = a_bottom.distance(a_top);
+        let seam_a = builder.add_edge(seam_a_curve, va_bottom, va_top, 0.0, seam_height, tol);
+        let seam_b = builder.add_edge(seam_b_curve, vb_bottom, vb_top, 0.0, seam_height, tol);
+
+        let lateral1 = builder.add_loop(&[
+            (bottom_arc1, true),
+            (seam_b, true),
+            (top_arc2, false),
+            (seam_a, false),
+        ]);
+        let lateral2 = builder.add_loop(&[
+            (bottom_arc2, true),
+            (seam_a, true),
+            (top_arc1, false),
+            (seam_b, false),
+        ]);
+        let bottom_loop = builder.add_loop(&[(bottom_arc1, false), (bottom_arc2, false)]);
+        let top_loop = builder.add_loop(&[(top_arc1, true), (top_arc2, true)]);
+
+        let lateral_surface = builder.add_surface(SurfaceGeom::Cylinder(
+            Cylinder::new(Vec3::ZERO, Vec3::Z, radius).unwrap(),
+        ));
+        let bottom_surface = builder.add_surface(SurfaceGeom::Plane(
+            Plane::from_normal(Vec3::ZERO, -Vec3::Z).unwrap(),
+        ));
+        let top_surface = builder.add_surface(SurfaceGeom::Plane(
+            Plane::from_normal(centre, Vec3::new(s, 0.0, c)).unwrap(),
+        ));
+        let face1 = builder.add_face(lateral_surface, true, &[lateral1], tol);
+        let face2 = builder.add_face(lateral_surface, true, &[lateral2], tol);
+        let bottom = builder.add_face(bottom_surface, true, &[bottom_loop], tol);
+        let top = builder.add_face(top_surface, true, &[top_loop], tol);
+        builder.add_shell(&[face1, face2, bottom, top], true);
+        builder.finish().unwrap()
+    }
+
+    #[test]
+    fn bounded_ellipse_edges_round_trip() {
+        let brep = slanted_top_cylinder();
+        let volume = 20.0 * std::f64::consts::PI;
+        let area = std::f64::consts::PI * (24.0 + 4.0 * std::f64::consts::SQRT_2);
+        assert_mass(&brep, volume, area);
+
+        let mut out = Vec::new();
+        write_step(&brep, Tol::STANDARD, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches("ELLIPSE(").count(), 1, "{text}");
+
+        let imported = read_step(&text, Tol::STANDARD).unwrap();
+        assert_mass(&imported, volume, area);
+        assert_eq!(imported.faces.len(), 4);
+        // The imported ellipse keeps the STEP semi-axes and frame: `a`
+        // along the placement ref_direction, `b` along `axis × ref`.
+        let ellipses: Vec<&Ellipse> = imported
+            .curves
+            .iter()
+            .filter_map(|curve| match curve {
+                CurveGeom::Ellipse(ellipse) => Some(ellipse),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ellipses.len(), 1);
+        let ellipse = ellipses[0];
+        let expected_a = 2.0 * std::f64::consts::SQRT_2;
+        assert!((ellipse.a - expected_a).abs() < 1e-12, "a = {}", ellipse.a);
+        assert!((ellipse.b - 2.0).abs() < 1e-12, "b = {}", ellipse.b);
+        assert!(
+            (ellipse.center - Vec3::new(0.0, 0.0, 5.0)).length() < 1e-12,
+            "centre {:?}",
+            ellipse.center
+        );
+        assert!(
+            ellipse.u_axis.cross(ellipse.v_axis).dot(Vec3::new(
+                std::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+            )) > 1.0 - 1e-12,
+            "ellipse normal {:?}",
+            ellipse.u_axis.cross(ellipse.v_axis)
+        );
+        // Both bounded top arcs survive with a half-turn sweep whose
+        // endpoints land on the seam vertices (validate already checks
+        // the endpoint gaps).
+        let sweeps: Vec<f64> = imported
+            .edges
+            .iter()
+            .filter_map(|edge| match &imported.curves[edge.curve.index()] {
+                CurveGeom::Ellipse(_) => Some((edge.t1 - edge.t0).abs()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sweeps.len(), 2, "{sweeps:?}");
+        for sweep in sweeps {
+            assert!(
+                (sweep - std::f64::consts::PI).abs() < 1e-9,
+                "ellipse sweep {sweep}"
+            );
+        }
     }
 
     #[test]

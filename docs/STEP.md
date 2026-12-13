@@ -12,18 +12,22 @@ Supported input:
   `Brep.shells`, each shell's faces forming its boundary;
 - faces whose surface is `SurfaceGeom::Plane`, `SurfaceGeom::Cylinder`,
   `SurfaceGeom::Cone`, `SurfaceGeom::Sphere` or `SurfaceGeom::Torus`;
-- edges whose curve is `CurveGeom::Line` or `CurveGeom::Circle`
-  (including closed circle edges whose start and end vertex coincide).
+- edges whose curve is `CurveGeom::Line`, `CurveGeom::Circle` or
+  `CurveGeom::Ellipse` (including closed circle/ellipse edges whose
+  start and end vertex coincide).
 
-Anything else reachable from a shell — an ellipse curve — is rejected
+Anything else reachable from a shell is rejected
 before anything is written with
-`StepError::Unsupported { entity }`, where `entity` names the arena entity
-and its kind, e.g. `surface 0 (Sphere)` or `curve 2 (Ellipse)`. Degenerate
+`StepError::Unsupported { entity }` (no such geometry exists in the
+current `CurveGeom`/`SurfaceGeom` enums, so this is not reachable from
+well-formed B-reps today), where `entity` names the arena entity
+and its kind, e.g. `surface 0 (Sphere)`. Degenerate
 geometry (non-positive radius, zero direction, a cone half-angle
 outside `(0, π/2)`, `t0 == t1`, non-finite coordinates), dangling
 indices, empty shells/faces/loops and a
 non-positive/non-finite tolerance are likewise rejected
-(`StepError::Degenerate`, `StepError::Invalid`, `StepError::Empty`,
+(`StepError::Degenerate` (a non-positive ellipse semi-axis included),
+`StepError::Invalid`, `StepError::Empty`,
 `StepError::InvalidTolerance`). The file is assembled fully in memory
 first, so a rejected B-rep writes nothing.
 
@@ -64,6 +68,7 @@ keeping output byte-for-byte deterministic for a given B-rep.
 | `Vertex.point` | `CARTESIAN_POINT` + `VERTEX_POINT` |
 | `CurveGeom::Line { origin, direction }` | `LINE` over a `CARTESIAN_POINT` and a unit `VECTOR` (`DIRECTION` × 1.0), so the STEP parameter equals Plumb's arc-length parameter |
 | `CurveGeom::Circle { center, u_axis, v_axis, radius }` | `CIRCLE` over an `AXIS2_PLACEMENT_3D` (location = centre, axis = `u×v`, ref_direction = `u_axis`) and the radius |
+| `CurveGeom::Ellipse { center, u_axis, v_axis, a, b }` | `ELLIPSE` over an `AXIS2_PLACEMENT_3D` (location = centre, axis = `u×v`, ref_direction = `u_axis`) and the semi-axes `a` (along ref_direction) then `b` (along the derived placement y-axis, `v_axis`) — Plumb's parameter is the same eccentric angle as STEP's, `centre + u·a·cos t + v·b·sin t` |
 | `SurfaceGeom::Plane { origin, u_axis, v_axis }` | `PLANE` over an `AXIS2_PLACEMENT_3D` (axis = `u×v`, ref_direction = `u_axis`) |
 | `SurfaceGeom::Cylinder { origin, axis, e1, radius }` | `CYLINDRICAL_SURFACE` over an `AXIS2_PLACEMENT_3D` (axis = cylinder axis, ref_direction = `e1`) and the radius |
 | `SurfaceGeom::Cone { apex, axis, half_angle, e1 }` | `CONICAL_SURFACE` over an `AXIS2_PLACEMENT_3D` whose location lies on the cone axis at slant distance 1 from the apex (axis = cone axis, ref_direction = `e1`), radius `cos(half_angle)` and semi-angle `π/2 − half_angle` (see below) |
@@ -80,7 +85,7 @@ keeping output byte-for-byte deterministic for a given B-rep.
 | product root | `PRODUCT` / `PRODUCT_DEFINITION_FORMATION` / `PRODUCT_DEFINITION` / `PRODUCT_DEFINITION_SHAPE` / `SHAPE_DEFINITION_REPRESENTATION`, plus `APPLICATION_CONTEXT` and `APPLICATION_PROTOCOL_DEFINITION('international standard', 'automotive_design', 2000, …)` |
 
 Frames are rebuilt as right-handed orthonormal triples: the stored
-z-direction (plane/circle normal, cylinder axis) is normalised, the
+z-direction (plane/circle/ellipse normal, cylinder axis) is normalised, the
 stored x-direction (`u_axis` / `e1`) is orthogonalised against it and
 renormalised, and STEP derives `y = z × x`. If the stored x-direction is
 parallel to z, an arbitrary basis vector perpendicular to z is used.
@@ -112,13 +117,13 @@ Two mapping choices worth knowing:
 
 ## Known limits
 
-- No trimmed curves beyond the stored line/circle edges: pcurves
+- No trimmed curves beyond the stored line/circle/ellipse edges: pcurves
   (`Coedge.pcurve`) are not written (no `SURFACE_CURVE`/`PCURVE`), so
   consumers re-derive the edge-on-surface geometry from the 3D edges.
-- Ellipse curves are unsupported (see above), as are spline/blended
-  geometry generally — the B-rep has none yet. (Our cone/sphere/torus
-  primitives use only line/circle edges, so no ellipse mapping is
-  needed for them.)
+- B-spline curves/surfaces and blended geometry generally are
+  unsupported (both directions) — the B-rep has none yet. Ellipse
+  curves are supported: they arise e.g. where a slanted plane cuts a
+  fillet cylinder.
 - No colours, names or presentation: every named entity is written with
   an empty name except the product (`plumb 1`), and there are no
   `STYLED_ITEM`/`COLOUR_RGB` or layer entities.
@@ -175,7 +180,7 @@ into an id → entity map, then interprets only what is reachable from a
 `MANIFOLD_SOLID_BREP` (falling back to bare `CLOSED_SHELL`s):
 
 `CARTESIAN_POINT`, `DIRECTION`, `VECTOR`, `AXIS2_PLACEMENT_3D`,
-`VERTEX_POINT`, `LINE`, `CIRCLE`, `PLANE`, `CYLINDRICAL_SURFACE`,
+`VERTEX_POINT`, `LINE`, `CIRCLE`, `ELLIPSE`, `PLANE`, `CYLINDRICAL_SURFACE`,
 `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`,
 `EDGE_CURVE`, `ORIENTED_EDGE`, `EDGE_LOOP`, `FACE_BOUND` /
 `FACE_OUTER_BOUND`, `ADVANCED_FACE`, `CLOSED_SHELL`,
@@ -198,10 +203,18 @@ Mapping notes, inverse to the writer:
   Spherical/toroidal surfaces take centre, axis-as-pole, `e1`/`e2` and
   the radius/radii directly from the placement and arguments.
 - `EDGE_CURVE` parameters: line edges project their endpoints onto the
-  line direction; circle edges take `atan2` angles in the circle frame
-  and unwrap the starting angle by `+2π`/`−2π` according to
-  `same_sense` (a full-circle edge whose vertices coincide sweeps a
-  whole signed turn). `t0`/`t1` are the parameters of `v0`/`v1`.
+  line direction; circle and ellipse edges take eccentric `atan2`
+  angles in the curve frame (for an ellipse the scaled form
+  `atan2((rel·v)/b, (rel·u)/a)`, since Plumb's parameter in
+  `centre + u·a·cos t + v·b·sin t` is the eccentric angle) and unwrap
+  by `+2π`/`−2π` according to `same_sense` (a full-circle/ellipse edge
+  whose vertices coincide sweeps a whole signed turn).
+  `t0`/`t1` are the parameters of `v0`/`v1`.
+- `ELLIPSE('', placement, semi_axis_a, semi_axis_b)` maps directly:
+  centre = placement location, `u_axis` = placement ref_direction,
+  `v_axis` = placement `axis × ref_direction`, `a`/`b` are the two
+  semi-axis arguments (non-positive/non-finite is `Invalid`) — the
+  placement directions are unit in STEP, the radii separate.
 - Coedge sense is the `ORIENTED_EDGE` orientation taken directly: both
   relate traversal to the *edge* direction (`edge_start → edge_end` =
   `v0 → v1`). The `EDGE_CURVE` `same_sense` relates the edge to the
@@ -252,10 +265,10 @@ the subset), `DanglingReference { id }`, and `Invalid { message }`
 (inconsistent arguments, sense disagreements, failed validation).
 
 Known import limits (second slice): only plane/cylinder/cone/sphere/
-torus surfaces and line/circle curves (bare or behind
+torus surfaces and line/circle/ellipse curves (bare or behind
 `SURFACE_CURVE`/`SEAM_CURVE` wrappers, whose pcurves are ignored
-rather than interpreted) — ellipse/B-spline *master* curves, trimmed
-curves whose 3D geometry is not a line/circle, sole-`VERTEX_LOOP`
+rather than interpreted) — B-spline *master* curves, trimmed
+curves whose 3D geometry is not a line/circle/ellipse, sole-`VERTEX_LOOP`
 faces that are not whole spheres, and open shells are `Unsupported`.
 (OCCT writes B-spline pcurves for the spherical patch edges of a
 sphere∩box boolean, but only inside `PCURVE`/`DEFINITIONAL_REPRESENTATION`
@@ -270,7 +283,10 @@ Verified by `cargo test --release -p plumb-io` round-trips: a
 widening and narrowing cone frustums, an r=2 sphere and an
 R=3, r=1 torus written by `write_step` validate after import with
 volume and area matching the analytic values to better than 1e-9
-relative and with the original face/shell/vertex counts; truncated
+relative and with the original face/shell/vertex counts; a cylinder
+capped by a plane slanted at 45° (two bounded elliptical semicircle
+edges, semi-axes `2√2` and 2, volume 20π) and a filleted slanted-end
+prism likewise round-trip; truncated
 input is a `Parse` error, a dangling reference and an unsupported
 surface type are reported by variant, and extra `PRODUCT`
 scaffolding is ignored.
