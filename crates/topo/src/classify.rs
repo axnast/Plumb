@@ -475,8 +475,7 @@ fn reunwrap_loop_uv(
         .iter()
         .map(|&raw| surface.param_metric(raw))
         .fold(0.0_f64, f64::max);
-    // numeric-const: relative degeneracy threshold; see the doc comment.
-    const DEGENERATE_METRIC: f64 = 1e-6;
+    const DEGENERATE_METRIC: f64 = 1e-6; // numeric-const: relative degeneracy threshold; see the doc comment.
     let degenerate =
         |raw: Vec2| max_metric > 0.0 && surface.param_metric(raw) <= max_metric * DEGENERATE_METRIC;
     let mut uv: Vec<Vec2> = Vec::with_capacity(raws.len() + 2);

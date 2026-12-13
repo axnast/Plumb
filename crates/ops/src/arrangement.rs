@@ -345,7 +345,7 @@ fn recut_to_loop(uv: &[Vec2], loop_uv: &[Vec2], periods: (Option<f64>, Option<f6
         // starting exactly at loop_lo + period shifts to
         // [loop_lo - period, loop_lo]), where the non-periodic split
         // cannot see it.
-        if lo >= loop_lo - 1e-9 && hi <= loop_lo + period + 1e-9 {
+        if lo >= loop_lo - UV_ROUNDOFF && hi <= loop_lo + period + UV_ROUNDOFF {
             continue;
         }
         // Rotate at the seam crossing: just above the loop minimum for an
