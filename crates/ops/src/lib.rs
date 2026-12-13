@@ -18,7 +18,7 @@ pub mod revolve;
 pub use boolean::{BooleanError, intersect_solids};
 pub use bsp::{BooleanOp, boolean_solids};
 pub use bvh::Bvh;
-pub use chamfer::{ChamferError, chamfer_edge};
+pub use chamfer::{ChamferError, chamfer_edge, chamfer_edges, chamfer_edges_variable};
 pub use features::{FeatureError, extrude_wire, sweep_wire};
 pub use fillet::{FilletError, fillet_edge};
 pub use revolve::{RevolveError, revolve_wire};

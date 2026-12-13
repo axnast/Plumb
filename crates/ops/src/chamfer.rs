@@ -1086,6 +1086,299 @@ pub fn chamfer_edge(
     Ok(result)
 }
 
+/// An edge of the input B-rep captured before any chamfering, for
+/// re-location in intermediate results: its endpoint coordinates and its
+/// curve geometry (with parameter range). Edge ids of intermediate
+/// results differ from the input's, so they cannot be reused directly.
+struct CapturedEdge {
+    start: Vec3,
+    end: Vec3,
+    curve: CurveGeom,
+    t0: f64,
+    t1: f64,
+    closed: bool,
+}
+
+/// Whether `point` lies on the captured edge's curve segment, within
+/// `tol.len * 10`.
+fn point_on_captured_edge(captured: &CapturedEdge, point: Vec3, tol: Tol) -> bool {
+    let match_tol = tol.len * 10.0;
+    let (t, distance) = captured.curve.closest_point(point);
+    if distance > match_tol {
+        return false;
+    }
+    if captured.closed {
+        return true;
+    }
+    // Expand the parameter range by the parameter step corresponding to
+    // the match tolerance at `point`.
+    let derivative_len = captured.curve.derivative(t).length();
+    let step = if derivative_len > 0.0 && derivative_len.is_finite() {
+        match_tol / derivative_len
+    } else {
+        match_tol
+    };
+    let lo = captured.t0.min(captured.t1) - step;
+    let hi = captured.t0.max(captured.t1) + step;
+    let periodic = matches!(captured.curve, CurveGeom::Circle(_) | CurveGeom::Ellipse(_));
+    let mut candidates = [t, t, t];
+    if periodic {
+        candidates[1] += std::f64::consts::TAU;
+        candidates[2] -= std::f64::consts::TAU;
+    }
+    candidates.iter().any(|&c| c >= lo && c <= hi)
+}
+
+/// Whether two curves describe the same underlying infinite geometry
+/// (same line, circle or ellipse), within tolerance.
+fn same_curve_geometry(a: &CurveGeom, b: &CurveGeom, tol: Tol) -> bool {
+    let match_tol = tol.len * 10.0;
+    match (a, b) {
+        (CurveGeom::Line(x), CurveGeom::Line(y)) => {
+            let rel = y.origin - x.origin;
+            let off_axis = rel - x.direction * rel.dot(x.direction);
+            off_axis.length() <= match_tol
+                && x.direction.cross(y.direction).length() <= tol.ang * 10.0
+        }
+        (CurveGeom::Circle(x), CurveGeom::Circle(y)) => {
+            (x.center - y.center).length() <= match_tol
+                && (x.radius - y.radius).abs() <= match_tol
+                && x.normal().cross(y.normal()).length() <= tol.ang * 10.0
+        }
+        (CurveGeom::Ellipse(x), CurveGeom::Ellipse(y)) => {
+            (x.center - y.center).length() <= match_tol
+                && x.normal().cross(y.normal()).length() <= tol.ang * 10.0
+                && (((x.a - y.a).abs() <= match_tol && (x.b - y.b).abs() <= match_tol)
+                    || ((x.a - y.b).abs() <= match_tol && (x.b - y.a).abs() <= match_tol))
+        }
+        _ => false,
+    }
+}
+
+/// Re-locate the captured input edge in an intermediate result.
+///
+/// Primary match: the endpoint pair, in either order, within
+/// `tol.len * 10` (for a closed edge both endpoints are the seam point,
+/// so the curve geometry breaks the tie). Fallback, needed when a
+/// neighbouring chamfer has truncated the captured edge: the edge's
+/// endpoints (and midpoint) lie on the captured curve segment within
+/// the same tolerance, i.e. the edge is a shortened remainder of the
+/// captured one. No match, or several matches at the same priority, is
+/// [`ChamferError::DegenerateEdge`].
+fn relocate_captured_edge(
+    brep: &Brep,
+    captured: &CapturedEdge,
+    tol: Tol,
+) -> Result<EdgeId, ChamferError> {
+    let match_tol = tol.len * 10.0;
+    let mut exact_same_curve: Vec<EdgeId> = Vec::new();
+    let mut exact_any_curve: Vec<EdgeId> = Vec::new();
+    let mut truncated_same_curve: Vec<EdgeId> = Vec::new();
+    let mut truncated_any_curve: Vec<EdgeId> = Vec::new();
+    for (index, edge) in brep.edges.iter().enumerate() {
+        let candidate = EdgeId(index as u32);
+        let p0 = brep
+            .vertex(edge.v0)
+            .ok_or(ChamferError::DanglingReference)?
+            .point;
+        let p1 = brep
+            .vertex(edge.v1)
+            .ok_or(ChamferError::DanglingReference)?
+            .point;
+        let curve = brep
+            .curve(edge.curve)
+            .ok_or(ChamferError::DanglingReference)?;
+        let same_curve = same_curve_geometry(curve, &captured.curve, tol);
+        let exact = (p0.distance(captured.start) <= match_tol
+            && p1.distance(captured.end) <= match_tol)
+            || (p0.distance(captured.end) <= match_tol && p1.distance(captured.start) <= match_tol);
+        if exact {
+            if same_curve {
+                exact_same_curve.push(candidate);
+            } else {
+                exact_any_curve.push(candidate);
+            }
+            continue;
+        }
+        if captured.closed {
+            // A closed rim whose seam point moved along its circle: only
+            // a closed edge on the same curve qualifies.
+            if same_curve && edge.v0 == edge.v1 && point_on_captured_edge(captured, p0, tol) {
+                truncated_same_curve.push(candidate);
+            }
+            continue;
+        }
+        if p0.distance(p1) > match_tol
+            && point_on_captured_edge(captured, p0, tol)
+            && point_on_captured_edge(captured, p1, tol)
+        {
+            let midpoint = curve.eval((edge.t0 + edge.t1) * 0.5);
+            if point_on_captured_edge(captured, midpoint, tol) {
+                if same_curve {
+                    truncated_same_curve.push(candidate);
+                } else {
+                    truncated_any_curve.push(candidate);
+                }
+            }
+        }
+    }
+    for tier in [
+        exact_same_curve,
+        exact_any_curve,
+        truncated_same_curve,
+        truncated_any_curve,
+    ] {
+        match tier.len() {
+            0 => {}
+            1 => return Ok(tier[0]),
+            _ => return Err(ChamferError::DegenerateEdge),
+        }
+    }
+    Err(ChamferError::DegenerateEdge)
+}
+
+/// Chamfer several edges of `brep`, sequentially and in the given order,
+/// each by `d_face1` along the first adjacent face (in face order) and
+/// `d_face2` along the second, as in [`chamfer_edge`]. Equivalent to
+/// [`chamfer_edges_variable`] with the same distances for every edge.
+///
+/// The `edges` are ids of the *input* `brep`. Their endpoint coordinates
+/// and curve geometry are captured up front; after each
+/// [`chamfer_edge`] the next edge is re-located in the intermediate
+/// result by endpoint match (either order, within `tol.len * 10`), with
+/// a shortened remainder of the captured edge also accepted (see
+/// [`chamfer_edges_variable`]). An empty `edges` slice returns a clone
+/// of `brep`.
+///
+/// # Corner semantics
+///
+/// Sequential only: edges are chamfered one after another, in list
+/// order, each on the result of the previous step. There is no
+/// simultaneous blending and no corner patch where chamfers meet:
+/// at a corner shared by two chamfered edges, the first chamfer
+/// truncates the second edge, and the second chamfer plane then cuts
+/// the already-truncated solid, so the corner is whatever the two
+/// successive clips (and their stitching) produce. Consequently the
+/// result may depend on the order of `edges` when chamfers interact.
+/// The convex-only restriction of [`chamfer_edge`] is inherited and
+/// re-checked at every step.
+///
+/// # Errors
+///
+/// Returns [`ChamferError`] if any edge id is duplicated in `edges`
+/// ([`ChamferError::DegenerateEdge`]), refers to nothing in the input
+/// ([`ChamferError::DanglingReference`]), can no longer be located
+/// unambiguously after a preceding chamfer (truncated away entirely, or
+/// matched by several edges: [`ChamferError::DegenerateEdge`]), or if
+/// any individual [`chamfer_edge`] step fails (invalid distance,
+/// non-planar or multi-loop face, non-convex solid, rim distance
+/// reaching outside a face, or a result that fails validation). On
+/// error no partial result is returned.
+pub fn chamfer_edges(
+    brep: &Brep,
+    edges: &[EdgeId],
+    d_face1: f64,
+    d_face2: f64,
+    tol: Tol,
+) -> Result<Brep, ChamferError> {
+    let edges_with: Vec<(EdgeId, f64, f64)> =
+        edges.iter().map(|&edge| (edge, d_face1, d_face2)).collect();
+    chamfer_edges_variable(brep, &edges_with, tol)
+}
+
+/// Chamfer several edges of `brep`, sequentially and in the given order,
+/// each by its own pair of distances: `edges_with` holds
+/// `(edge, d_face1, d_face2)` triples with the distance convention of
+/// [`chamfer_edge`]. An empty slice returns a clone of `brep`.
+///
+/// The edge ids refer to the *input* `brep`, not to intermediate
+/// results. The endpoint coordinates and curve geometry of every listed
+/// edge are captured before the first chamfer; after each
+/// [`chamfer_edge`] step the next edge is re-located in the current
+/// result by endpoint match (either order, within `tol.len * 10`; for a
+/// closed edge, whose two endpoints coincide at its seam point, the
+/// curve geometry is matched as well). Because a chamfer on a
+/// neighbouring edge truncates the captured edge at their shared
+/// corner, a shortened remainder is also accepted: an edge whose
+/// endpoints and midpoint lie on the captured curve segment within the
+/// same tolerance. This is what makes a whole loop of edges meeting at
+/// corners chamferable in sequence. It does not rescue an edge that a
+/// preceding chamfer removes entirely, or one that then matches several
+/// edges ambiguously.
+///
+/// # Corner semantics
+///
+/// Sequential only, exactly as for [`chamfer_edges`]: no simultaneous
+/// blending and no corner patch; successive clips define the corner,
+/// and interacting chamfers may make the result order-dependent. The
+/// convex-only restriction of [`chamfer_edge`] is inherited and
+/// re-checked at every step (planar straight edges and the supported
+/// circular rims alike).
+///
+/// # Errors
+///
+/// As for [`chamfer_edges`]: a duplicated edge id is
+/// [`ChamferError::DegenerateEdge`]; an id dangling in the input is
+/// [`ChamferError::DanglingReference`]; any distance that is not
+/// positive and finite is [`ChamferError::InvalidDistance`]; an edge
+/// lost or ambiguous after a preceding step is
+/// [`ChamferError::DegenerateEdge`]; and every other failure of the
+/// individual [`chamfer_edge`] steps (non-planar/multi-loop faces,
+/// non-convex solid, rim distance reaching outside a face, invalid
+/// result) is propagated unchanged. On error no partial result is
+/// returned.
+pub fn chamfer_edges_variable(
+    brep: &Brep,
+    edges_with: &[(EdgeId, f64, f64)],
+    tol: Tol,
+) -> Result<Brep, ChamferError> {
+    if edges_with.is_empty() {
+        return Ok(brep.clone());
+    }
+    for (index, &(edge, _, _)) in edges_with.iter().enumerate() {
+        if edges_with[..index].iter().any(|&(seen, _, _)| seen == edge) {
+            return Err(ChamferError::DegenerateEdge);
+        }
+    }
+    for &(_, dist1, dist2) in edges_with {
+        for value in [dist1, dist2] {
+            if !(value.is_finite() && value > 0.0) {
+                return Err(ChamferError::InvalidDistance { value });
+            }
+        }
+    }
+    let mut captured: Vec<CapturedEdge> = Vec::with_capacity(edges_with.len());
+    for &(edge, _, _) in edges_with {
+        let edge_ref = brep.edge(edge).ok_or(ChamferError::DanglingReference)?;
+        let start = brep
+            .vertex(edge_ref.v0)
+            .ok_or(ChamferError::DanglingReference)?
+            .point;
+        let end = brep
+            .vertex(edge_ref.v1)
+            .ok_or(ChamferError::DanglingReference)?
+            .point;
+        let curve = *brep
+            .curve(edge_ref.curve)
+            .ok_or(ChamferError::DanglingReference)?;
+        let closed = edge_ref.v0 == edge_ref.v1 || start.distance(end) <= tol.len * 10.0;
+        captured.push(CapturedEdge {
+            start,
+            end,
+            curve,
+            t0: edge_ref.t0,
+            t1: edge_ref.t1,
+            closed,
+        });
+    }
+    let mut current = brep.clone();
+    for (captured_edge, &(_, dist1, dist2)) in captured.iter().zip(edges_with.iter()) {
+        let located = relocate_captured_edge(&current, captured_edge, tol)?;
+        current = chamfer_edge(&current, located, dist1, dist2, tol)?;
+    }
+    Ok(current)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1540,5 +1833,151 @@ mod tests {
             chamfer_edge(&brep, edge, 0.5, 0.5, Tol::STANDARD),
             Err(ChamferError::NonConvex)
         ));
+    }
+
+    /// Edge of `brep` with exactly the given endpoints (either order).
+    fn find_edge_by_endpoints(brep: &Brep, a: Vec3, b: Vec3) -> EdgeId {
+        for (index, edge) in brep.edges.iter().enumerate() {
+            let p = brep.vertices[edge.v0.index()].point;
+            let q = brep.vertices[edge.v1.index()].point;
+            if (p.distance(a) < 1e-9 && q.distance(b) < 1e-9)
+                || (p.distance(b) < 1e-9 && q.distance(a) < 1e-9)
+            {
+                return EdgeId(index as u32);
+            }
+        }
+        panic!("edge {a:?}--{b:?} not found");
+    }
+
+    /// The four top-loop edges of the `2 x 2 x 2` box (corners at
+    /// `+-1`), in loop order, as endpoint pairs.
+    fn box_top_loop() -> [(Vec3, Vec3); 4] {
+        let n = (Vec3::new(-1.0, 1.0, 1.0), Vec3::new(1.0, 1.0, 1.0));
+        let e = (Vec3::new(1.0, 1.0, 1.0), Vec3::new(1.0, -1.0, 1.0));
+        let s = (Vec3::new(1.0, -1.0, 1.0), Vec3::new(-1.0, -1.0, 1.0));
+        let w = (Vec3::new(-1.0, -1.0, 1.0), Vec3::new(-1.0, 1.0, 1.0));
+        [n, e, s, w]
+    }
+
+    /// In `brep`, the edge lying on the segment `a`--`b`: both endpoints
+    /// on the segment (a neighbouring chamfer may have truncated either
+    /// end). Used by the sequential single-edge reference below.
+    fn find_edge_on_segment(brep: &Brep, a: Vec3, b: Vec3) -> EdgeId {
+        let axis = b - a;
+        let length = axis.length();
+        let on_segment = |p: Vec3| {
+            let t = (p - a).dot(axis) / (length * length);
+            (-1e-9..=1.0 + 1e-9).contains(&t) && a.lerp(b, t).distance(p) < 1e-6
+        };
+        for (index, edge) in brep.edges.iter().enumerate() {
+            let p = brep.vertices[edge.v0.index()].point;
+            let q = brep.vertices[edge.v1.index()].point;
+            if on_segment(p) && on_segment(q) && p.distance(q) > 1e-6 {
+                return EdgeId(index as u32);
+            }
+        }
+        panic!("edge on {a:?}--{b:?} not found");
+    }
+
+    #[test]
+    fn multi_edge_top_loop_matches_sequential_reference() {
+        let brep = box_brep(Vec3::splat(2.0)).expect("box");
+        let loop_pairs = box_top_loop();
+        let edges: Vec<EdgeId> = loop_pairs
+            .iter()
+            .map(|&(a, b)| find_edge_by_endpoints(&brep, a, b))
+            .collect();
+        let result = chamfer_edges(&brep, &edges, 0.5, 0.5, Tol::STANDARD).expect("multi chamfer");
+        validate(&result).expect("result must validate");
+        // Reference: the same four chamfers applied one at a time with
+        // `chamfer_edge`, re-locating each (possibly truncated) edge in
+        // the intermediate solid.
+        let mut reference = brep.clone();
+        let mut previous_volume = volume(&reference);
+        for &(a, b) in &loop_pairs {
+            let edge = find_edge_on_segment(&reference, a, b);
+            reference = chamfer_edge(&reference, edge, 0.5, 0.5, Tol::STANDARD).expect("step");
+            let step_volume = volume(&reference);
+            assert!(
+                step_volume < previous_volume,
+                "each chamfer must remove material: {step_volume} !< {previous_volume}"
+            );
+            previous_volume = step_volume;
+        }
+        let actual = volume(&result);
+        let expected = volume(&reference);
+        assert!(actual < 8.0, "multi chamfer must remove material");
+        assert!(
+            (actual - expected).abs() / expected < 1e-9,
+            "{actual} vs sequential reference {expected}"
+        );
+    }
+
+    #[test]
+    fn multi_edge_variable_distances_on_opposite_edges() {
+        let brep = box_brep(Vec3::splat(2.0)).expect("box");
+        let loop_pairs = box_top_loop();
+        // North and south top edges (opposite, non-interacting), with
+        // different asymmetric distances.
+        let north = find_edge_by_endpoints(&brep, loop_pairs[0].0, loop_pairs[0].1);
+        let south = find_edge_by_endpoints(&brep, loop_pairs[2].0, loop_pairs[2].1);
+        let result = chamfer_edges_variable(
+            &brep,
+            &[(north, 0.3, 0.5), (south, 0.6, 0.2)],
+            Tol::STANDARD,
+        )
+        .expect("variable multi chamfer");
+        validate(&result).expect("result must validate");
+        // Each opposite edge removes a prism: triangle legs are the two
+        // distances, length 2 along the edge, so volume `d1 * d2` each.
+        let expected = 8.0 - 0.3 * 0.5 - 0.6 * 0.2;
+        let actual = volume(&result);
+        assert!(
+            (actual - expected).abs() / expected < 1e-9,
+            "{actual} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn multi_edge_empty_is_a_clone_and_duplicates_are_rejected() {
+        let brep = box_brep(Vec3::splat(2.0)).expect("box");
+        let cloned = chamfer_edges(&brep, &[], 0.5, 0.5, Tol::STANDARD).expect("empty");
+        assert_eq!(cloned, brep);
+        let cloned = chamfer_edges_variable(&brep, &[], Tol::STANDARD).expect("empty variable");
+        assert_eq!(cloned, brep);
+
+        let loop_pairs = box_top_loop();
+        let edge = find_edge_by_endpoints(&brep, loop_pairs[0].0, loop_pairs[0].1);
+        assert!(matches!(
+            chamfer_edges(&brep, &[edge, edge], 0.5, 0.5, Tol::STANDARD),
+            Err(ChamferError::DegenerateEdge)
+        ));
+        assert!(matches!(
+            chamfer_edges_variable(
+                &brep,
+                &[(edge, 0.5, 0.5), (edge, 0.25, 0.25)],
+                Tol::STANDARD
+            ),
+            Err(ChamferError::DegenerateEdge)
+        ));
+    }
+
+    #[test]
+    fn multi_edge_two_cylinder_rims() {
+        // Closed edges through the multi-edge entry point: both rims of
+        // a cylinder, re-located by seam point and circle geometry.
+        let brep = plumb_topo::cylinder_brep(5.0, 10.0).expect("cylinder");
+        let top = find_rim_edge(&brep, Vec3::new(0.0, 0.0, 10.0), 5.0);
+        let bottom = find_rim_edge(&brep, Vec3::ZERO, 5.0);
+        let result =
+            chamfer_edges(&brep, &[top, bottom], 1.0, 1.0, Tol::STANDARD).expect("rim chamfers");
+        validate(&result).expect("result must validate");
+        let expected =
+            std::f64::consts::PI * 25.0 * 10.0 - 2.0 * rim_triangle_volume(5.0, -1.0, 1.0, 1.0);
+        let actual = volume(&result);
+        assert!(
+            (actual - expected).abs() / expected < 1e-9,
+            "{actual} vs {expected}"
+        );
     }
 }
