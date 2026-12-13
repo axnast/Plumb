@@ -24,6 +24,20 @@ pub enum StepError {
         /// The offending linear tolerance.
         value: f64,
     },
+    /// A per-solid colour component was outside `0..=1` or non-finite.
+    InvalidColour {
+        /// Shell index (in B-rep shell order) the colour belongs to.
+        shell: usize,
+        /// The offending `(red, green, blue)` components.
+        colour: (f64, f64, f64),
+    },
+    /// The colours slice does not have exactly one entry per shell.
+    ColourCountMismatch {
+        /// Number of shells in the B-rep.
+        expected: usize,
+        /// Number of entries in the colours slice.
+        actual: usize,
+    },
     /// A reachable entity is outside the supported AP214 subset.
     Unsupported {
         /// The entity, e.g. `surface 0` or `curve 2`.
@@ -61,6 +75,14 @@ impl fmt::Display for StepError {
             Self::InvalidTolerance { value } => {
                 write!(f, "invalid linear tolerance for STEP uncertainty: {value}")
             }
+            Self::InvalidColour { shell, colour } => write!(
+                f,
+                "invalid colour for shell {shell}: components must be finite and in 0..=1, got {colour:?}"
+            ),
+            Self::ColourCountMismatch { expected, actual } => write!(
+                f,
+                "colour count mismatch: expected one colour per shell ({expected}), got {actual}"
+            ),
             Self::Unsupported { entity } => {
                 write!(f, "unsupported STEP geometry: {entity}")
             }
@@ -95,6 +117,31 @@ fn invalid(entity: &'static str, index: usize, reason: &'static str) -> StepErro
         index,
         reason,
     }
+}
+
+/// Check the per-shell colours slice: exactly one entry per shell, and
+/// every `Some` component finite and within `0..=1`.
+fn validate_colours(brep: &Brep, colours: &[Option<(f64, f64, f64)>]) -> Result<(), StepError> {
+    if colours.len() != brep.shells.len() {
+        return Err(StepError::ColourCountMismatch {
+            expected: brep.shells.len(),
+            actual: colours.len(),
+        });
+    }
+    for (shell, colour) in colours.iter().enumerate() {
+        if let Some((red, green, blue)) = colour {
+            let bad = [red, green, blue]
+                .iter()
+                .any(|component| !component.is_finite() || !(0.0..=1.0).contains(*component));
+            if bad {
+                return Err(StepError::InvalidColour {
+                    shell,
+                    colour: (*red, *green, *blue),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Collect every entity reachable from a shell, checking index ranges.
@@ -442,10 +489,48 @@ impl Entities {
 /// `tol.len` becomes the file's `DISTANCE_ACCURACY_VALUE` uncertainty
 /// (there is no per-file tolerance stored on the B-rep). Units are
 /// millimetres. The whole file is built in memory first, so a rejected
-/// B-rep writes nothing.
+/// B-rep writes nothing. No styling entities are emitted; see
+/// [`write_step_with_colours`] for optional per-solid colours.
 pub fn write_step(brep: &Brep, tol: Tol, out: &mut impl Write) -> Result<(), StepError> {
+    write_step_inner(brep, tol, None, out)
+}
+
+/// Write `brep` as a STEP AP214 file like [`write_step`], with optional
+/// per-solid colours given in shell order.
+///
+/// `colours` must have exactly one entry per shell: `Some((red, green,
+/// blue))` styles that shell's `MANIFOLD_SOLID_BREP` with a `COLOUR_RGB`,
+/// a `PRESENTATION_STYLE_ASSIGNMENT` referencing it and a `STYLED_ITEM`
+/// referencing the solid (the three linked by a
+/// `MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION` sharing the
+/// file's geometric context, mirroring OCCT's own coloured AP214 export);
+/// `None` leaves the solid unstyled. Components are linear RGB values and
+/// must be finite and within `0..=1`. A wrong slice length is
+/// [`StepError::ColourCountMismatch`] and an out-of-range component is
+/// [`StepError::InvalidColour`]; both are rejected (nothing is written),
+/// as are all the rejections documented on [`write_step`]. An all-`None`
+/// slice (or a slice with no `Some` at all) emits no styling entities.
+pub fn write_step_with_colours(
+    brep: &Brep,
+    tol: Tol,
+    colours: &[Option<(f64, f64, f64)>],
+    out: &mut impl Write,
+) -> Result<(), StepError> {
+    write_step_inner(brep, tol, Some(colours), out)
+}
+
+#[allow(clippy::type_complexity)]
+fn write_step_inner(
+    brep: &Brep,
+    tol: Tol,
+    colours: Option<&[Option<(f64, f64, f64)>]>,
+    out: &mut impl Write,
+) -> Result<(), StepError> {
     if !tol.len.is_finite() || tol.len <= 0.0 {
         return Err(StepError::InvalidTolerance { value: tol.len });
+    }
+    if let Some(colours) = colours {
+        validate_colours(brep, colours)?;
     }
     let used = collect_used(brep)?;
     validate_geometry(brep, &used)?;
@@ -665,6 +750,29 @@ pub fn write_step(brep: &Brep, tol: Tol, out: &mut impl Write) -> Result<(), Ste
         solid_ids.push(entities.push(format!("MANIFOLD_SOLID_BREP({name},#{closed_shell})")));
     }
 
+    // Optional per-solid colour styling: one COLOUR_RGB ->
+    // PRESENTATION_STYLE_ASSIGNMENT -> STYLED_ITEM chain per coloured
+    // solid, in shell order. The styled items are linked into a
+    // presentation representation below (after the context exists).
+    let mut styled_ids: Vec<usize> = Vec::new();
+    if let Some(colours) = colours {
+        for (shell_index, colour) in colours.iter().enumerate() {
+            if let Some((red, green, blue)) = colour {
+                let rgb = entities.push(format!(
+                    "COLOUR_RGB('',{},{},{})",
+                    fmt_real(*red),
+                    fmt_real(*green),
+                    fmt_real(*blue)
+                ));
+                let assignment = entities.push(format!("PRESENTATION_STYLE_ASSIGNMENT((#{rgb}))"));
+                styled_ids.push(entities.push(format!(
+                    "STYLED_ITEM('',(#{assignment}),#{})",
+                    solid_ids[shell_index]
+                )));
+            }
+        }
+    }
+
     // Global placement, units and uncertainty context.
     let global_placement = entities.placement(Vec3::ZERO, Vec3::X, Vec3::Z, "global placement")?;
     let length_unit =
@@ -687,6 +795,16 @@ pub fn write_step(brep: &Brep, tol: Tol, out: &mut impl Write) -> Result<(), Ste
         "ADVANCED_BREP_SHAPE_REPRESENTATION('',({}),#{context})",
         fmt_refs(&items)
     ));
+
+    // Link any styled items into a presentation representation sharing
+    // the geometric context, as OCCT's coloured AP214 export does; the
+    // solids themselves stay in the shape representation above.
+    if !styled_ids.is_empty() {
+        entities.push(format!(
+            "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',({}),#{context})",
+            fmt_refs(&styled_ids)
+        ));
+    }
 
     // Product linkage: without a SHAPE_DEFINITION_REPRESENTATION tying the
     // representation to a PRODUCT, STEP readers (verified against OCCT)
@@ -748,6 +866,15 @@ mod tests {
     fn write(brep: &Brep) -> Result<String, StepError> {
         let mut out = Vec::new();
         write_step(brep, Tol::STANDARD, &mut out)?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    fn write_with_colours(
+        brep: &Brep,
+        colours: &[Option<(f64, f64, f64)>],
+    ) -> Result<String, StepError> {
+        let mut out = Vec::new();
+        write_step_with_colours(brep, Tol::STANDARD, colours, &mut out)?;
         Ok(String::from_utf8(out).unwrap())
     }
 
@@ -1022,6 +1149,144 @@ mod tests {
             "round-trip volume {} vs {expected}",
             validation.mass.volume
         );
+    }
+
+    /// The `#id` defined on the (single) line containing `needle`.
+    fn line_id(text: &str, needle: &str) -> usize {
+        let line = text
+            .lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("no line containing {needle:?} in:\n{text}"));
+        line.strip_prefix('#')
+            .and_then(|rest| rest.split('=').next())
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn coloured_two_solid_styles_only_the_first_solid_and_round_trips() {
+        let brep = two_box_brep();
+        let red = Some((1.0, 0.0, 0.0));
+        let text = write_with_colours(&brep, &[red, None]).unwrap();
+
+        assert_eq!(text.matches("COLOUR_RGB(").count(), 1, "{text}");
+        assert_eq!(
+            text.matches("PRESENTATION_STYLE_ASSIGNMENT(").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(text.matches("STYLED_ITEM(").count(), 1, "{text}");
+        assert_eq!(
+            text.matches("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION(")
+                .count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains("COLOUR_RGB('',1.0,0.0,0.0)"), "{text}");
+
+        let solid1 = line_id(&text, "MANIFOLD_SOLID_BREP('PlumbSolid1',");
+        let solid2 = line_id(&text, "MANIFOLD_SOLID_BREP('PlumbSolid2',");
+        let rgb = line_id(&text, "COLOUR_RGB(");
+        let assignment = line_id(&text, "PRESENTATION_STYLE_ASSIGNMENT(");
+        assert!(
+            text.contains(&format!("PRESENTATION_STYLE_ASSIGNMENT((#{rgb}))")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("STYLED_ITEM('',(#{assignment}),#{solid1})")),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&format!("STYLED_ITEM('',(#{assignment}),#{solid2})")),
+            "{text}"
+        );
+        assert_references_resolve(&text);
+
+        // Our reader ignores the styling entities and imports the solids.
+        let imported = crate::step_read::read_step(&text, Tol::STANDARD).unwrap();
+        assert_eq!(imported.shells.len(), 2);
+        let validation = validate(&imported).unwrap();
+        let expected = validate(&brep).unwrap().mass.volume;
+        assert!(
+            (validation.mass.volume - expected).abs() / expected < 1e-9,
+            "round-trip volume {} vs {expected}",
+            validation.mass.volume
+        );
+    }
+
+    #[test]
+    fn default_and_all_none_writes_have_no_styling_entities() {
+        let brep = two_box_brep();
+        let text = write(&brep).unwrap();
+        for styled in [
+            "COLOUR_RGB(",
+            "PRESENTATION_STYLE_ASSIGNMENT(",
+            "STYLED_ITEM(",
+            "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION(",
+        ] {
+            assert!(
+                !text.contains(styled),
+                "{styled} in default output:\n{text}"
+            );
+        }
+        assert_eq!(write_with_colours(&brep, &[None, None]).unwrap(), text);
+    }
+
+    #[test]
+    fn invalid_colour_components_are_rejected_without_output() {
+        let brep = box_brep(Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        // Colour components are data under test, not tolerances.
+        let cases: [[f64; 3]; 4] = [
+            [1.5, 0.0, 0.0],
+            [0.0, -0.25, 0.0],
+            [0.0, 0.0, f64::NAN],
+            [0.0, f64::INFINITY, 0.0],
+        ];
+        for [red, green, blue] in cases {
+            let mut out = Vec::new();
+            let err = write_step_with_colours(
+                &brep,
+                Tol::STANDARD,
+                &[Some((red, green, blue))],
+                &mut out,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, StepError::InvalidColour { shell: 0, .. }),
+                "colour ({red:?}, {green:?}, {blue:?}): {err:?}"
+            );
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn colour_count_mismatch_is_rejected_without_output() {
+        let brep = two_box_brep();
+        let mut out = Vec::new();
+        let err = write_step_with_colours(&brep, Tol::STANDARD, &[Some((1.0, 0.0, 0.0))], &mut out)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            StepError::ColourCountMismatch {
+                expected: 2,
+                actual: 1
+            }
+        );
+        assert!(out.is_empty());
+
+        let mut out = Vec::new();
+        let err = write_step_with_colours(&brep, Tol::STANDARD, &[None, None, None], &mut out)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            StepError::ColourCountMismatch {
+                expected: 2,
+                actual: 3
+            }
+        );
+        assert!(out.is_empty());
     }
 
     #[test]

@@ -9,6 +9,6 @@ pub mod step_read;
 pub mod stl;
 
 pub use obj::write_obj;
-pub use step::{StepError, write_step};
+pub use step::{StepError, write_step, write_step_with_colours};
 pub use step_read::{StepReadError, read_step};
 pub use stl::{StlError, write_stl_binary};
