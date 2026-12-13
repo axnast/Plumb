@@ -126,6 +126,30 @@ pub fn tessellate(brep: &Brep, tol: Tol) -> Result<Mesh, TessError> {
                 indices.push(triangle.map(|i| base + i));
             }
             positions.extend(ordered_points);
+        } else if face.loops.len() == 1
+            && let Some((grid_points, grid_uv, grid_triangles)) =
+                structured_grid(surface, &polygon, &ordered_points, tol.len)
+        {
+            // Structured-grid path for full-period parameter rectangles
+            // (torus faces, cylinder/cone laterals). See `structured_grid`.
+            let base = positions.len() as u32;
+            for triangle in grid_triangles {
+                let p = triangle.map(|i| grid_points[i as usize]);
+                if p[0].distance(p[1]) == 0.0
+                    || p[1].distance(p[2]) == 0.0
+                    || p[2].distance(p[0]) == 0.0
+                {
+                    continue;
+                }
+                indices.push(triangle.map(|i| base + i));
+            }
+            normals.extend(grid_uv.iter().map(|&uv| {
+                surface
+                    .normal(uv)
+                    .map(|normal| if face.same_sense { normal } else { -normal })
+                    .unwrap_or(outward)
+            }));
+            positions.extend(grid_points);
         } else {
             let zip =
                 zip_triangulation(&polygon).ok_or(TessError::Untriangulable { face: face_id })?;
@@ -686,6 +710,490 @@ fn uv_key(uv: Vec2) -> (u64, u64) {
         }
     };
     (bits(uv.x), bits(uv.y))
+}
+
+/// Triangulation triangle in CCW uv order, flipped for clockwise faces.
+fn oriented_tri(a: u32, b: u32, c: u32, ccw: bool) -> [u32; 3] {
+    if ccw { [a, b, c] } else { [a, c, b] }
+}
+
+/// Sorted `lines` with values within `eps` of an already kept value removed.
+fn dedupe_sorted(mut values: Vec<f64>, eps: f64) -> Vec<f64> {
+    values.sort_by(|a, b| a.total_cmp(b));
+    let mut out: Vec<f64> = Vec::with_capacity(values.len());
+    for value in values {
+        if out.last().is_none_or(|&last| (value - last).abs() > eps) {
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// Index of the line nearest `x`, when it lies within `eps` of `x`.
+fn nearest_line_index(lines: &[f64], x: f64, eps: f64) -> Option<usize> {
+    let at = lines.partition_point(|&value| value < x);
+    let mut best: Option<usize> = None;
+    for candidate in [at.wrapping_sub(1), at] {
+        if candidate < lines.len()
+            && best.is_none_or(|current| (lines[candidate] - x).abs() < (lines[current] - x).abs())
+        {
+            best = Some(candidate);
+        }
+    }
+    best.filter(|&index| (lines[index] - x).abs() <= eps)
+}
+
+/// Largest midpoint deviation of `surface` from chords of `n` segments along
+/// one parameter direction, sampled on nine lines across the other direction
+/// (the rectangle ends included).
+fn max_edge_deviation(
+    surface: &SurfaceGeom,
+    umin: f64,
+    umax: f64,
+    vmin: f64,
+    vmax: f64,
+    along_u: bool,
+    n: usize,
+) -> f64 {
+    // numeric-const: nine probe lines across the rectangle, ends included
+    const PROBES: usize = 9;
+    let (a0, a1, b0, b1) = if along_u {
+        (umin, umax, vmin, vmax)
+    } else {
+        (vmin, vmax, umin, umax)
+    };
+    let point = |a: f64, b: f64| {
+        if along_u {
+            surface.eval(Vec2::new(a, b))
+        } else {
+            surface.eval(Vec2::new(b, a))
+        }
+    };
+    let mut worst = 0.0_f64;
+    for probe in 0..PROBES {
+        let other = b0 + (b1 - b0) * probe as f64 / (PROBES - 1) as f64;
+        for index in 0..n {
+            let a_start = a0 + (a1 - a0) * index as f64 / n as f64;
+            let a_end = a0 + (a1 - a0) * (index + 1) as f64 / n as f64;
+            let p0 = point(a_start, other);
+            let p1 = point(a_end, other);
+            let pm = point((a_start + a_end) * 0.5, other);
+            worst = worst.max(pm.distance(p0.lerp(p1, 0.5)));
+        }
+    }
+    worst
+}
+
+/// Smallest segment count (by doubling then bisection on the sampled
+/// deviation) whose edge sagitta is at most `target`.
+fn needed_segments(
+    surface: &SurfaceGeom,
+    umin: f64,
+    umax: f64,
+    vmin: f64,
+    vmax: f64,
+    along_u: bool,
+    target: f64,
+) -> Option<usize> {
+    // numeric-const: cap on grid lines per direction before falling back
+    const MAX_SEGMENTS: usize = 16384;
+    let deviation = |n: usize| max_edge_deviation(surface, umin, umax, vmin, vmax, along_u, n);
+    let mut hi = 1_usize;
+    while deviation(hi) > target {
+        if hi >= MAX_SEGMENTS {
+            return None;
+        }
+        hi = (hi * 2).min(MAX_SEGMENTS);
+    }
+    if hi == 1 {
+        return Some(1);
+    }
+    // The previous doubling step failed; bisect for the smallest passing count.
+    let mut lo = hi / 2;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if deviation(mid) <= target {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Some(hi)
+}
+
+/// Grid lines over `[a, b]` with spacing at most about `h`.
+///
+/// With `must_include_all` every boundary sample becomes a line and only
+/// gaps wider than `h` are subdivided, so a boundary shared with a
+/// neighbouring face keeps its exact segments. Otherwise (the side is a
+/// periodic seam of this same face) uniform lines are snapped to the nearest
+/// boundary sample when one lies within a quarter spacing, which keeps the
+/// spacing near-uniform without importing the boundary sampling density
+/// (edge sampling at `tol / 4` would needlessly multiply the grid).
+fn grid_lines(a: f64, b: f64, boundary: &[f64], h: f64, must_include_all: bool) -> Vec<f64> {
+    let span = b - a;
+    // numeric-const: weld scale for near-identical sample parameters
+    let eps = 1e-10 * span.max(1.0);
+    let mut samples: Vec<f64> = boundary.to_vec();
+    samples.push(a);
+    samples.push(b);
+    let mut samples = dedupe_sorted(samples, eps);
+    if let Some(first) = samples.first_mut() {
+        *first = a;
+    }
+    if let Some(last) = samples.last_mut() {
+        *last = b;
+    }
+    if !h.is_finite() || h <= 0.0 {
+        return samples;
+    }
+    if must_include_all {
+        let mut lines = Vec::new();
+        for window in samples.windows(2) {
+            lines.push(window[0]);
+            let gap = window[1] - window[0];
+            if gap > h {
+                let parts = (gap / h).ceil() as usize;
+                for i in 1..parts {
+                    lines.push(window[0] + gap * i as f64 / parts as f64);
+                }
+            }
+        }
+        lines.push(b);
+        lines
+    } else {
+        let count = ((span / h).ceil() as usize).max(1);
+        let mut lines: Vec<f64> = Vec::with_capacity(count + 1);
+        for i in 0..=count {
+            if i == 0 {
+                lines.push(a);
+                continue;
+            }
+            if i == count {
+                lines.push(b);
+                continue;
+            }
+            let target = a + span * i as f64 / count as f64;
+            let snapped = nearest_line_index(&samples, target, h * 0.25);
+            lines.push(snapped.map_or(target, |index| samples[index]));
+        }
+        // Snapping intervals are disjoint, so this only drops exact repeats.
+        let mut out: Vec<f64> = Vec::with_capacity(lines.len());
+        for line in lines {
+            if out.last().is_none_or(|&last| line > last) {
+                out.push(line);
+            }
+        }
+        if out.first() != Some(&a) {
+            out.insert(0, a);
+        }
+        if out.last() != Some(&b) {
+            out.push(b);
+        }
+        out
+    }
+}
+
+/// Column indices of one external side's samples within `lines`.
+fn side_columns(lines: &[f64], samples: &[f64], eps: f64) -> Option<Vec<usize>> {
+    let mut distinct: Vec<f64> = samples.to_vec();
+    distinct.sort_by(|a, b| a.total_cmp(b));
+    let mut columns = Vec::with_capacity(distinct.len());
+    for sample in distinct {
+        let index = nearest_line_index(lines, sample, eps)?;
+        if columns.last() != Some(&index) {
+            columns.push(index);
+        }
+    }
+    if columns.len() < 2 {
+        return None;
+    }
+    Some(columns)
+}
+
+/// Points, parameter values and triangles of a structured-grid face.
+type StructuredGrid = (Vec<Vec3>, Vec<Vec2>, Vec<[u32; 3]>);
+
+/// Structured-grid tessellation for faces whose loop is a full-period
+/// parameter rectangle: a torus face (both parameters periodic) or a
+/// cylinder/cone lateral (`u` a full period, `v` between two constants).
+///
+/// Detection is purely from the unwrapped loop: the span covers a full
+/// period in the periodic dimension(s) and every loop point lies on the
+/// rectangle perimeter. Returns `None` for every other face, which keeps
+/// the zip + refiner path (sphere octants included).
+///
+/// Boundary segments shared with neighbouring faces are preserved exactly:
+/// grid lines include all sample parameters of external (non-seam) sides,
+/// with fan/zip transition strips where the two external sides sample
+/// their shared edges differently. Periodic seam sides (the two copies of
+/// one edge within this face, like a torus's sides or a cylinder's seam)
+/// use near-uniform lines snapped to nearby boundary samples; the seam
+/// copies coincide after evaluation and the caller's `snap_coincident`.
+fn structured_grid(
+    surface: &SurfaceGeom,
+    polygon: &[Vec2],
+    points: &[Vec3],
+    tol_len: f64,
+) -> Option<StructuredGrid> {
+    if polygon.len() < 4 || polygon.len() != points.len() || !(tol_len > 0.0 && tol_len.is_finite())
+    {
+        return None;
+    }
+    let umin = polygon.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let umax = polygon
+        .iter()
+        .map(|p| p.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let vmin = polygon.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+    let vmax = polygon
+        .iter()
+        .map(|p| p.y)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let (span_u, span_v) = (umax - umin, vmax - vmin);
+    if !(span_u > 0.0 && span_v > 0.0) {
+        return None;
+    }
+    let (period_u, period_v) = surface.periods();
+    // numeric-const: a span within this fraction of the period counts as full
+    let full = |span: f64, period: Option<f64>| {
+        period.is_some_and(|p| span >= 0.999 * p && span <= 1.001 * p)
+    };
+    let (u_full, v_full) = (full(span_u, period_u), full(span_v, period_v));
+    match (period_u.is_some(), period_v.is_some()) {
+        // Torus face: a full period in both directions.
+        (true, true) if u_full && v_full => {}
+        // Cylinder/cone lateral: full period in u, bounded in v.
+        (true, false) if u_full => {}
+        _ => return None,
+    }
+    // numeric-const: perimeter tolerance in parameter units, scaled to the span
+    let (eps_u, eps_v) = (1e-6 * span_u.max(1.0), 1e-6 * span_v.max(1.0));
+    let (mut bottom_u, mut top_u, mut left_v, mut right_v) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut corners = [false; 4];
+    for p in polygon {
+        let on_left = (p.x - umin).abs() <= eps_u;
+        let on_right = (p.x - umax).abs() <= eps_u;
+        let on_bottom = (p.y - vmin).abs() <= eps_v;
+        let on_top = (p.y - vmax).abs() <= eps_v;
+        if !(on_left || on_right || on_bottom || on_top) {
+            return None;
+        }
+        if on_bottom {
+            bottom_u.push(p.x);
+        }
+        if on_top {
+            top_u.push(p.x);
+        }
+        if on_left {
+            left_v.push(p.y);
+        }
+        if on_right {
+            right_v.push(p.y);
+        }
+        corners[0] |= on_left && on_bottom;
+        corners[1] |= on_right && on_bottom;
+        corners[2] |= on_right && on_top;
+        corners[3] |= on_left && on_top;
+    }
+    if bottom_u.len() < 2
+        || top_u.len() < 2
+        || left_v.len() < 2
+        || right_v.len() < 2
+        || !corners.iter().all(|&present| present)
+    {
+        return None;
+    }
+    // A pole/apex on the loop (vanishing parameter metric) is not a grid:
+    // its duplicated copies would collapse grid rows. Threshold mirrors
+    // `loop_samples`.
+    // numeric-const: relative degeneracy threshold for the parameter metric
+    const DEGENERATE_METRIC: f64 = 1e-9;
+    let max_metric = polygon
+        .iter()
+        .map(|&p| surface.param_metric(p))
+        .fold(0.0_f64, f64::max);
+    if max_metric <= 0.0
+        || polygon
+            .iter()
+            .any(|&p| surface.param_metric(p) <= max_metric * DEGENERATE_METRIC)
+    {
+        return None;
+    }
+    let area2: f64 = (0..polygon.len())
+        .map(|i| polygon[i].cross(polygon[(i + 1) % polygon.len()]))
+        .sum();
+    if area2 == 0.0 {
+        return None;
+    }
+    let ccw = area2 > 0.0;
+
+    // Spacing from the sagitta actually sampled along grid lines. The
+    // target is the full tolerance: boundary edge sampling already holds
+    // external sides to `tol / 4`, and a `tol` sagitta keeps the inscribed
+    // volume deficit far below 1% for these surfaces.
+    let target = tol_len;
+    let n_u = needed_segments(surface, umin, umax, vmin, vmax, true, target)?;
+    let n_v = needed_segments(surface, umin, umax, vmin, vmax, false, target)?;
+    let h_u = span_u / n_u as f64;
+    let h_v = span_v / n_v as f64;
+
+    let mut u_boundary = bottom_u.clone();
+    u_boundary.extend(top_u.iter().copied());
+    let mut v_boundary = left_v.clone();
+    v_boundary.extend(right_v.iter().copied());
+    // A dimension's lines must reproduce its boundary samples exactly when
+    // the sides it is measured on are external boundaries (the opposite
+    // parameter is not a full-period seam of this same face).
+    let u_lines = grid_lines(umin, umax, &u_boundary, h_u, !v_full);
+    let v_lines = grid_lines(vmin, vmax, &v_boundary, h_v, !u_full);
+    let (cols, rows) = (u_lines.len() - 1, v_lines.len() - 1);
+    if cols == 0 || rows == 0 {
+        return None;
+    }
+    // numeric-const: refuse absurd grids rather than exhaust memory
+    const MAX_GRID_POINTS: usize = 4_000_000;
+    if (cols + 1).checked_mul(rows + 1)? > MAX_GRID_POINTS {
+        return None;
+    }
+    let mut grid_uv: Vec<Vec2> = Vec::with_capacity((cols + 1) * (rows + 1));
+    let mut grid_points: Vec<Vec3> = Vec::with_capacity((cols + 1) * (rows + 1));
+    for &v in &v_lines {
+        for &u in &u_lines {
+            grid_uv.push(Vec2::new(u, v));
+            grid_points.push(surface.eval(Vec2::new(u, v)));
+        }
+    }
+    let index = |row: usize, col: usize| (row * (cols + 1) + col) as u32;
+    // Boundary sample points replace the evaluated ones at their grid
+    // vertices, so shared edges carry the neighbours' exact coordinates.
+    for (p, point) in polygon.iter().zip(points) {
+        if (p.x - umin).abs() <= eps_u
+            && let Some(row) = nearest_line_index(&v_lines, p.y, eps_v)
+        {
+            grid_points[index(row, 0) as usize] = *point;
+        }
+        if (p.x - umax).abs() <= eps_u
+            && let Some(row) = nearest_line_index(&v_lines, p.y, eps_v)
+        {
+            grid_points[index(row, cols) as usize] = *point;
+        }
+        if (p.y - vmin).abs() <= eps_v
+            && let Some(col) = nearest_line_index(&u_lines, p.x, eps_u)
+        {
+            grid_points[index(0, col) as usize] = *point;
+        }
+        if (p.y - vmax).abs() <= eps_v
+            && let Some(col) = nearest_line_index(&u_lines, p.x, eps_u)
+        {
+            grid_points[index(rows, col) as usize] = *point;
+        }
+    }
+
+    // External sides keep their own (possibly different) sample columns;
+    // transition strips fan/zip between a sparse external side and the
+    // dense interior lines. Seam sides need no strip: both copies use the
+    // same lines and weld to each other.
+    let bottom_cols = if v_full {
+        None
+    } else {
+        Some(side_columns(&u_lines, &bottom_u, eps_u)?)
+    };
+    let top_cols = if v_full {
+        None
+    } else {
+        Some(side_columns(&u_lines, &top_u, eps_u)?)
+    };
+
+    let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(cols * rows * 2);
+    let quad = |triangles: &mut Vec<[u32; 3]>, row: usize, col: usize| {
+        let (a, b, c, d) = (
+            index(row, col),
+            index(row, col + 1),
+            index(row + 1, col + 1),
+            index(row + 1, col),
+        );
+        triangles.push(oriented_tri(a, b, c, ccw));
+        triangles.push(oriented_tri(a, c, d, ccw));
+    };
+    match (&bottom_cols, &top_cols) {
+        (Some(bottom), Some(top)) if rows == 1 => {
+            // One row of quads between two differently sampled sides: zip
+            // the two chains by their merged column order.
+            let (mut ib, mut it) = (0_usize, 0_usize);
+            while ib + 1 < bottom.len() || it + 1 < top.len() {
+                let next_bottom = bottom.get(ib + 1).copied().unwrap_or(usize::MAX);
+                let next_top = top.get(it + 1).copied().unwrap_or(usize::MAX);
+                let (b_cur, t_cur) = (index(0, bottom[ib]), index(1, top[it]));
+                if next_bottom < next_top {
+                    triangles.push(oriented_tri(b_cur, index(0, next_bottom), t_cur, ccw));
+                    ib += 1;
+                } else if next_top < next_bottom {
+                    triangles.push(oriented_tri(b_cur, index(1, next_top), t_cur, ccw));
+                    it += 1;
+                } else {
+                    let (b_next, t_next) = (index(0, next_bottom), index(1, next_top));
+                    triangles.push(oriented_tri(b_cur, b_next, t_next, ccw));
+                    triangles.push(oriented_tri(b_cur, t_next, t_cur, ccw));
+                    ib += 1;
+                    it += 1;
+                }
+            }
+        }
+        (Some(bottom), Some(top)) => {
+            // Bottom strip: fan each sparse bottom segment to the dense
+            // first interior row.
+            for window in bottom.windows(2) {
+                let (jk, jk1) = (window[0], window[1]);
+                let bk = index(0, jk);
+                triangles.push(oriented_tri(bk, index(0, jk1), index(1, jk1), ccw));
+                for col in (jk + 1..=jk1).rev() {
+                    triangles.push(oriented_tri(bk, index(1, col), index(1, col - 1), ccw));
+                }
+            }
+            for row in 1..rows - 1 {
+                for col in 0..cols {
+                    quad(&mut triangles, row, col);
+                }
+            }
+            // Top strip: fan each sparse top segment from the last
+            // interior row.
+            for window in top.windows(2) {
+                let (jk, jk1) = (window[0], window[1]);
+                let tk = index(rows, jk);
+                for col in jk + 1..=jk1 {
+                    triangles.push(oriented_tri(
+                        tk,
+                        index(rows - 1, col - 1),
+                        index(rows - 1, col),
+                        ccw,
+                    ));
+                }
+                triangles.push(oriented_tri(
+                    tk,
+                    index(rows - 1, jk1),
+                    index(rows, jk1),
+                    ccw,
+                ));
+            }
+        }
+        _ => {
+            for row in 0..rows {
+                for col in 0..cols {
+                    quad(&mut triangles, row, col);
+                }
+            }
+        }
+    }
+    if triangles.is_empty()
+        || triangles
+            .iter()
+            .any(|t| t[0] == t[1] || t[1] == t[2] || t[2] == t[0])
+    {
+        return None;
+    }
+    Some((grid_points, grid_uv, triangles))
 }
 
 /// Refines an initial uv triangulation of a curved face until every triangle

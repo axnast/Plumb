@@ -644,6 +644,57 @@ mod sphere_torus_tests {
     }
 
     #[test]
+    fn torus_structured_grid_volumes() {
+        // Both sizes tessellate through the structured-grid path (the
+        // torus face loop is a full-period rectangle in (u, v)): watertight,
+        // valid, and the mesh signed volume within 1% of analytic at both
+        // tolerances. `validate` includes the watertightness check.
+        for (major, minor) in [(3.0, 1.0), (25.6, 4.33)] {
+            let brep = torus_brep(major, minor).unwrap();
+            let exact = 2.0 * PI * PI * major * minor * minor;
+            for len in [1e-3_f64, 1e-4] {
+                let tol = plumb_math::Tol::new(len, plumb_math::TOL_ANG);
+                let mesh = crate::tessellate::tessellate(&brep, tol).unwrap();
+                assert!(
+                    mesh.validate().is_ok(),
+                    "torus R={major} r={minor} tol={len:e}: {:?} ({} triangles)",
+                    mesh.validate(),
+                    mesh.triangle_count()
+                );
+                assert!(
+                    (mesh.signed_volume() - exact).abs() / exact < 1e-2,
+                    "torus R={major} r={minor} tol={len:e}: signed volume {} vs {exact}",
+                    mesh.signed_volume()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rotated_cylinder_structured_grid() {
+        // The rotated lateral face is still a full-period rectangle in
+        // (u, v), so the structured grid produces an axis-aligned-sized
+        // watertight mesh with the exact volume.
+        let rotation = plumb_math::Quat::from_axis_angle(Vec3::new(0.3, -0.7, 0.64), 1.1);
+        let transform = plumb_math::Transform::from_parts(rotation, Vec3::new(5.0, -2.0, 7.0), 1.0);
+        let brep = cylinder_brep(2.0, 5.0).unwrap().transformed(transform);
+        let tol = plumb_math::Tol::new(1e-3, plumb_math::TOL_ANG);
+        let mesh = crate::tessellate::tessellate(&brep, tol).unwrap();
+        assert!(
+            mesh.triangle_count() < 50_000,
+            "{} triangles",
+            mesh.triangle_count()
+        );
+        assert!(mesh.validate().is_ok(), "{:?}", mesh.validate());
+        let exact = PI * 4.0 * 5.0;
+        assert!(
+            (mesh.signed_volume() - exact).abs() / exact < 1e-2,
+            "signed volume {} vs {exact}",
+            mesh.signed_volume()
+        );
+    }
+
+    #[test]
     fn rotated_sphere_measures_exactly() {
         // A rotated sphere has faces containing a pole in their interior;
         // the mass boundary integral must still be exact.
@@ -722,36 +773,32 @@ mod sphere_torus_tests {
             );
         }
 
-        // Torus (R=3, r=1): watertight at 1e-3 (as asserted by `check`
-        // above), but currently NOT watertight at 1e-4 despite a similar
-        // triangle count (~8 s observed); `validate` then reports
-        // NotWatertight and the signed volume collapses (observed ~0.2 vs
-        // exact ~59.2). That is the refiner-guard failure noted in PHASE5.
+        // Torus (R=3, r=1): the structured-grid path (full-period
+        // rectangle in both parameters) is watertight and volume-accurate
+        // at both tolerances. Before it, the zip + refiner path hit its
+        // guard: watertight but ~24% of exact volume at 1e-3, and
+        // non-watertight with collapsed volume at 1e-4.
         let torus = torus_brep(3.0, 1.0).unwrap();
-        let mesh = mesh_at(&torus, 1e-3);
-        assert!(
-            mesh.is_watertight(),
-            "torus tol=1e-3: {} vertices, {} triangles",
-            mesh.vertex_count(),
-            mesh.triangle_count()
-        );
-        assert!(
-            mesh.validate().is_ok(),
-            "torus tol=1e-3: {:?}",
-            mesh.validate()
-        );
-        let mesh = mesh_at(&torus, 1e-4);
-        assert!(
-            !mesh.is_watertight(),
-            "torus tol=1e-4 unexpectedly watertight: {} vertices, {} triangles; \
-             update the refiner comment above",
-            mesh.vertex_count(),
-            mesh.triangle_count()
-        );
-        assert!(
-            mesh.validate().is_err(),
-            "torus tol=1e-4 unexpectedly validates"
-        );
+        let torus_volume = 2.0 * PI * PI * 3.0;
+        for len in [1e-3_f64, 1e-4] {
+            let mesh = mesh_at(&torus, len);
+            assert!(
+                mesh.is_watertight(),
+                "torus tol={len:e}: {} vertices, {} triangles",
+                mesh.vertex_count(),
+                mesh.triangle_count()
+            );
+            assert!(
+                mesh.validate().is_ok(),
+                "torus tol={len:e}: {:?}",
+                mesh.validate()
+            );
+            assert!(
+                (mesh.signed_volume() - torus_volume).abs() / torus_volume < 1e-2,
+                "torus tol={len:e}: signed volume {} vs {torus_volume}",
+                mesh.signed_volume()
+            );
+        }
 
         // Rotated cases (1e-3 only, to keep total runtime sane; the 1e-4
         // rotated-sphere refinement alone measured ~46 s). B-rep validate
@@ -788,11 +835,10 @@ mod sphere_torus_tests {
             "rotated sphere tol=1e-3 unexpectedly validates"
         );
 
-        // Rotated cylinder (r=2, h=5): mass exact and tessellation
-        // watertight/valid at 1e-3, though the mesh is far larger than the
-        // axis-aligned one (~1M triangles vs ~1k, observed) and its signed
-        // volume is off (~45.6 vs exact ~62.8) — recorded here by omission:
-        // watertightness must not be read as volume correctness.
+        // Rotated cylinder (r=2, h=5): mass exact. The structured-grid
+        // path keeps the mesh at axis-aligned size (~1k triangles) with
+        // the exact volume; the zip + refiner path exploded to ~1M
+        // triangles with volume ~45.6 vs exact ~62.8.
         let rotated_cylinder = cylinder_brep(2.0, 5.0).unwrap().transformed(transform);
         let validation = crate::validate::validate(&rotated_cylinder).unwrap();
         let volume = PI * 4.0 * 5.0;
@@ -818,6 +864,16 @@ mod sphere_torus_tests {
             mesh.validate().is_ok(),
             "rotated cylinder tol=1e-3: {:?}",
             mesh.validate()
+        );
+        assert!(
+            mesh.triangle_count() < 50_000,
+            "rotated cylinder tol=1e-3: {} triangles",
+            mesh.triangle_count()
+        );
+        assert!(
+            (mesh.signed_volume() - volume).abs() / volume < 1e-2,
+            "rotated cylinder tol=1e-3: signed volume {} vs {volume}",
+            mesh.signed_volume()
         );
     }
 
