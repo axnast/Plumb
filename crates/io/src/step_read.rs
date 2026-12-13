@@ -15,7 +15,24 @@
 //! line edges between sampled points (recursive subdivision until the
 //! midpoint deviation is at most `tol.len / 4`, capped at 4096 segments
 //! per edge; endpoints are the original vertices, interior sample
-//! points become new welded vertices). A `VERTEX_LOOP` bound is
+//! points become new welded vertices). `B_SPLINE_SURFACE_WITH_KNOTS`
+//! (optionally rational, simple or complex-entity form) likewise has no
+//! kernel surface type: a face on such a surface whose single outer
+//! boundary is a parameter-rectangle (every boundary vertex inverts
+//! onto the rectangle, every boundary edge runs along one side, and the
+//! corners are present) is imported as a structured grid of planar quad
+//! facets (recursive cell subdivision until the deviation from the
+//! bilinear corner patch is at most `tol.len / 4`, capped at 4096 cells
+//! per face). The grid lines include every boundary-edge endpoint
+//! parameter, and each boundary edge is re-chained into line segments
+//! between consecutive grid-line parameters *before* any face loop is
+//! built (see `Reader::prepare_bspline_face`), so neighbouring faces
+//! expand the same refined chain and the shell stays watertight. A
+//! B-spline face that is not parameter-rectangle-aligned, has holes, or
+//! whose boundary edge cannot be re-chained (a conflicting chain was
+//! already consumed by an earlier loop, or the edge is not a line /
+//! B-spline master curve lying on the surface iso-curve) is
+//! `Unsupported` with the surface entity named. A `VERTEX_LOOP` bound is
 //! handled two ways, determined by inspecting real OCCT output: beside
 //! an `EDGE_LOOP` bound it is dropped (a single-vertex loop bounds no
 //! area), and as the *sole* bound of a spherical face — OCCT's whole
@@ -810,6 +827,100 @@ const INVERSION_REFINEMENT_STEPS: usize = 80;
 /// Maximum recursion depth when subdividing a sampled master curve.
 // numeric-const: subdivision recursion depth cap.
 const MAX_SUBDIVISION_DEPTH: usize = 40;
+/// Maximum number of planar facet cells synthesised for one B-spline
+/// surface face. // numeric-const: cap on reader-synthesised facet cells
+/// per face, keeping imports bounded.
+const MAX_BSPLINE_FACE_CELLS: usize = 4096;
+/// Coarse scan divisions per axis when inverting a point on a B-spline
+/// surface. // numeric-const: inversion scan divisions for sampled surfaces.
+const SURFACE_INVERSION_SCAN_DIVISIONS: usize = 32;
+/// Pattern-search iterations refining a B-spline surface inversion.
+// numeric-const: inversion refinement iterations for sampled surfaces.
+const SURFACE_INVERSION_REFINEMENT_STEPS: usize = 200;
+/// Probe fractions across a B-spline surface cell for the subdivision
+/// deviation test. // numeric-const: cell probe fractions (ends included).
+const CELL_SAMPLE_FRACTIONS: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+
+/// De Boor evaluation in homogeneous coordinates. Callers validate
+/// `control.len() > degree` and the knot count, so the span indices are
+/// in range.
+fn de_boor_homogeneous(knots: &[f64], degree: usize, control: &[[f64; 4]], t_raw: f64) -> [f64; 4] {
+    let lo = knots[degree];
+    let hi = knots[control.len()];
+    let t = t_raw.clamp(lo, hi);
+    let n = control.len();
+    // Span k: largest index in [degree, n-1] with knots[k] <= t.
+    let mut span = n - 1;
+    if t < hi {
+        span = degree;
+        for k in degree..n {
+            if knots[k] <= t {
+                span = k;
+            } else {
+                break;
+            }
+        }
+    }
+    // d[offset] corresponds to control index (span - degree + offset).
+    let mut d: Vec<[f64; 4]> = (span - degree..=span).map(|index| control[index]).collect();
+    for r in 1..=degree {
+        for j in (span - degree + r..=span).rev() {
+            let denom = knots[j + degree - r + 1] - knots[j];
+            let alpha = if denom == 0.0 {
+                0.0
+            } else {
+                (t - knots[j]) / denom
+            };
+            let offset = j - (span - degree);
+            let prev = d[offset - 1];
+            let cur = d[offset];
+            d[offset] = [
+                prev[0] + alpha * (cur[0] - prev[0]),
+                prev[1] + alpha * (cur[1] - prev[1]),
+                prev[2] + alpha * (cur[2] - prev[2]),
+                prev[3] + alpha * (cur[3] - prev[3]),
+            ];
+        }
+    }
+    d[degree]
+}
+
+fn homogeneous_point(point: [f64; 4]) -> Vec3 {
+    if point[3] == 0.0 {
+        Vec3::new(point[0], point[1], point[2])
+    } else {
+        Vec3::new(
+            point[0] / point[3],
+            point[1] / point[3],
+            point[2] / point[3],
+        )
+    }
+}
+
+/// Expanded knot vector from distinct knots and multiplicities.
+fn expand_knot_vector(
+    multiplicities: &[f64],
+    distinct: &[f64],
+    what: &str,
+) -> Result<Vec<f64>, StepReadError> {
+    if multiplicities.len() != distinct.len() {
+        return Err(invalid(format!(
+            "{what}: {} knot multiplicities for {} knots",
+            multiplicities.len(),
+            distinct.len()
+        )));
+    }
+    let mut expanded = Vec::new();
+    for (mult, knot) in multiplicities.iter().zip(distinct) {
+        if !mult.is_finite() || mult.fract() != 0.0 || *mult < 1.0 || !knot.is_finite() {
+            return Err(invalid(format!("{what}: invalid knot multiplicity")));
+        }
+        for _ in 0..*mult as usize {
+            expanded.push(*knot);
+        }
+    }
+    Ok(expanded)
+}
 
 /// A non-rational or rational B-spline curve in homogeneous coordinates:
 /// `control[i] = (w_i * P_i, w_i)` (`w_i = 1` when unweighted), with the
@@ -830,55 +941,8 @@ impl BSplineCurve {
 
     /// Evaluate by de Boor's algorithm in homogeneous coordinates.
     fn eval(&self, t_raw: f64) -> Vec3 {
-        let (lo, hi) = self.domain();
-        let t = t_raw.clamp(lo, hi);
-        let n = self.control.len();
-        let degree = self.degree;
-        // Span k: largest index in [degree, n-1] with knots[k] <= t.
-        let mut span = n - 1;
-        if t < hi {
-            span = degree;
-            for k in degree..n {
-                if self.knots[k] <= t {
-                    span = k;
-                } else {
-                    break;
-                }
-            }
-        }
-        // d[offset] corresponds to control index (span - degree + offset).
-        let mut d: Vec<[f64; 4]> = (span - degree..=span)
-            .map(|index| self.control[index])
-            .collect();
-        for r in 1..=degree {
-            for j in (span - degree + r..=span).rev() {
-                let denom = self.knots[j + degree - r + 1] - self.knots[j];
-                let alpha = if denom == 0.0 {
-                    0.0
-                } else {
-                    (t - self.knots[j]) / denom
-                };
-                let offset = j - (span - degree);
-                let prev = d[offset - 1];
-                let cur = d[offset];
-                d[offset] = [
-                    prev[0] + alpha * (cur[0] - prev[0]),
-                    prev[1] + alpha * (cur[1] - prev[1]),
-                    prev[2] + alpha * (cur[2] - prev[2]),
-                    prev[3] + alpha * (cur[3] - prev[3]),
-                ];
-            }
-        }
-        let point = d[degree];
-        if point[3] == 0.0 {
-            Vec3::new(point[0], point[1], point[2])
-        } else {
-            Vec3::new(
-                point[0] / point[3],
-                point[1] / point[3],
-                point[2] / point[3],
-            )
-        }
+        let point = de_boor_homogeneous(&self.knots, self.degree, &self.control, t_raw);
+        homogeneous_point(point)
     }
 
     /// Invert the curve at `point`: coarse scan over the domain plus
@@ -921,6 +985,230 @@ impl BSplineCurve {
         }
         0.5 * (a + b)
     }
+}
+
+/// A non-rational or rational B-spline surface in homogeneous
+/// coordinates: `control[u][v] = (w * P, w)` (`w = 1` unweighted), with
+/// fully expanded knot vectors. The outer control-list index is `u`
+/// (STEP Part 42: `u_upper = SIZEOF(control_points_list) - 1`).
+#[derive(Clone, Debug)]
+struct BSplineSurface {
+    u_degree: usize,
+    v_degree: usize,
+    u_knots: Vec<f64>,
+    v_knots: Vec<f64>,
+    control: Vec<Vec<[f64; 4]>>,
+}
+
+impl BSplineSurface {
+    fn domain(&self) -> (f64, f64, f64, f64) {
+        // Callers validate the control dimensions, so indices are in range.
+        (
+            self.u_knots[self.u_degree],
+            self.u_knots[self.control.len()],
+            self.v_knots[self.v_degree],
+            self.v_knots[self.control[0].len()],
+        )
+    }
+
+    /// Tensor-product de Boor evaluation: along `v` for every `u` row,
+    /// then along `u` over the results, all in homogeneous coordinates.
+    fn eval(&self, u: f64, v: f64) -> Vec3 {
+        let rows: Vec<[f64; 4]> = self
+            .control
+            .iter()
+            .map(|row| de_boor_homogeneous(&self.v_knots, self.v_degree, row, v))
+            .collect();
+        homogeneous_point(de_boor_homogeneous(&self.u_knots, self.u_degree, &rows, u))
+    }
+
+    /// Invert the surface at `target`: coarse scan over the domain plus
+    /// pattern-search refinement. Returns `(u, v, distance)`.
+    fn invert(&self, target: Vec3) -> (f64, f64, f64) {
+        let (u_lo, u_hi, v_lo, v_hi) = self.domain();
+        let span_u = u_hi - u_lo;
+        let span_v = v_hi - v_lo;
+        let dist = |u: f64, v: f64| self.eval(u, v).distance(target);
+        let divisions = SURFACE_INVERSION_SCAN_DIVISIONS as f64;
+        let mut best_u = u_lo;
+        let mut best_v = v_lo;
+        let mut best = f64::INFINITY;
+        for iu in 0..=SURFACE_INVERSION_SCAN_DIVISIONS {
+            let u = u_lo + span_u * iu as f64 / divisions;
+            for iv in 0..=SURFACE_INVERSION_SCAN_DIVISIONS {
+                let v = v_lo + span_v * iv as f64 / divisions;
+                let d = dist(u, v);
+                if d < best {
+                    best = d;
+                    best_u = u;
+                    best_v = v;
+                }
+            }
+        }
+        let mut step_u = span_u / divisions;
+        let mut step_v = span_v / divisions;
+        for _ in 0..SURFACE_INVERSION_REFINEMENT_STEPS {
+            let mut improved = false;
+            for du in [-1.0_f64, 0.0, 1.0] {
+                for dv in [-1.0_f64, 0.0, 1.0] {
+                    if du == 0.0 && dv == 0.0 {
+                        continue;
+                    }
+                    let u = (best_u + du * step_u).clamp(u_lo, u_hi);
+                    let v = (best_v + dv * step_v).clamp(v_lo, v_hi);
+                    let d = dist(u, v);
+                    if d < best {
+                        best = d;
+                        best_u = u;
+                        best_v = v;
+                        improved = true;
+                    }
+                }
+            }
+            if !improved {
+                step_u *= 0.5;
+                step_v *= 0.5;
+                let stop_u = span_u * 1e-12; // numeric-const: inversion stop at parameter round-off scale
+                let stop_v = span_v * 1e-12; // numeric-const: inversion stop at parameter round-off scale
+                if step_u <= stop_u && step_v <= stop_v {
+                    break;
+                }
+            }
+        }
+        (best_u, best_v, best)
+    }
+}
+
+/// Maximum deviation of a B-spline surface cell from the bilinear patch
+/// through its corners, probed at [`CELL_SAMPLE_FRACTIONS`], plus the
+/// distance of the fourth corner from the plane of the other three
+/// (the planarity error a quad facet would carry).
+fn bspline_cell_deviation(surface: &BSplineSurface, u0: f64, u1: f64, v0: f64, v1: f64) -> f64 {
+    let c00 = surface.eval(u0, v0);
+    let c10 = surface.eval(u1, v0);
+    let c01 = surface.eval(u0, v1);
+    let c11 = surface.eval(u1, v1);
+    let mut deviation = 0.0_f64;
+    let normal = (c10 - c00).cross(c01 - c00);
+    if let Some(unit) = normal.normalized() {
+        deviation = deviation.max((c11 - c00).dot(unit).abs());
+    }
+    for &s in &CELL_SAMPLE_FRACTIONS {
+        for &t in &CELL_SAMPLE_FRACTIONS {
+            let bilinear = c00 * ((1.0 - s) * (1.0 - t))
+                + c10 * (s * (1.0 - t))
+                + c01 * ((1.0 - s) * t)
+                + c11 * (s * t);
+            let point = surface.eval(u0 + s * (u1 - u0), v0 + t * (v1 - v0));
+            deviation = deviation.max(point.distance(bilinear));
+        }
+    }
+    deviation
+}
+
+/// Structured grid lines over a parameter rectangle: start from the
+/// mandatory lines (rectangle bounds plus boundary-edge endpoint
+/// parameters) and repeatedly insert the midlines of the worst cell
+/// while its deviation exceeds `dev_tol`, capped at
+/// [`MAX_BSPLINE_FACE_CELLS`] cells.
+fn bspline_grid_lines(
+    surface: &BSplineSurface,
+    u_lines_in: &[f64],
+    v_lines_in: &[f64],
+    dev_tol: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    fn cleaned(mut lines: Vec<f64>) -> Vec<f64> {
+        lines.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        lines.dedup();
+        lines
+    }
+    let mut u_lines = cleaned(u_lines_in.to_vec());
+    let mut v_lines = cleaned(v_lines_in.to_vec());
+    loop {
+        let nu = u_lines.len().saturating_sub(1);
+        let nv = v_lines.len().saturating_sub(1);
+        if nu == 0 || nv == 0 {
+            break;
+        }
+        let mut worst = 0.0_f64;
+        let mut worst_cell = (0_usize, 0_usize);
+        for j in 0..nv {
+            for i in 0..nu {
+                let d = bspline_cell_deviation(
+                    surface,
+                    u_lines[i],
+                    u_lines[i + 1],
+                    v_lines[j],
+                    v_lines[j + 1],
+                );
+                if d > worst {
+                    worst = d;
+                    worst_cell = (i, j);
+                }
+            }
+        }
+        if worst.partial_cmp(&dev_tol) != Some(std::cmp::Ordering::Greater) {
+            break;
+        }
+        let (wi, wj) = worst_cell;
+        let mid_u = 0.5 * (u_lines[wi] + u_lines[wi + 1]);
+        let mid_v = 0.5 * (v_lines[wj] + v_lines[wj + 1]);
+        let can_u = mid_u > u_lines[wi] && mid_u < u_lines[wi + 1];
+        let can_v = mid_v > v_lines[wj] && mid_v < v_lines[wj + 1];
+        let cells = nu * nv;
+        // Prefer splitting both axes; fall back to one axis at the cap.
+        let (split_u, split_v) = if can_u && can_v && (nu + 1) * (nv + 1) <= MAX_BSPLINE_FACE_CELLS
+        {
+            (true, true)
+        } else if can_u && cells + nv <= MAX_BSPLINE_FACE_CELLS {
+            (true, false)
+        } else if can_v && cells + nu <= MAX_BSPLINE_FACE_CELLS {
+            (false, true)
+        } else {
+            break;
+        };
+        if split_u {
+            u_lines.push(mid_u);
+            u_lines = cleaned(u_lines);
+        }
+        if split_v {
+            v_lines.push(mid_v);
+            v_lines = cleaned(v_lines);
+        }
+    }
+    (u_lines, v_lines)
+}
+
+/// Which side of a parameter rectangle a boundary segment lies on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RectSide {
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+/// One refined boundary segment of a B-spline face.
+#[derive(Clone, Copy, Debug)]
+struct BoundarySegmentInfo {
+    side: RectSide,
+    /// Segment index along the side, in increasing parameter.
+    index: usize,
+    /// Whether the segment edge runs in increasing parameter.
+    ascending: bool,
+}
+
+/// A prepared B-spline surface face: parsed surface, structured grid
+/// lines, and the refined boundary segment edges (already inserted in
+/// the reader's edge cache, before any loop was built).
+#[derive(Clone, Debug)]
+struct BsplineFacePrep {
+    surface: BSplineSurface,
+    /// `#id B_SPLINE_SURFACE_WITH_KNOTS`, for `Unsupported` reports.
+    surface_label: String,
+    u_lines: Vec<f64>,
+    v_lines: Vec<f64>,
+    segments: HashMap<EdgeId, BoundarySegmentInfo>,
 }
 
 /// A master curve with no kernel `CurveGeom` counterpart, imported by
@@ -1106,6 +1394,9 @@ struct Reader {
     /// STEP face id → the Plumb face(s) it became. Usually one; a
     /// whole-sphere face expands to eight octant faces.
     faces: HashMap<u32, Vec<FaceId>>,
+    /// Prepared B-spline surface faces (grid + refined boundary chains),
+    /// by STEP face id. Populated before any face of a shell is built.
+    bspline_preps: HashMap<u32, BsplineFacePrep>,
 }
 
 impl Reader {
@@ -1401,23 +1692,7 @@ impl Reader {
             };
             let multiplicities = numbers_of(mult_value, &what)?;
             let distinct = numbers_of(knot_value, &what)?;
-            if multiplicities.len() != distinct.len() {
-                return Err(invalid(format!(
-                    "{what}: {} knot multiplicities for {} knots",
-                    multiplicities.len(),
-                    distinct.len()
-                )));
-            }
-            let mut expanded = Vec::new();
-            for (mult, knot) in multiplicities.iter().zip(&distinct) {
-                if !mult.is_finite() || mult.fract() != 0.0 || *mult < 1.0 || !knot.is_finite() {
-                    return Err(invalid(format!("{what}: invalid knot multiplicity")));
-                }
-                for _ in 0..*mult as usize {
-                    expanded.push(*knot);
-                }
-            }
-            expanded
+            expand_knot_vector(&multiplicities, &distinct, &what)?
         } else {
             (0..=(n + degree)).map(|i| i as f64).collect()
         };
@@ -1457,6 +1732,203 @@ impl Reader {
         Ok(BSplineCurve {
             degree,
             knots,
+            control,
+        })
+    }
+
+    fn is_bspline_surface_id(&self, id: u32) -> bool {
+        match self.entities.get(&id) {
+            Some(entity) => entity.calls.iter().any(|(name, _)| {
+                matches!(
+                    name.as_str(),
+                    "B_SPLINE_SURFACE"
+                        | "B_SPLINE_SURFACE_WITH_KNOTS"
+                        | "RATIONAL_B_SPLINE_SURFACE"
+                        | "RATIONAL_B_SPLINE_SURFACE_WITH_KNOTS"
+                )
+            }),
+            None => false,
+        }
+    }
+
+    fn bspline_surface_label(&self, id: u32) -> String {
+        match self.entities.get(&id) {
+            Some(entity) => {
+                let name = entity
+                    .calls
+                    .iter()
+                    .find(|(name, _)| name.contains("WITH_KNOTS"))
+                    .or_else(|| entity.calls.first())
+                    .map_or("B_SPLINE_SURFACE_WITH_KNOTS", |call| call.0.as_str());
+                format!("#{id} {name}")
+            }
+            None => format!("#{id} B_SPLINE_SURFACE_WITH_KNOTS"),
+        }
+    }
+
+    /// Parse a `B_SPLINE_SURFACE_WITH_KNOTS` entity (simple or
+    /// complex-entity form, optionally rational) into a
+    /// [`BSplineSurface`]. A B-spline surface without a knots component
+    /// has no knot vector to evaluate against and is `Unsupported`.
+    fn parse_bspline_surface(&self, id: u32) -> Result<BSplineSurface, StepReadError> {
+        let what = format!("B_SPLINE_SURFACE #{id}");
+        let calls = &self.entity(id)?.calls;
+        let find = |name: &str| calls.iter().find(|(n, _)| n == name).map(|(_, a)| a);
+        let bspline_args = find("B_SPLINE_SURFACE");
+        let knots_args = find("B_SPLINE_SURFACE_WITH_KNOTS");
+        let rational_args = calls
+            .iter()
+            .find(|(n, _)| {
+                n == "RATIONAL_B_SPLINE_SURFACE" || n == "RATIONAL_B_SPLINE_SURFACE_WITH_KNOTS"
+            })
+            .map(|(_, a)| a);
+        let Some(knots_args) = knots_args else {
+            let found = calls.first().map_or("?", |c| c.0.as_str());
+            return Err(unsupported(format!("#{id} {found}")));
+        };
+        // Degrees and control grid: a complex entity carries them in
+        // `B_SPLINE_SURFACE(u_degree, v_degree, grid, ...)`; a simple
+        // `B_SPLINE_SURFACE_WITH_KNOTS('', u_degree, v_degree, grid, ...)`
+        // carries them flattened at arguments 1..4.
+        let (u_degree_value, v_degree_value, grid_value): (&Value, &Value, &Value) =
+            if let Some(args) = bspline_args {
+                match args.first() {
+                    Some(Value::Number(_)) => (
+                        arg_at(args, 0, &what)?,
+                        arg_at(args, 1, &what)?,
+                        arg_at(args, 2, &what)?,
+                    ),
+                    Some(Value::Str(_)) => (
+                        arg_at(args, 1, &what)?,
+                        arg_at(args, 2, &what)?,
+                        arg_at(args, 3, &what)?,
+                    ),
+                    _ => return Err(invalid(format!("{what}: malformed B_SPLINE_SURFACE"))),
+                }
+            } else {
+                (
+                    arg_at(knots_args, 1, &what)?,
+                    arg_at(knots_args, 2, &what)?,
+                    arg_at(knots_args, 3, &what)?,
+                )
+            };
+        let degree_of = |value: &Value, axis: &str| -> Result<usize, StepReadError> {
+            let degree_f = number_of(value)
+                .ok_or_else(|| invalid(format!("{what}: missing {axis} degree")))?;
+            if !degree_f.is_finite() || degree_f < 1.0 || degree_f.fract() != 0.0 {
+                return Err(invalid(format!("{what}: invalid {axis} degree {degree_f}")));
+            }
+            Ok(degree_f as usize)
+        };
+        let u_degree = degree_of(u_degree_value, "u")?;
+        let v_degree = degree_of(v_degree_value, "v")?;
+        // Knot vectors: complex form `(u_mults, v_mults, u_knots, v_knots,
+        // spec)`; flattened simple form either argument 4..8 in the short
+        // spelling, or arguments 8..12 in the full AP214 spelling
+        // `(name, u_deg, v_deg, grid, form, u_closed, v_closed,
+        // self_intersect, u_mults, v_mults, u_knots, v_knots, spec)` that
+        // OCCT writes (argument 4 is then an enumeration, not a list).
+        let (u_mult_value, v_mult_value, u_knot_value, v_knot_value): (
+            &Value,
+            &Value,
+            &Value,
+            &Value,
+        ) = if bspline_args.is_some() {
+            (
+                arg_at(knots_args, 0, &what)?,
+                arg_at(knots_args, 1, &what)?,
+                arg_at(knots_args, 2, &what)?,
+                arg_at(knots_args, 3, &what)?,
+            )
+        } else if matches!(arg_at(knots_args, 4, &what)?, Value::List(_)) {
+            (
+                arg_at(knots_args, 4, &what)?,
+                arg_at(knots_args, 5, &what)?,
+                arg_at(knots_args, 6, &what)?,
+                arg_at(knots_args, 7, &what)?,
+            )
+        } else {
+            (
+                arg_at(knots_args, 8, &what)?,
+                arg_at(knots_args, 9, &what)?,
+                arg_at(knots_args, 10, &what)?,
+                arg_at(knots_args, 11, &what)?,
+            )
+        };
+        let u_knots = expand_knot_vector(
+            &numbers_of(u_mult_value, &what)?,
+            &numbers_of(u_knot_value, &what)?,
+            &what,
+        )?;
+        let v_knots = expand_knot_vector(
+            &numbers_of(v_mult_value, &what)?,
+            &numbers_of(v_knot_value, &what)?,
+            &what,
+        )?;
+        if u_knots.len() <= u_degree || v_knots.len() <= v_degree {
+            return Err(invalid(format!("{what}: knot vector too short")));
+        }
+        let nu = u_knots.len() - u_degree - 1;
+        let nv = v_knots.len() - v_degree - 1;
+        if u_knots.windows(2).any(|w| w[1] < w[0]) || v_knots.windows(2).any(|w| w[1] < w[0]) {
+            return Err(invalid(format!("{what}: knots are not non-decreasing")));
+        }
+        let Value::List(rows) = grid_value else {
+            return Err(invalid(format!("{what}: expected a control point grid")));
+        };
+        let mut grid_refs: Vec<Vec<u32>> = Vec::with_capacity(rows.len());
+        for row in rows {
+            grid_refs.push(refs_of(row, &what)?);
+        }
+        if grid_refs.len() != nu || grid_refs.iter().any(|row| row.len() != nv) {
+            return Err(invalid(format!(
+                "{what}: control grid is {}x{} for degrees ({u_degree}, {v_degree}) with {} u-knots and {} v-knots",
+                grid_refs.len(),
+                grid_refs.first().map_or(0, |row| row.len()),
+                u_knots.len(),
+                v_knots.len()
+            )));
+        }
+        let weights: Vec<Vec<f64>> = if let Some(args) = rational_args {
+            let Value::List(weight_rows) = arg_at(args, 0, &what)? else {
+                return Err(invalid(format!(
+                    "{what}: expected a weight grid in RATIONAL_B_SPLINE_SURFACE"
+                )));
+            };
+            let mut parsed = Vec::with_capacity(weight_rows.len());
+            for row in weight_rows {
+                parsed.push(numbers_of(row, &what)?);
+            }
+            parsed
+        } else {
+            vec![vec![1.0; nv]; nu]
+        };
+        if weights.len() != nu || weights.iter().any(|row| row.len() != nv) {
+            return Err(invalid(format!(
+                "{what}: weight grid does not match the {}x{nv} control grid",
+                weights.len()
+            )));
+        }
+        let mut control = Vec::with_capacity(nu);
+        for u in 0..nu {
+            let mut row = Vec::with_capacity(nv);
+            for v in 0..nv {
+                let weight = weights[u][v];
+                if !weight.is_finite() || weight <= 0.0 {
+                    return Err(invalid(format!(
+                        "{what}: invalid weight {weight} at ({u}, {v})"
+                    )));
+                }
+                let point = self.point(grid_refs[u][v])?;
+                row.push([point.x * weight, point.y * weight, point.z * weight, weight]);
+            }
+            control.push(row);
+        }
+        Ok(BSplineSurface {
+            u_degree,
+            v_degree,
+            u_knots,
+            v_knots,
             control,
         })
     }
@@ -1869,7 +2341,8 @@ impl Reader {
     /// coedge senses (a subdivided edge contributes its whole chain,
     /// reversed segment-by-segment when the orientation flips) and the
     /// traversal start point of each use (for loop area estimation).
-    fn oriented_edge(&mut self, id: u32) -> Result<OrientedUses, StepReadError> {
+    /// `(EDGE_CURVE reference, orientation)` of an `ORIENTED_EDGE`.
+    fn oriented_edge_ref(&self, id: u32) -> Result<(u32, bool), StepReadError> {
         let (_, args) = self.args_for(id, &["ORIENTED_EDGE"])?;
         let what = format!("ORIENTED_EDGE #{id}");
         let orientation = last_bool(&args, &what)?;
@@ -1889,6 +2362,11 @@ impl Reader {
         let Some(edge_ref) = edge_ref else {
             return Err(invalid(format!("{what}: no EDGE_CURVE reference")));
         };
+        Ok((edge_ref, orientation))
+    }
+
+    fn oriented_edge(&mut self, id: u32) -> Result<OrientedUses, StepReadError> {
+        let (edge_ref, orientation) = self.oriented_edge_ref(id)?;
         let info = self.edge(edge_ref)?;
         // Orientation relates the traversal to the edge direction
         // (edge_start -> edge_end == Plumb v0 -> v1), which is exactly
@@ -2116,6 +2594,645 @@ impl Reader {
         faces
     }
 
+    /// Prepare a B-spline surface face for faceted import: parse its
+    /// surface, require a single parameter-rectangle outer boundary,
+    /// choose structured grid lines, and re-chain every boundary edge
+    /// into segments between consecutive grid lines (inserted into the
+    /// edge cache). This must run before any loop of the shell is built
+    /// so neighbouring faces expand the refined chains. Returns `false`
+    /// when the face surface is not a B-spline surface. A non-rectangular
+    /// or otherwise unrechainable boundary is `Unsupported` naming the
+    /// surface entity.
+    fn prepare_bspline_face(&mut self, face_id: u32) -> Result<bool, StepReadError> {
+        #[derive(Clone, Debug)]
+        struct Desc {
+            edge_curve_id: u32,
+            v0: VertexId,
+            v1: VertexId,
+            p0: Vec3,
+            p1: Vec3,
+            curve_ref: u32,
+        }
+        #[derive(Clone, Copy, Debug)]
+        struct Plan {
+            desc_index: usize,
+            side: RectSide,
+            ascending: bool,
+            start_param: f64,
+            end_param: f64,
+        }
+
+        let (_, args) = self.args_for(face_id, &["ADVANCED_FACE"])?;
+        let what = format!("ADVANCED_FACE #{face_id}");
+        if args.len() < 4 {
+            return Err(invalid(format!("{what}: expected 4 arguments")));
+        }
+        let bound_refs = refs_of(arg_at(&args, 1, &what)?, &what)?;
+        let surface_ref = ref_arg(&args, 2, &what)?;
+        if !self.is_bspline_surface_id(surface_ref) {
+            return Ok(false);
+        }
+        if self.bspline_preps.contains_key(&face_id) {
+            return Ok(true);
+        }
+        let label = self.bspline_surface_label(surface_ref);
+        let surface = self.parse_bspline_surface(surface_ref)?;
+        if bound_refs.len() != 1 {
+            return Err(unsupported(label));
+        }
+        let bound_ref = bound_refs[0];
+        let bound_name = self.type_name(bound_ref)?;
+        if bound_name != "FACE_BOUND" && bound_name != "FACE_OUTER_BOUND" {
+            return Err(unsupported(label));
+        }
+        let (_, bound_args) = self.args_for(bound_ref, &["FACE_BOUND", "FACE_OUTER_BOUND"])?;
+        let loop_ref = ref_arg(&bound_args, 1, &format!("{bound_name} #{bound_ref}"))?;
+        if self.type_name(loop_ref)? != "EDGE_LOOP" {
+            return Err(unsupported(label));
+        }
+        let (_, loop_args) = self.args_for(loop_ref, &["EDGE_LOOP"])?;
+        let oriented_refs = refs_of(
+            arg_at(&loop_args, 1, &format!("EDGE_LOOP #{loop_ref}"))?,
+            &format!("EDGE_LOOP #{loop_ref}"),
+        )?;
+        if oriented_refs.is_empty() {
+            return Err(unsupported(label));
+        }
+        let mut descs: Vec<Desc> = Vec::new();
+        for oriented_ref in oriented_refs {
+            let (edge_curve_id, _orientation) = self.oriented_edge_ref(oriented_ref)?;
+            if descs.iter().any(|desc| desc.edge_curve_id == edge_curve_id) {
+                continue;
+            }
+            let (_, edge_args) = self.args_for(edge_curve_id, &["EDGE_CURVE"])?;
+            let edge_what = format!("EDGE_CURVE #{edge_curve_id}");
+            let start_ref = ref_arg(&edge_args, 1, &edge_what)?;
+            let end_ref = ref_arg(&edge_args, 2, &edge_what)?;
+            let curve_ref = ref_arg(&edge_args, 3, &edge_what)?;
+            let v0 = self.vertex(start_ref)?;
+            let v1 = self.vertex(end_ref)?;
+            descs.push(Desc {
+                edge_curve_id,
+                v0,
+                v1,
+                p0: self.welded[v0.index()],
+                p1: self.welded[v1.index()],
+                curve_ref,
+            });
+        }
+        if descs.is_empty() {
+            return Err(unsupported(label));
+        }
+        // Invert every distinct boundary endpoint onto the surface.
+        let mut endpoints: Vec<(VertexId, f64, f64)> = Vec::new();
+        for desc in &descs {
+            for vertex in [desc.v0, desc.v1] {
+                if endpoints.iter().any(|(existing, _, _)| *existing == vertex) {
+                    continue;
+                }
+                let (u, v, dist) = surface.invert(self.welded[vertex.index()]);
+                if !dist.is_finite() || dist > self.tol.len {
+                    return Err(unsupported(label));
+                }
+                endpoints.push((vertex, u, v));
+            }
+        }
+        let uv_of = |vertex: VertexId| {
+            endpoints
+                .iter()
+                .find(|(existing, _, _)| *existing == vertex)
+                .map(|(_, u, v)| (*u, *v))
+        };
+        let u0 = endpoints
+            .iter()
+            .map(|(_, u, _)| *u)
+            .fold(f64::INFINITY, f64::min);
+        let u1 = endpoints
+            .iter()
+            .map(|(_, u, _)| *u)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let v0 = endpoints
+            .iter()
+            .map(|(_, _, v)| *v)
+            .fold(f64::INFINITY, f64::min);
+        let v1 = endpoints
+            .iter()
+            .map(|(_, _, v)| *v)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if !(u1 > u0 && v1 > v0) {
+            return Err(unsupported(label));
+        }
+        // Parameter tolerance for "on the rectangle side": the length
+        // tolerance converted through the local parameter scale.
+        let param_eps = |axis_u: bool| -> f64 {
+            let span = if axis_u { u1 - u0 } else { v1 - v0 };
+            let frac = 0.001; // numeric-const: finite-difference fraction of span
+            let (lo, hi, mid_fixed) = if axis_u {
+                let mid = 0.5 * (v0 + v1);
+                (
+                    (0.5 * (u0 + u1) - frac * span).max(u0),
+                    (0.5 * (u0 + u1) + frac * span).min(u1),
+                    mid,
+                )
+            } else {
+                let mid = 0.5 * (u0 + u1);
+                (
+                    (0.5 * (v0 + v1) - frac * span).max(v0),
+                    (0.5 * (v0 + v1) + frac * span).min(v1),
+                    mid,
+                )
+            };
+            if hi <= lo {
+                return span * 1e-6; // numeric-const: fallback parameter tolerance fraction of span
+            }
+            let pa = if axis_u {
+                surface.eval(lo, mid_fixed)
+            } else {
+                surface.eval(mid_fixed, lo)
+            };
+            let pb = if axis_u {
+                surface.eval(hi, mid_fixed)
+            } else {
+                surface.eval(mid_fixed, hi)
+            };
+            let scale = (pb - pa).length() / (hi - lo);
+            if scale > 0.0 {
+                (self.tol.len / scale).max(span * 1e-9) // numeric-const: parameter round-off floor, fraction of span
+            } else {
+                span * 1e-6 // numeric-const: fallback parameter tolerance fraction of span
+            }
+        };
+        let eps_u = param_eps(true);
+        let eps_v = param_eps(false);
+        // All four corners present, and every endpoint on the rectangle.
+        for (cu, cv) in [(u0, v0), (u0, v1), (u1, v0), (u1, v1)] {
+            let present = endpoints
+                .iter()
+                .any(|(_, u, v)| (u - cu).abs() <= eps_u && (v - cv).abs() <= eps_v);
+            if !present {
+                return Err(unsupported(label));
+            }
+        }
+        for (_, u, v) in &endpoints {
+            let on_side = (u - u0).abs() <= eps_u
+                || (u - u1).abs() <= eps_u
+                || (v - v0).abs() <= eps_v
+                || (v - v1).abs() <= eps_v;
+            if !on_side {
+                return Err(unsupported(label));
+            }
+        }
+        // Every boundary edge must run along one rectangle side.
+        let mut plans: Vec<Plan> = Vec::with_capacity(descs.len());
+        for (desc_index, desc) in descs.iter().enumerate() {
+            let Some((ua, va)) = uv_of(desc.v0) else {
+                return Err(unsupported(label));
+            };
+            let Some((ub, vb)) = uv_of(desc.v1) else {
+                return Err(unsupported(label));
+            };
+            let (side, start_param, end_param) =
+                if (va - v0).abs() <= eps_v && (vb - v0).abs() <= eps_v {
+                    (RectSide::Bottom, ua, ub)
+                } else if (va - v1).abs() <= eps_v && (vb - v1).abs() <= eps_v {
+                    (RectSide::Top, ua, ub)
+                } else if (ua - u0).abs() <= eps_u && (ub - u0).abs() <= eps_u {
+                    (RectSide::Left, va, vb)
+                } else if (ua - u1).abs() <= eps_u && (ub - u1).abs() <= eps_u {
+                    (RectSide::Right, va, vb)
+                } else {
+                    return Err(unsupported(label));
+                };
+            let eps_axis = if matches!(side, RectSide::Bottom | RectSide::Top) {
+                eps_u
+            } else {
+                eps_v
+            };
+            if (end_param - start_param).abs() <= eps_axis {
+                return Err(unsupported(label));
+            }
+            plans.push(Plan {
+                desc_index,
+                side,
+                ascending: end_param > start_param,
+                start_param,
+                end_param,
+            });
+        }
+        // Mandatory grid lines: rectangle bounds plus every boundary
+        // endpoint parameter along its side.
+        let mut u_lines: Vec<f64> = vec![u0, u1];
+        let mut v_lines: Vec<f64> = vec![v0, v1];
+        for plan in &plans {
+            match plan.side {
+                RectSide::Bottom | RectSide::Top => {
+                    u_lines.push(plan.start_param);
+                    u_lines.push(plan.end_param);
+                }
+                RectSide::Left | RectSide::Right => {
+                    v_lines.push(plan.start_param);
+                    v_lines.push(plan.end_param);
+                }
+            }
+        }
+        let (u_lines, v_lines) =
+            bspline_grid_lines(&surface, &u_lines, &v_lines, self.tol.len / 4.0);
+        let mut segments: HashMap<EdgeId, BoundarySegmentInfo> = HashMap::new();
+        for plan in &plans {
+            let desc = descs[plan.desc_index].clone();
+            let (lines, eps_axis): (&[f64], f64) = match plan.side {
+                RectSide::Bottom | RectSide::Top => (&u_lines, eps_u),
+                RectSide::Left | RectSide::Right => (&v_lines, eps_v),
+            };
+            let lo_param = plan.start_param.min(plan.end_param);
+            let hi_param = plan.start_param.max(plan.end_param);
+            let mut params: Vec<f64> = lines
+                .iter()
+                .copied()
+                .filter(|param| *param >= lo_param - eps_axis && *param <= hi_param + eps_axis)
+                .collect();
+            if params
+                .first()
+                .is_none_or(|first| (first - lo_param).abs() > eps_axis)
+            {
+                return Err(unsupported(label.clone()));
+            }
+            if params
+                .last()
+                .is_none_or(|last| (last - hi_param).abs() > eps_axis)
+            {
+                return Err(unsupported(label.clone()));
+            }
+            params.dedup();
+            let side_point = |param: f64| match plan.side {
+                RectSide::Bottom => surface.eval(param, v0),
+                RectSide::Top => surface.eval(param, v1),
+                RectSide::Left => surface.eval(u0, param),
+                RectSide::Right => surface.eval(u1, param),
+            };
+            let mut ascending_points: Vec<Vec3> =
+                params.iter().map(|param| side_point(*param)).collect();
+            // Endpoints are the original vertices exactly.
+            ascending_points[0] = if plan.ascending { desc.p0 } else { desc.p1 };
+            let last_index = ascending_points.len() - 1;
+            ascending_points[last_index] = if plan.ascending { desc.p1 } else { desc.p0 };
+            #[derive(Clone, Copy, PartialEq)]
+            enum Kind {
+                Line,
+                BSpline,
+                Circle,
+            }
+            let master_ref = self.master_curve_ref(desc.curve_ref, 0)?;
+            let master_name = self.type_name(master_ref)?;
+            let kind = match master_name.as_str() {
+                "LINE" => Kind::Line,
+                "B_SPLINE_CURVE"
+                | "B_SPLINE_CURVE_WITH_KNOTS"
+                | "RATIONAL_B_SPLINE_CURVE"
+                | "RATIONAL_B_SPLINE_CURVE_WITH_KNOTS" => Kind::BSpline,
+                "CIRCLE" | "ELLIPSE" => Kind::Circle,
+                _ => return Err(unsupported(label.clone())),
+            };
+            match kind {
+                Kind::Line => {
+                    for point in &ascending_points {
+                        if point_segment_distance(*point, desc.p0, desc.p1) > self.tol.len {
+                            return Err(unsupported(label.clone()));
+                        }
+                    }
+                }
+                Kind::BSpline => match self.sampled_curve(master_ref)? {
+                    Some(SampledCurve::BSpline(curve)) => {
+                        for point in &ascending_points[1..ascending_points.len() - 1] {
+                            let on_curve = curve.eval(curve.param_of(*point));
+                            if on_curve.distance(*point) > self.tol.len {
+                                return Err(unsupported(label.clone()));
+                            }
+                        }
+                    }
+                    _ => return Err(unsupported(label.clone())),
+                },
+                Kind::Circle => {
+                    if params.len() != 2 {
+                        return Err(unsupported(label.clone()));
+                    }
+                }
+            }
+            let mut edge_points = ascending_points.clone();
+            if !plan.ascending {
+                edge_points.reverse();
+            }
+            // A chain already cached for this edge (an earlier prep, or a
+            // loop already built from it) can only be reused if it is
+            // unused and its points match the refined points exactly;
+            // replacing a used chain would orphan its coedges.
+            if let Some(existing) = self.edges.get(&desc.edge_curve_id).cloned() {
+                let used_by_loop = existing
+                    .chain
+                    .iter()
+                    .any(|edge| self.builder.brep().coedges.iter().any(|c| c.edge == *edge));
+                if used_by_loop || existing.points != edge_points {
+                    return Err(unsupported(label.clone()));
+                }
+                for (position, seg_edge) in existing.chain.iter().enumerate() {
+                    let interval = if plan.ascending {
+                        position
+                    } else {
+                        existing.chain.len() - 1 - position
+                    };
+                    let Some(index) = lines
+                        .iter()
+                        .position(|param| (param - params[interval]).abs() <= eps_axis)
+                    else {
+                        return Err(unsupported(label.clone()));
+                    };
+                    segments.insert(
+                        *seg_edge,
+                        BoundarySegmentInfo {
+                            side: plan.side,
+                            index,
+                            ascending: plan.ascending,
+                        },
+                    );
+                }
+                continue;
+            }
+            match kind {
+                Kind::Circle => {
+                    let info = self.edge(desc.edge_curve_id)?;
+                    let Some(index) = lines
+                        .iter()
+                        .position(|param| (param - params[0]).abs() <= eps_axis)
+                    else {
+                        return Err(unsupported(label.clone()));
+                    };
+                    for seg_edge in info.chain {
+                        segments.insert(
+                            seg_edge,
+                            BoundarySegmentInfo {
+                                side: plan.side,
+                                index,
+                                ascending: plan.ascending,
+                            },
+                        );
+                    }
+                }
+                Kind::Line | Kind::BSpline => {
+                    let mut ordered_params = params.clone();
+                    let mut ordered_points = ascending_points.clone();
+                    if !plan.ascending {
+                        ordered_params.reverse();
+                        ordered_points.reverse();
+                    }
+                    let count = ordered_points.len();
+                    let mut vertices: Vec<VertexId> = Vec::with_capacity(count);
+                    for (position, point) in ordered_points.iter().enumerate() {
+                        let vertex = if position == 0 {
+                            desc.v0
+                        } else if position + 1 == count {
+                            desc.v1
+                        } else {
+                            self.vertex_at(*point)
+                        };
+                        vertices.push(vertex);
+                    }
+                    let mut chain = Vec::new();
+                    let mut chain_points = vec![ordered_points[0]];
+                    for position in 0..count - 1 {
+                        let (va, vb) = (vertices[position], vertices[position + 1]);
+                        let (pa, pb) = (ordered_points[position], ordered_points[position + 1]);
+                        let delta = pb - pa;
+                        let len = delta.length();
+                        if va == vb || len == 0.0 {
+                            return Err(unsupported(label.clone()));
+                        }
+                        let curve_id = self.builder.add_curve(CurveGeom::Line(Line {
+                            origin: pa,
+                            direction: delta / len,
+                        }));
+                        let seg_edge =
+                            self.builder
+                                .add_edge(curve_id, va, vb, 0.0, len, self.tol.len);
+                        chain.push(seg_edge);
+                        chain_points.push(pb);
+                        let lo = ordered_params[position].min(ordered_params[position + 1]);
+                        let Some(index) = lines
+                            .iter()
+                            .position(|param| (param - lo).abs() <= eps_axis)
+                        else {
+                            return Err(unsupported(label.clone()));
+                        };
+                        segments.insert(
+                            seg_edge,
+                            BoundarySegmentInfo {
+                                side: plan.side,
+                                index,
+                                ascending: plan.ascending,
+                            },
+                        );
+                    }
+                    self.edges.insert(
+                        desc.edge_curve_id,
+                        EdgeInfo {
+                            chain,
+                            points: chain_points,
+                        },
+                    );
+                }
+            }
+        }
+        self.bspline_preps.insert(
+            face_id,
+            BsplineFacePrep {
+                surface,
+                surface_label: label,
+                u_lines,
+                v_lines,
+                segments,
+            },
+        );
+        Ok(true)
+    }
+
+    /// Build the planar facet faces for a prepared B-spline surface
+    /// face. The original boundary loop is never added: boundary cells
+    /// reuse the refined boundary segment edges from the prep, interior
+    /// grid edges are shared by the two adjacent cells, and each cell
+    /// loop runs counter-clockwise about the outward normal (the
+    /// parametric order when `same_sense`, reversed otherwise). The
+    /// listed bound orientation is cross-checked against `same_sense`
+    /// in parameter space.
+    fn bspline_grid_faces(
+        &mut self,
+        face_id: u32,
+        prep: &BsplineFacePrep,
+        same_sense: bool,
+        bound_refs: &[u32],
+    ) -> Result<Vec<FaceId>, StepReadError> {
+        let what = format!("ADVANCED_FACE #{face_id}");
+        if bound_refs.len() != 1 {
+            return Err(unsupported(prep.surface_label.clone()));
+        }
+        let bound_ref = bound_refs[0];
+        let (_, bound_args) = self.args_for(bound_ref, &["FACE_BOUND", "FACE_OUTER_BOUND"])?;
+        let bound_what = format!("FACE_BOUND #{bound_ref}");
+        let loop_ref = ref_arg(&bound_args, 1, &bound_what)?;
+        let orientation = last_bool(&bound_args, &bound_what)?;
+        // Resolving the listed loop expands the refined boundary chains
+        // (and caches their traversal points) without building a loop.
+        let _uses = self.edge_loop_uses(loop_ref)?;
+        let points = self.loop_points.get(&loop_ref).cloned().unwrap_or_default();
+        if points.len() < 3 {
+            return Err(invalid(format!(
+                "{what}: degenerate B-spline boundary loop"
+            )));
+        }
+        let mut uv_points: Vec<(f64, f64)> = Vec::with_capacity(points.len());
+        for point in &points {
+            let (u, v, _) = prep.surface.invert(*point);
+            uv_points.push((u, v));
+        }
+        let mut area2 = 0.0_f64;
+        for index in 0..uv_points.len() {
+            let (u_a, v_a) = uv_points[index];
+            let (u_b, v_b) = uv_points[(index + 1) % uv_points.len()];
+            area2 += u_a * v_b - u_b * v_a;
+        }
+        let expected_sign = if orientation == same_sense { 1.0 } else { -1.0 };
+        if area2.signum() != expected_sign {
+            return Err(invalid(format!(
+                "{what}: B-spline bound orientation is inconsistent with the face same_sense"
+            )));
+        }
+
+        let nu = prep.u_lines.len().saturating_sub(1);
+        let nv = prep.v_lines.len().saturating_sub(1);
+        if nu == 0 || nv == 0 {
+            return Err(invalid(format!("{what}: empty B-spline grid")));
+        }
+        // Grid vertices, welded (boundary points coincide with the
+        // refined boundary chain vertices).
+        let mut grid: Vec<Vec<VertexId>> = Vec::with_capacity(nv + 1);
+        for j in 0..=nv {
+            let mut row = Vec::with_capacity(nu + 1);
+            for i in 0..=nu {
+                let point = prep.surface.eval(prep.u_lines[i], prep.v_lines[j]);
+                row.push(self.vertex_at(point));
+            }
+            grid.push(row);
+        }
+        let boundary_edge = |side: RectSide, index: usize| {
+            prep.segments.iter().find_map(|(edge, info)| {
+                (info.side == side && info.index == index).then_some(*edge)
+            })
+        };
+        let mut horiz_edges: HashMap<(usize, usize), EdgeId> = HashMap::new();
+        let mut vert_edges: HashMap<(usize, usize), EdgeId> = HashMap::new();
+        let mut faces = Vec::with_capacity(nu * nv);
+        for j in 0..nv {
+            for i in 0..nu {
+                let corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
+                let order: [usize; 4] = if same_sense {
+                    [0, 1, 2, 3]
+                } else {
+                    [0, 3, 2, 1]
+                };
+                let ordered: Vec<(usize, usize)> =
+                    order.iter().map(|&corner| corners[corner]).collect();
+                let mut uses: Vec<(EdgeId, bool)> = Vec::with_capacity(4);
+                for position in 0..4 {
+                    let (ia, ja) = ordered[position];
+                    let (ib, jb) = ordered[(position + 1) % 4];
+                    let va = grid[ja][ia];
+                    let edge_id = if ia == ib {
+                        let jmin = ja.min(jb);
+                        if ia == 0 {
+                            boundary_edge(RectSide::Left, jmin)
+                        } else if ia == nu {
+                            boundary_edge(RectSide::Right, jmin)
+                        } else if let Some(existing) = vert_edges.get(&(ia, jmin)) {
+                            Some(*existing)
+                        } else {
+                            let (v_lo, v_hi) = (grid[jmin][ia], grid[jmin + 1][ia]);
+                            let (pa, pb) = (self.welded[v_lo.index()], self.welded[v_hi.index()]);
+                            let delta = pb - pa;
+                            let len = delta.length();
+                            if len == 0.0 || v_lo == v_hi {
+                                return Err(invalid(format!("{what}: degenerate grid edge")));
+                            }
+                            let curve_id = self.builder.add_curve(CurveGeom::Line(Line {
+                                origin: pa,
+                                direction: delta / len,
+                            }));
+                            let fresh =
+                                self.builder
+                                    .add_edge(curve_id, v_lo, v_hi, 0.0, len, self.tol.len);
+                            vert_edges.insert((ia, jmin), fresh);
+                            Some(fresh)
+                        }
+                    } else {
+                        let imin = ia.min(ib);
+                        if ja == 0 {
+                            boundary_edge(RectSide::Bottom, imin)
+                        } else if ja == nv {
+                            boundary_edge(RectSide::Top, imin)
+                        } else if let Some(existing) = horiz_edges.get(&(ja, imin)) {
+                            Some(*existing)
+                        } else {
+                            let (v_lo, v_hi) = (grid[ja][imin], grid[ja][imin + 1]);
+                            let (pa, pb) = (self.welded[v_lo.index()], self.welded[v_hi.index()]);
+                            let delta = pb - pa;
+                            let len = delta.length();
+                            if len == 0.0 || v_lo == v_hi {
+                                return Err(invalid(format!("{what}: degenerate grid edge")));
+                            }
+                            let curve_id = self.builder.add_curve(CurveGeom::Line(Line {
+                                origin: pa,
+                                direction: delta / len,
+                            }));
+                            let fresh =
+                                self.builder
+                                    .add_edge(curve_id, v_lo, v_hi, 0.0, len, self.tol.len);
+                            horiz_edges.insert((ja, imin), fresh);
+                            Some(fresh)
+                        }
+                    };
+                    let Some(edge_id) = edge_id else {
+                        return Err(invalid(format!(
+                            "{what}: missing boundary segment for a grid cell"
+                        )));
+                    };
+                    let intrinsic_v0 = self.builder.brep().edges[edge_id.index()].v0;
+                    // A boundary segment's recorded direction must agree
+                    // with the cell traversal along its side.
+                    if let Some(info) = prep.segments.get(&edge_id) {
+                        let traversal_increasing = if ia == ib { jb > ja } else { ib > ia };
+                        if (va == intrinsic_v0) != (traversal_increasing == info.ascending) {
+                            return Err(invalid(format!(
+                                "{what}: boundary segment direction disagrees with the grid cell"
+                            )));
+                        }
+                    }
+                    uses.push((edge_id, va == intrinsic_v0));
+                }
+                let corner_point =
+                    |corner: (usize, usize)| self.welded[grid[corner.1][corner.0].index()];
+                let p0 = corner_point(ordered[0]);
+                let p1 = corner_point(ordered[1]);
+                let p3 = corner_point(ordered[3]);
+                let plane = Plane::new(p0, p1 - p0, p3 - p0)
+                    .ok_or_else(|| invalid(format!("{what}: degenerate planar facet cell")))?;
+                let surface_id = self.builder.add_surface(SurfaceGeom::Plane(plane));
+                let loop_id = self.builder.add_loop(&uses);
+                faces.push(
+                    self.builder
+                        .add_face(surface_id, true, &[loop_id], self.tol.len),
+                );
+            }
+        }
+        Ok(faces)
+    }
+
     /// The Plumb face(s) for STEP face `#id`: one face normally, eight
     /// octant faces for a whole-sphere face (sole `VERTEX_LOOP` bound on a
     /// spherical surface, as OCCT writes an untrimmed sphere).
@@ -2134,6 +3251,22 @@ impl Reader {
         }
         let surface_ref = ref_arg(&args, 2, &what)?;
         let same_sense = last_bool(&args, &what)?;
+        // B-spline surface faces become grids of planar facets (see
+        // `prepare_bspline_face`); the prep normally already ran in
+        // `shell_faces`, before any loop of the shell was built.
+        if self.bspline_preps.contains_key(&id) || self.is_bspline_surface_id(surface_ref) {
+            if !self.bspline_preps.contains_key(&id) {
+                self.prepare_bspline_face(id)?;
+            }
+            let prep = self
+                .bspline_preps
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| invalid(format!("{what}: B-spline face was not prepared")))?;
+            let face_ids = self.bspline_grid_faces(id, &prep, same_sense, &bound_refs)?;
+            self.faces.insert(id, face_ids.clone());
+            return Ok(face_ids);
+        }
         let surface_id = self.surface(surface_ref)?;
         let mut bounds = Vec::with_capacity(bound_refs.len());
         for bound_ref in bound_refs {
@@ -2224,6 +3357,12 @@ impl Reader {
                 if refs.is_empty() {
                     return Err(invalid(format!("CLOSED_SHELL #{id} has no faces")));
                 }
+                // Prepare B-spline surface faces first: their boundary
+                // edges are re-chained at grid resolution before any
+                // neighbouring face loop consumes them.
+                for face_ref in &refs {
+                    self.prepare_bspline_face(*face_ref)?;
+                }
                 let mut faces = Vec::with_capacity(refs.len());
                 for face_ref in refs {
                     faces.extend(self.face(face_ref)?);
@@ -2251,7 +3390,9 @@ fn polygon_area(points: &[Vec3]) -> f64 {
 /// plane, cylindrical, conical, spherical and toroidal surfaces, line
 /// and circle edges (bare, or wrapped in `SURFACE_CURVE`/`SEAM_CURVE`
 /// whose pcurves are ignored), B-spline and hyperbola master edges
-/// (subdivided into line chains; see the module docs), closed manifold
+/// (subdivided into line chains; see the module docs), parameter-
+/// rectangular B-spline surface faces (faceted into planar quad grids;
+/// see the module docs), closed manifold
 /// solids. A face whose
 /// sole bound is a `VERTEX_LOOP` must be a whole sphere and is expanded
 /// to eight octant faces; a `VERTEX_LOOP` beside an `EDGE_LOOP` bound is
@@ -2286,6 +3427,7 @@ pub fn read_step(input: &str, tol: Tol) -> Result<Brep, StepReadError> {
         loop_uses: HashMap::new(),
         loop_points: HashMap::new(),
         faces: HashMap::new(),
+        bspline_preps: HashMap::new(),
     };
 
     // Solids first; fall back to bare closed shells for files that omit
@@ -2764,6 +3906,415 @@ mod tests {
         assert!(
             (got - expected).length() < 1e-12,
             "rational eval {got:?} vs {expected:?}"
+        );
+    }
+
+    // -- Synthetic B-spline surface box -------------------------------------
+    //
+    // A 10x10x10 box whose top face (z = 10) is a degree-3x3 B-spline
+    // surface over the unit square (x = 10u, y = 10v). The other five
+    // faces are planes; every edge is a straight LINE edge between the
+    // eight corners. `lift` raises the single interior control point
+    // (1, 1); `top_triangle` replaces the top loop by a triangle cut
+    // across the rectangle (a non-rectangular boundary).
+
+    fn synth_num(value: f64) -> String {
+        if value.fract() == 0.0 {
+            format!("{value:.1}")
+        } else {
+            format!("{value}")
+        }
+    }
+
+    struct SynthStep {
+        entities: Vec<String>,
+        next: u32,
+    }
+
+    impl SynthStep {
+        fn new() -> Self {
+            Self {
+                entities: Vec::new(),
+                next: 0,
+            }
+        }
+
+        fn add(&mut self, body: String) -> u32 {
+            self.next += 1;
+            let id = self.next;
+            self.entities.push(format!("#{id} = {body};"));
+            id
+        }
+
+        fn point(&mut self, x: f64, y: f64, z: f64) -> u32 {
+            self.add(format!(
+                "CARTESIAN_POINT('',({},{},{}))",
+                synth_num(x),
+                synth_num(y),
+                synth_num(z)
+            ))
+        }
+
+        fn direction(&mut self, x: f64, y: f64, z: f64) -> u32 {
+            self.add(format!(
+                "DIRECTION('',({},{},{}))",
+                synth_num(x),
+                synth_num(y),
+                synth_num(z)
+            ))
+        }
+
+        fn vertex(&mut self, corner: [f64; 3]) -> u32 {
+            let point = self.point(corner[0], corner[1], corner[2]);
+            self.add(format!("VERTEX_POINT('',#{point})"))
+        }
+
+        fn plane_surface(&mut self, origin: [f64; 3], axis: [f64; 3], reference: [f64; 3]) -> u32 {
+            let location = self.point(origin[0], origin[1], origin[2]);
+            let axis_ref = self.direction(axis[0], axis[1], axis[2]);
+            let ref_ref = self.direction(reference[0], reference[1], reference[2]);
+            let placement = self.add(format!(
+                "AXIS2_PLACEMENT_3D('',#{location},#{axis_ref},#{ref_ref})"
+            ));
+            self.add(format!("PLANE('',#{placement})"))
+        }
+
+        fn line_edge(&mut self, start: [f64; 3], end: [f64; 3], v_start: u32, v_end: u32) -> u32 {
+            let origin = self.point(start[0], start[1], start[2]);
+            let delta = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+            let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+            let dir_ref = self.direction(delta[0] / len, delta[1] / len, delta[2] / len);
+            let vector_ref = self.add(format!("VECTOR('',#{dir_ref},1.0)"));
+            let line = self.add(format!("LINE('',#{origin},#{vector_ref})"));
+            self.add(format!("EDGE_CURVE('',#{v_start},#{v_end},#{line},.T.)"))
+        }
+
+        fn face(&mut self, uses: &[(u32, bool)], surface: u32) -> u32 {
+            let mut oriented = Vec::with_capacity(uses.len());
+            for &(edge, sense) in uses {
+                let flag = if sense { ".T." } else { ".F." };
+                oriented.push(self.add(format!("ORIENTED_EDGE('',*,*,#{edge},{flag})")));
+            }
+            let loop_refs: Vec<String> = oriented.iter().map(|id| format!("#{id}")).collect();
+            let loop_id = self.add(format!("EDGE_LOOP('',({}))", loop_refs.join(",")));
+            let bound = self.add(format!("FACE_OUTER_BOUND('',#{loop_id},.T.)"));
+            self.add(format!("ADVANCED_FACE('',(#{bound}),#{surface},.T.)"))
+        }
+    }
+
+    fn bspline_box_surface(lift: f64) -> BSplineSurface {
+        let control: Vec<Vec<[f64; 4]>> = (0..4)
+            .map(|i| {
+                (0..4)
+                    .map(|j| {
+                        let z = 10.0 + if i == 1 && j == 1 { lift } else { 0.0 };
+                        [i as f64 * 10.0 / 3.0, j as f64 * 10.0 / 3.0, z, 1.0]
+                    })
+                    .collect()
+            })
+            .collect();
+        BSplineSurface {
+            u_degree: 3,
+            v_degree: 3,
+            u_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            control,
+        }
+    }
+
+    fn bspline_box_step(lift: f64, top_triangle: bool, rational_complex: bool) -> String {
+        let corners: [[f64; 3]; 8] = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0, 0.0, 10.0],
+            [10.0, 10.0, 10.0],
+            [0.0, 10.0, 10.0],
+        ];
+        let mut synth = SynthStep::new();
+        let vertices: Vec<u32> = corners.iter().map(|corner| synth.vertex(*corner)).collect();
+        let edge = |synth: &mut SynthStep, a: usize, b: usize| {
+            synth.line_edge(corners[a], corners[b], vertices[a], vertices[b])
+        };
+        let bottom_front = edge(&mut synth, 0, 1);
+        let bottom_right = edge(&mut synth, 1, 2);
+        let bottom_back = edge(&mut synth, 2, 3);
+        let bottom_left = edge(&mut synth, 3, 0);
+        let top_front = edge(&mut synth, 4, 5);
+        let top_right = edge(&mut synth, 5, 6);
+        let top_back = edge(&mut synth, 6, 7);
+        let top_left = edge(&mut synth, 7, 4);
+        let vert0 = edge(&mut synth, 0, 4);
+        let vert1 = edge(&mut synth, 1, 5);
+        let vert2 = edge(&mut synth, 2, 6);
+        let vert3 = edge(&mut synth, 3, 7);
+        let diagonal = edge(&mut synth, 6, 4);
+
+        let bottom_surface = synth.plane_surface(corners[0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let front_surface = synth.plane_surface(corners[0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        let back_surface = synth.plane_surface(corners[3], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        let left_surface = synth.plane_surface(corners[0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let right_surface = synth.plane_surface(corners[1], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+
+        // Top control grid, outer list along u (x), inner along v (y).
+        let mut grid_rows: Vec<String> = Vec::new();
+        for i in 0..4 {
+            let mut row_refs = Vec::new();
+            for j in 0..4 {
+                let z = 10.0 + if i == 1 && j == 1 { lift } else { 0.0 };
+                let point = synth.point(i as f64 * 10.0 / 3.0, j as f64 * 10.0 / 3.0, z);
+                row_refs.push(format!("#{point}"));
+            }
+            grid_rows.push(format!("({})", row_refs.join(",")));
+        }
+        let grid = grid_rows.join(",");
+        let top_surface = if rational_complex {
+            let weights = ["(1.0,1.0,1.0,1.0)"; 4].join(",");
+            synth.add(format!(
+                "(BOUNDED_SURFACE() B_SPLINE_SURFACE(3,3,({grid}),.UNSPECIFIED.,.F.,.F.,.F.) \
+                 B_SPLINE_SURFACE_WITH_KNOTS((4,4),(4,4),(0.0,1.0),(0.0,1.0),.UNSPECIFIED.) \
+                 GEOMETRIC_REPRESENTATION_ITEM() \
+                 RATIONAL_B_SPLINE_SURFACE(({weights})) SURFACE())"
+            ))
+        } else {
+            synth.add(format!(
+                "B_SPLINE_SURFACE_WITH_KNOTS('',3,3,({grid}),.UNSPECIFIED.,.F.,.F.,.F.,\
+                 (4,4),(4,4),(0.0,1.0),(0.0,1.0),.UNSPECIFIED.)"
+            ))
+        };
+
+        let top_uses: Vec<(u32, bool)> = if top_triangle {
+            vec![(top_front, true), (top_right, true), (diagonal, true)]
+        } else {
+            vec![
+                (top_front, true),
+                (top_right, true),
+                (top_back, true),
+                (top_left, true),
+            ]
+        };
+        // Top face first in the shell: the prep must refine its boundary
+        // edges before the side faces consume them.
+        let top_face = synth.face(&top_uses, top_surface);
+        let bottom_face = synth.face(
+            &[
+                (bottom_left, false),
+                (bottom_back, false),
+                (bottom_right, false),
+                (bottom_front, false),
+            ],
+            bottom_surface,
+        );
+        let front_face = synth.face(
+            &[
+                (bottom_front, true),
+                (vert1, true),
+                (top_front, false),
+                (vert0, false),
+            ],
+            front_surface,
+        );
+        let back_face = synth.face(
+            &[
+                (bottom_back, true),
+                (vert3, true),
+                (top_back, false),
+                (vert2, false),
+            ],
+            back_surface,
+        );
+        let left_face = synth.face(
+            &[
+                (bottom_left, true),
+                (vert0, true),
+                (top_left, false),
+                (vert3, false),
+            ],
+            left_surface,
+        );
+        let right_face = synth.face(
+            &[
+                (bottom_right, true),
+                (vert2, true),
+                (top_right, false),
+                (vert1, false),
+            ],
+            right_surface,
+        );
+        let face_refs: Vec<String> = [
+            top_face,
+            bottom_face,
+            front_face,
+            back_face,
+            left_face,
+            right_face,
+        ]
+        .iter()
+        .map(|id| format!("#{id}"))
+        .collect();
+        let shell = synth.add(format!("CLOSED_SHELL('',({}))", face_refs.join(",")));
+        let _ = synth.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+        format!(
+            "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n{}\nENDSEC;\nEND-ISO-10303-21;\n",
+            synth.entities.join("\n")
+        )
+    }
+
+    #[test]
+    fn bspline_surface_eval_matches_tensor_bezier() {
+        // Bicubic Bezier patch over control points (i, j, i*j).
+        let surface = BSplineSurface {
+            u_degree: 3,
+            v_degree: 3,
+            u_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            control: (0..4)
+                .map(|i| {
+                    (0..4)
+                        .map(|j| [i as f64, j as f64, (i * j) as f64, 1.0])
+                        .collect()
+                })
+                .collect(),
+        };
+        let bernstein3 = |t: f64, i: usize| -> f64 {
+            // (1-t)^3, 3t(1-t)^2, 3t^2(1-t), t^3 by index.
+            [
+                (1.0 - t).powi(3),
+                3.0 * t * (1.0 - t).powi(2),
+                3.0 * t.powi(2) * (1.0 - t),
+                t.powi(3),
+            ][i]
+        };
+        let (u, v) = (0.25_f64, 0.5_f64);
+        let mut expected = Vec3::ZERO;
+        for i in 0..4 {
+            for j in 0..4 {
+                expected += Vec3::new(i as f64, j as f64, (i * j) as f64)
+                    * (bernstein3(u, i) * bernstein3(v, j));
+            }
+        }
+        let got = surface.eval(u, v);
+        assert!(
+            (got - expected).length() < 1e-12,
+            "surface eval {got:?} vs {expected:?}"
+        );
+        assert!((surface.eval(0.0, 0.0) - Vec3::new(0.0, 0.0, 0.0)).length() < 1e-12);
+        assert!((surface.eval(1.0, 1.0) - Vec3::new(3.0, 3.0, 9.0)).length() < 1e-12);
+        // Inversion recovers the parameters of an evaluated point.
+        let (ru, rv, dist) = surface.invert(surface.eval(0.37, 0.62));
+        assert!(
+            (ru - 0.37).abs() < 1e-6 && (rv - 0.62).abs() < 1e-6 && dist < 1e-9,
+            "invert -> ({ru}, {rv}, {dist})"
+        );
+
+        // Rational quadratic patch, centre weight 2: at (0.5, 0.5) the
+        // homogeneous weights are the tensor Bernstein weights times w.
+        let weights = [[1.0, 1.0, 1.0], [1.0, 2.0, 1.0], [1.0, 1.0, 1.0]];
+        let rational = BSplineSurface {
+            u_degree: 2,
+            v_degree: 2,
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            control: (0..3)
+                .map(|i| {
+                    (0..3)
+                        .map(|j| {
+                            let p = Vec3::new(i as f64 * 2.0, j as f64 * 2.0, 0.0);
+                            let w = weights[i][j];
+                            [p.x * w, p.y * w, p.z * w, w]
+                        })
+                        .collect()
+                })
+                .collect(),
+        };
+        // Bernstein(0.5) = (0.25, 0.5, 0.25); centre weight doubles its
+        // tensor term, pulling the point toward the centre control point
+        // weight share 0.25*... computed directly:
+        let quad = [0.25_f64, 0.5, 0.25];
+        let mut numerator = Vec3::ZERO;
+        let mut denominator = 0.0_f64;
+        for i in 0..3 {
+            for j in 0..3 {
+                let w = quad[i] * quad[j] * weights[i][j];
+                numerator += Vec3::new(i as f64 * 2.0, j as f64 * 2.0, 0.0) * w;
+                denominator += w;
+            }
+        }
+        let expected = numerator / denominator;
+        let got = rational.eval(0.5, 0.5);
+        assert!(
+            (got - expected).length() < 1e-12,
+            "rational surface eval {got:?} vs {expected:?}"
+        );
+    }
+
+    #[test]
+    fn planar_bspline_top_box_imports_with_exact_volume() {
+        // Rational complex-entity form, all weights 1, control points
+        // coplanar: deviation is zero, so the top is a single facet and
+        // the volume is the exact box volume.
+        let text = bspline_box_step(0.0, false, true);
+        let imported = read_step(&text, Tol::STANDARD).unwrap();
+        let validation = validate(&imported).unwrap();
+        let expected = 1000.0_f64;
+        assert!(
+            (validation.mass.volume - expected).abs() / expected < 1e-9,
+            "volume {} vs {expected}",
+            validation.mass.volume
+        );
+        assert_eq!(imported.faces.len(), 6, "planar top must be one facet");
+        assert_eq!(imported.shells.len(), 1);
+    }
+
+    #[test]
+    fn curved_bspline_top_box_imports_with_faceted_volume() {
+        let lift = 0.1_f64;
+        let text = bspline_box_step(lift, false, false);
+        let imported = read_step(&text, Tol::STANDARD).unwrap();
+        let validation = validate(&imported).unwrap();
+        // Fine-grid reference: midpoint integration of the exact
+        // surface's height over the 10x10 footprint.
+        let surface = bspline_box_surface(lift);
+        let divisions = 200_usize;
+        let mut height_sum = 0.0_f64;
+        for iu in 0..divisions {
+            for iv in 0..divisions {
+                let u = (iu as f64 + 0.5) / divisions as f64;
+                let v = (iv as f64 + 0.5) / divisions as f64;
+                height_sum += surface.eval(u, v).z;
+            }
+        }
+        let reference = height_sum * 100.0 / (divisions * divisions) as f64;
+        let rel = (validation.mass.volume - reference).abs() / reference;
+        assert!(
+            rel < 1e-3,
+            "faceted volume {} vs fine-grid reference {reference} (rel {rel:e}); faces={}",
+            validation.mass.volume,
+            imported.faces.len()
+        );
+        assert!(
+            imported.faces.len() > 6,
+            "curved top must be subdivided, faces={}",
+            imported.faces.len()
+        );
+        eprintln!(
+            "curved bspline top: faces={} volume={} reference={reference}",
+            imported.faces.len(),
+            validation.mass.volume
+        );
+    }
+
+    #[test]
+    fn non_rectangular_bspline_boundary_is_unsupported() {
+        // Triangular top boundary (diagonal cut): not a parameter
+        // rectangle, so the import reports the surface entity.
+        let text = bspline_box_step(0.0, true, false);
+        let err = read_step(&text, Tol::STANDARD).unwrap_err();
+        assert!(
+            matches!(&err, StepReadError::Unsupported { entity } if entity.contains("B_SPLINE_SURFACE_WITH_KNOTS")),
+            "expected Unsupported B_SPLINE_SURFACE_WITH_KNOTS, got {err:?}"
         );
     }
 
