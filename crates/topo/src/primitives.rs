@@ -957,3 +957,146 @@ mod cone_tests {
         assert!(cone_brep(1.0, 1.0, -1.0).is_err());
     }
 }
+
+#[cfg(test)]
+mod mesh_volume_accuracy_tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    fn rel_err(mesh: &Mesh, exact: f64) -> f64 {
+        (mesh.signed_volume() - exact).abs() / exact
+    }
+
+    fn mesh_at(brep: &Brep, len: f64) -> Mesh {
+        // numeric-const: sweep tolerances, exempt in tests like existing ones
+        let tol = plumb_math::Tol::new(len, plumb_math::TOL_ANG);
+        crate::tessellate::tessellate(brep, tol).unwrap()
+    }
+
+    #[test]
+    fn mesh_signed_volume_matches_analytic_within_one_percent() {
+        // Phase 9 audit (release probe, r=2 sphere / R=3,r=1 torus etc.):
+        // every non-sphere primitive below is watertight, validates, and
+        // lands far inside the 1% gate at both tolerances; the worst
+        // observed is the torus at 1e-3 (rel. err 0.17%). The sphere is
+        // the known pole exception, asserted separately below.
+        let rotation = plumb_math::Quat::from_axis_angle(Vec3::new(0.3, -0.7, 0.64), 1.1);
+        let transform = plumb_math::Transform::from_parts(rotation, Vec3::new(5.0, -2.0, 7.0), 1.0);
+        let cone_narrow = PI * 4.0 / 3.0 * (2.5 * 2.5 + 2.5 * 0.7 + 0.7 * 0.7);
+        let mut cases: Vec<(String, Brep, f64)> = vec![
+            (
+                "box".to_string(),
+                box_brep(Vec3::new(10.0, 20.0, 30.0)).unwrap(),
+                6000.0,
+            ),
+            (
+                "cylinder".to_string(),
+                cylinder_brep(2.0, 5.0).unwrap(),
+                PI * 4.0 * 5.0,
+            ),
+            (
+                "cone-wide".to_string(),
+                cone_brep(1.0, 2.0, 3.0).unwrap(),
+                PI * 7.0,
+            ),
+            (
+                "cone-narrow".to_string(),
+                cone_brep(2.5, 0.7, 4.0).unwrap(),
+                cone_narrow,
+            ),
+            (
+                "torus".to_string(),
+                torus_brep(3.0, 1.0).unwrap(),
+                2.0 * PI * PI * 3.0,
+            ),
+        ];
+        let rotated: Vec<(String, Brep, f64)> = cases
+            .iter()
+            .map(|(name, brep, exact)| {
+                (
+                    format!("rotated-{name}"),
+                    brep.clone().transformed(transform),
+                    *exact,
+                )
+            })
+            .collect();
+        cases.extend(rotated);
+
+        for (name, brep, exact) in &cases {
+            for len in [1e-3_f64, 1e-4] {
+                let mesh = mesh_at(brep, len);
+                assert!(
+                    mesh.is_watertight(),
+                    "{name} tol={len:e}: {} vertices, {} triangles",
+                    mesh.vertex_count(),
+                    mesh.triangle_count()
+                );
+                assert!(
+                    mesh.validate().is_ok(),
+                    "{name} tol={len:e}: {:?}",
+                    mesh.validate()
+                );
+                assert!(
+                    rel_err(&mesh, *exact) < 1e-2,
+                    "{name} tol={len:e}: signed volume {} vs {exact} ({} triangles)",
+                    mesh.signed_volume(),
+                    mesh.triangle_count()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sphere_mesh_signed_volume_misses_one_percent_at_the_poles() {
+        // Known pole defect (see `primitive_tessellation_sweep`): asserted
+        // as current truth, not aspiration. Measured in the Phase 9 probe
+        // (release): sphere r=2 at 1e-3 has 694,554 triangles, signed
+        // volume 21.331 vs exact 33.510 (rel. err 36.3%), not watertight,
+        // `validate` rejects degenerate triangle 5; at 1e-4 it has
+        // 8,008,496 triangles, signed 16.197 vs 33.510 (rel. err 51.7% --
+        // refining makes it worse), also not watertight. The 1e-4 case is
+        // not re-run here (~40 s); the sweep above already tessellates it.
+        let sphere = sphere_brep(2.0).unwrap();
+        let exact = 4.0 / 3.0 * PI * 8.0;
+        let mesh = mesh_at(&sphere, 1e-3);
+        assert!(
+            !mesh.is_watertight(),
+            "sphere tol=1e-3 unexpectedly watertight ({} triangles); update the pole comment above",
+            mesh.triangle_count()
+        );
+        assert!(
+            mesh.validate().is_err(),
+            "sphere tol=1e-3 unexpectedly validates"
+        );
+        assert!(
+            rel_err(&mesh, exact) > 1e-2,
+            "sphere tol=1e-3: signed volume {} vs {exact} unexpectedly within 1%",
+            mesh.signed_volume()
+        );
+
+        // Rotated sphere r=3 (same transform as the sweep): probe at 1e-3
+        // gave 1,062,786 triangles, signed 107.537 vs exact 113.097
+        // (rel. err 4.9%), not watertight, degenerate triangle 0. For an
+        // open mesh the tetrahedral sum is origin-dependent, so this
+        // number is for this transform; the 1%-gate failure is the point.
+        let rotation = plumb_math::Quat::from_axis_angle(Vec3::new(0.3, -0.7, 0.64), 1.1);
+        let transform = plumb_math::Transform::from_parts(rotation, Vec3::new(5.0, -2.0, 7.0), 1.0);
+        let rotated_sphere = sphere_brep(3.0).unwrap().transformed(transform);
+        let exact = 4.0 / 3.0 * PI * 27.0;
+        let mesh = mesh_at(&rotated_sphere, 1e-3);
+        assert!(
+            !mesh.is_watertight(),
+            "rotated sphere tol=1e-3 unexpectedly watertight ({} triangles)",
+            mesh.triangle_count()
+        );
+        assert!(
+            mesh.validate().is_err(),
+            "rotated sphere tol=1e-3 unexpectedly validates"
+        );
+        assert!(
+            rel_err(&mesh, exact) > 1e-2,
+            "rotated sphere tol=1e-3: signed volume {} vs {exact} unexpectedly within 1%",
+            mesh.signed_volume()
+        );
+    }
+}
