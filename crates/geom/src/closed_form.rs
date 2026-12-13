@@ -476,14 +476,21 @@ pub fn plane_cone(plane: &Plane, cone: &Cone) -> IntersectionSet {
         // Generatrix lines through the apex in the plane: unit directions
         // d(θ) = cos θ·u + sin θ·v with d·axis = cos h.
         let amp = (ua * ua + va * va).sqrt();
-        if amp < cos_h {
+        // Tangent band: `amp == cos_h` in exact arithmetic, but libm
+        // last-bit differences across platforms put a tangent plane's
+        // beta at ~1e-8 rather than 0. A relative band well above
+        // rounding noise (and far below any genuine two-generatrix
+        // angle in modelled geometry) classifies it as tangent.
+        const TANGENT_REL_TOL: f64 = 1e-12; // numeric-const: relative tangency band for amp vs cos_h
+        if amp < cos_h * (1.0 - TANGENT_REL_TOL) {
             return IntersectionSet::Point(cone.apex);
         }
         let alpha = va.atan2(ua);
-        let beta = (cos_h / amp).clamp(-1.0, 1.0).acos();
+        let ratio = cos_h / amp;
+        let beta = ratio.clamp(-1.0, 1.0).acos();
         let direction = |theta: f64| u_axis * theta.cos() + v_axis * theta.sin();
         let one = direction(alpha + beta);
-        if beta == 0.0 {
+        if ratio >= 1.0 - TANGENT_REL_TOL {
             return match Line::new(cone.apex, one) {
                 Some(line) => IntersectionSet::Line(line),
                 None => IntersectionSet::Empty,
