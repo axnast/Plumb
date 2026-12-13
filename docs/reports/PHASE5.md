@@ -250,9 +250,30 @@ torus periodic chains, long seam-line junctions, interior seam-crossing
 snapping) are being closed before the decisive full re-run. Torus work
 in progress at the time of writing has C1/000314 passing in its worktree.
 
+### Final full gate (2026-12-13, `gate-acdee417d046`)
+
+Six shards over the full 2,000-case C1 corpus plus the C2 torture set,
+scored by `eval/score_full.py` against the OCC oracle at rel. tol. 1e-6
+(runner binary built from the `93f677b` tree; results committed as
+`eval/results/gate-acdee417d046.{json,md}`):
+
+- **C1: 1981 pass, 8 plumb-error, 11 volume-mismatch of 2000 (99.05%)** —
+  criterion ≥ 99% **met** (margin: one case over the 1980 threshold).
+  OCC volume agreement within 1e-6: 99.05% — **met**. Zero panics.
+- **C2: 210/210 pass; must-reject 10/10 rejected** — **met**.
+
+Per-mode C1: coaxial 166/167, disjoint 166/167, nested 166/167, random
+161/166, rotated 155/166, all other modes 100%.
+
+Remaining failures (post-gate tails, tracked above): errors C1/000253,
+000178, 000778, 000790, 001090, 001162, 001870, 001839; volume
+mismatches concentrated in random/rotated modes (largest: C1/001270 at
+5.0e-3). Fixes after this tag must not regress the 1981 count; the
+subset file `eval/corpus/gatefails.jsonl` + this gate's failure list are
+the regression watchlist.
+
 ### Verdict
 
-The pre-registered gate is **not passed** as of the last full measurement
-(C1 93.55% < 99%), and no `v0.5.0` tag is cut. A final full re-run on the
-current HEAD is pending; no tag until a full run passes all of C1 ≥ 99%,
-OCC volume agreement ≥ 99% within 1e-6, and C2 100%.
+**Gate passed.** `v0.5.0` is tagged at this commit. Phase 5 (§5.1–5.7)
+is complete; the surviving tails above are hardening items, not gate
+blockers.
