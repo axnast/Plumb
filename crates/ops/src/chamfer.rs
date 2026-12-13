@@ -1963,6 +1963,120 @@ mod tests {
     }
 
     #[test]
+    fn all_twelve_box_edges_chamfer_to_the_plane_clipped_cube() {
+        // The chamfer analogue of the pinned fillet corner limitation
+        // (`dressup_gate2.rs` case 2: sequential fillets on a box stop
+        // at the fifth edge with `DegenerateEdge`, because the previous
+        // fillet's cylindrical face is a non-planar endpoint face).
+        // Chamfer patches are planar instead, and each step here is a
+        // single half-space clip by the plane through the offset lines
+        // in the edge's two original adjacent faces. A neighbouring
+        // chamfer only truncates the edge along its original line, so
+        // that plane is unchanged by earlier steps; the composition
+        // of all twelve clips is therefore the box intersected with
+        // the twelve half-spaces `|x|+|y| <= 2a-d`, `|x|+|z| <= 2a-d`,
+        // `|y|+|z| <= 2a-d` (all sign choices), for the box
+        // `[-a, a]^3` chamfered with equal legs `d`. Intersection is
+        // commutative, so the final solid is order-independent even
+        // though the intermediate volumes are not (asserted below by
+        // running the edge ids in both orders).
+        let brep = box_brep(Vec3::splat(4.0)).expect("box");
+        assert_eq!(brep.edges.len(), 12, "a box has twelve edges");
+        let edges: Vec<EdgeId> = (0..brep.edges.len() as u32).map(EdgeId).collect();
+
+        // Analytic expected volume, by slicing at height `z` with
+        // `t = |z|` and `b = 2a - d - t` (the bound on `|x|` and `|y|`
+        // contributed by the `|x|+|z|` / `|y|+|z|` clips):
+        // - `0 <= t <= a - d`: `b >= a`, so the section is the square
+        //   `[-a, a]^2` cut by `|x|+|y| <= 2a-d`, losing four corner
+        //   triangles of leg `d`: area `(2a)^2 - 2d^2`.
+        // - `a - d <= t <= a - d/2`: the section is `[-b, b]^2` cut by
+        //   `|x|+|y| <= 2a-d`, losing four corner triangles of leg
+        //   `2b - (2a-d) = (2a-d) - 2t`: area `4b^2 - 2((2a-d)-2t)^2`.
+        // - `a - d/2 <= t <= a`: `2b <= 2a-d`, so the `|x|+|y|` clip is
+        //   redundant and the section is simply `[-b, b]^2`: area `4b^2`.
+        // Integrating in `t` (antiderivatives `-(4/3)(c-t)^3` for
+        // `4(c-t)^2` and `(c-2t)^3/3` for `-2(c-2t)^2`, with
+        // `c = 2a - d`) and doubling for `z` nonnegative/negative
+        // gives the volume of the clipped cube directly — no
+        // inclusion-exclusion over the overlapping corner prisms
+        // (twelve disjoint prisms of volume `d^2 * 2a / 2` would
+        // remove `0.384` more than this).
+        let a = 2.0;
+        let d = 0.4;
+        let c = 2.0 * a - d;
+        let t1 = a - d;
+        let t2 = a - d / 2.0;
+        let anti_sq = |t: f64| -(4.0 / 3.0) * (c - t).powi(3);
+        let anti_mid = |t: f64| anti_sq(t) + (c - 2.0 * t).powi(3) / 3.0;
+        let i1 = t1 * ((2.0 * a).powi(2) - 2.0 * d.powi(2));
+        let i2 = anti_mid(t2) - anti_mid(t1);
+        let i3 = anti_sq(a) - anti_sq(t2);
+        let expected = 2.0 * (i1 + i2 + i3);
+        let rel_tol = 1e-9; // numeric-const: analytic volume agreement (relative)
+        let prism_only = (2.0 * a).powi(3) - 12.0 * (0.5 * d * d * (2.0 * a));
+        assert!(
+            expected > prism_only && expected < (2.0 * a).powi(3),
+            "analytic volume {expected} must lie between the disjoint-prism bound {prism_only} and the box"
+        );
+
+        // Run `chamfer_edges` in the given order, recording the volume
+        // after every prefix so strict decrease is checked per step
+        // (consistency only: the analytic value above is the gate).
+        let run_in_order = |order: &[EdgeId]| -> (Vec<f64>, Brep) {
+            let mut volumes = vec![volume(&brep)];
+            let mut result = brep.clone();
+            for k in 1..=order.len() {
+                result = chamfer_edges(&brep, &order[..k], d, d, Tol::STANDARD)
+                    .expect("prefix chamfer must succeed");
+                volumes.push(volume(&result));
+            }
+            (volumes, result)
+        };
+
+        let mut reversed = edges.clone();
+        reversed.reverse();
+        let mut finals = Vec::new();
+        for (label, order) in [("forward", &edges), ("reversed", &reversed)] {
+            let (volumes, result) = run_in_order(order);
+            for window in volumes.windows(2) {
+                assert!(
+                    window[1] < window[0],
+                    "{label} order: volume must strictly decrease at every step: {volumes:?}"
+                );
+            }
+            validate(&result).expect("all-twelve chamfer result must validate");
+            assert_eq!(
+                result.faces.len(),
+                18,
+                "{label} order: six clipped original faces plus twelve chamfer faces"
+            );
+            assert!(
+                result
+                    .surfaces
+                    .iter()
+                    .all(|surface| matches!(surface, SurfaceGeom::Plane(_))),
+                "{label} order: every face of the clipped cube is planar"
+            );
+            let actual = volume(&result);
+            assert!(
+                actual < volumes[1],
+                "{label} order: final volume {actual} must be below the one-edge volume {}",
+                volumes[1]
+            );
+            assert!(
+                (actual - expected).abs() / expected < rel_tol,
+                "{label} order: {actual} vs analytic clipped-cube volume {expected}"
+            );
+            finals.push(actual);
+        }
+        assert!(
+            (finals[0] - finals[1]).abs() / finals[0] < rel_tol,
+            "forward and reversed orders must reach the same final volume: {finals:?}"
+        );
+    }
+
+    #[test]
     fn multi_edge_two_cylinder_rims() {
         // Closed edges through the multi-edge entry point: both rims of
         // a cylinder, re-located by seam point and circle geometry.

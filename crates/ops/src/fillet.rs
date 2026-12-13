@@ -40,7 +40,13 @@
 //! boundary edges incident to the edge endpoints, so no corner patch
 //! beyond that single trim is needed. Other faces are kept unchanged, so
 //! the removal prism must not reach any face beyond the adjacent and
-//! endpoint faces.
+//! endpoint faces. One sequential exception: when the edge was trimmed
+//! back along its line by a previous fillet sharing a corner, the
+//! previous fillet's cylindrical face may be the endpoint face at the
+//! trimmed vertex; it is then kept clipped to the perpendicular cap
+//! plane through that vertex and a flat cap piece closes the prism
+//! there (the multi-edge corner semantics documented on
+//! [`fillet_edges_variable`]).
 //!
 //! A second configuration is supported: a full circular rim edge between
 //! one planar cap and one cylindrical or conical face whose axis is
@@ -436,6 +442,23 @@ struct EndCap {
     plane_normal: Vec3,
     surface: SurfaceGeom,
     same_sense: bool,
+    /// True when no planar endpoint face determined the plane and the
+    /// perpendicular fallback through the vertex was used instead.
+    fallback: bool,
+}
+
+/// Direction from the edge interior toward the side of `cap_normal`'s
+/// plane that lies beyond the given end (`is_start` selects the start
+/// end, whose beyond side is opposite the edge direction `axis`).
+/// Used to keep the portions of faces that lie beyond an endpoint cap.
+fn beyond_cap_dir(cap_normal: Vec3, axis: Vec3, is_start: bool) -> Vec3 {
+    let aligned = cap_normal
+        * if cap_normal.dot(axis) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+    if is_start { -aligned } else { aligned }
 }
 
 /// Build the corner-removal prism for one convex edge, or the identical
@@ -729,6 +752,28 @@ fn clip_keep(polygon: &[Vec3], plane_point: Vec3, keep_dir: Vec3) -> Vec<Vec3> {
         if current_in {
             out.push(current);
         }
+    }
+    out
+}
+
+/// Drop consecutive duplicate points (within tolerance) of a ring and
+/// a closing repeat of the first point. Plane clips emit a clip
+/// intersection coincident with an on-plane outline vertex; those
+/// zero-length ring segments break stitching. A ring left with fewer
+/// than three points (e.g. a beyond-cap strip that is only the cap
+/// line itself) has no area and is dropped by the caller.
+fn dedupe_ring(points: &[Vec3], tol: Tol) -> Vec<Vec3> {
+    let mut out: Vec<Vec3> = Vec::with_capacity(points.len());
+    for &point in points {
+        if out
+            .last()
+            .is_none_or(|last: &Vec3| last.distance(point) > tol.len)
+        {
+            out.push(point);
+        }
+    }
+    if out.len() > 1 && out[0].distance(*out.last().expect("nonempty")) <= tol.len {
+        out.pop();
     }
     out
 }
@@ -1840,6 +1885,17 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
             let surface = *brep
                 .surface(face.surface)
                 .ok_or(FilletError::DanglingReference)?;
+            // A cylindrical endpoint face is the face of a previous
+            // fillet meeting this vertex (sequential multi-edge fillets
+            // trim this edge at the previous fillet's arc). It does not
+            // determine the cap plane: the perpendicular fallback through
+            // the (trimmed) vertex is used, the cylindrical piece is kept
+            // clipped to the beyond-cap side below, and a planar cap
+            // piece closes the prism at that plane. Other non-planar
+            // endpoint faces keep the degenerate rejection.
+            if matches!(surface, SurfaceGeom::Cylinder(_)) {
+                continue;
+            }
             let plane = surface.as_plane().ok_or(FilletError::DegenerateEdge)?;
             let plane_normal = plane.normal();
             if plane_normal.dot(axis).abs() <= tol.ang {
@@ -1852,6 +1908,7 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
                         plane_normal,
                         surface,
                         same_sense: face.same_sense,
+                        fallback: false,
                     });
                 }
                 Some(existing) => {
@@ -1871,11 +1928,29 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
                         .ok_or(FilletError::DegenerateEdge)?,
                 ),
                 same_sense: true,
+                fallback: true,
             }),
         }
     };
     let start_cap = collect_cap(&at_start, start, -axis)?;
     let end_cap = collect_cap(&at_end, end, axis)?;
+
+    // An end is an artificial cap when the previous-fillet cylinder face
+    // is the only endpoint face there (the fallback plane was used): the
+    // assembly then also keeps the adjacent faces' beyond-cap strips on
+    // the removed side of their tangent lines and adds a planar cap
+    // piece in the fallback plane, which is exactly the boundary the
+    // sequential prism produces at the trimmed vertex.
+    let has_cylinder_endpoint = |flags: &[bool]| {
+        brep.faces.iter().enumerate().any(|(index, face)| {
+            flags[index]
+                && index != first.index
+                && index != second.index
+                && matches!(brep.surface(face.surface), Some(SurfaceGeom::Cylinder(_)))
+        })
+    };
+    let start_artificial = start_cap.fallback && has_cylinder_endpoint(&at_start);
+    let end_artificial = end_cap.fallback && has_cylinder_endpoint(&at_end);
 
     // Tangent points where the fillet meets the endpoint planes: the
     // intersections of the two tangent lines with those planes (the
@@ -1956,7 +2031,7 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     // one segment count (the larger of the two needs) so the cylinder
     // face zips between equal-density chains at both ends, as in the
     // perpendicular slice.
-    let segments = conic_segment_count(
+    let mut segments = conic_segment_count(
         centre_start,
         axis,
         radial_first,
@@ -1976,6 +2051,22 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
         end_cap.plane_normal,
         tol,
     )?);
+    if start_artificial || end_artificial {
+        // At an artificial cap the closing segment from a tangent
+        // point to the trimmed vertex runs along the arc's tangent
+        // there. Stitch's T-junction pass (vertices within
+        // `10 * tol.len` of a segment are inserted into it) would
+        // then insert the arc's first sample points into that closing
+        // segment as well, making the first arc sub-segment shared by
+        // three faces. Coarsen the arc step so the first sample
+        // deviates from the tangent line by more than that window
+        // (`r(1-cos step) ~ r*step^2/2 >= 40 * tol.len` here, four
+        // times the junction window), at a small faceting cost.
+        let (_, sweep) = radial_frame(radial_first, radial_second)?;
+        let graze_step = (80.0 * tol.len / radius).sqrt(); // numeric-const: graze-clearance step factor (40x junction window)
+        let graze_cap = (sweep / graze_step).floor() as usize;
+        segments = segments.min(graze_cap.max(1));
+    }
     let chain_start = conic_points_with_segments(
         centre_start,
         axis,
@@ -2083,11 +2174,21 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     // one, merge their outlines into the union outline and emit a single
     // piece for the group, represented by its first face's surface.
     let endpoint_group = |flags: &[bool]| -> Result<(Vec<usize>, Option<Vec<Vec3>>), FilletError> {
+        // Only planar faces join the coplanar group; a cylindrical
+        // endpoint face (a previous fillet) is emitted separately as a
+        // beyond-cap clipped piece in the loop below.
         let indices: Vec<usize> = brep
             .faces
             .iter()
             .enumerate()
-            .filter(|(index, _)| flags[*index] && *index != first.index && *index != second.index)
+            .filter(|(index, face)| {
+                flags[*index]
+                    && *index != first.index
+                    && *index != second.index
+                    && brep
+                        .surface(face.surface)
+                        .is_some_and(|surface| surface.as_plane().is_some())
+            })
             .map(|(index, _)| index)
             .collect();
         if indices.len() <= 1 {
@@ -2169,13 +2270,72 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
             }
         };
         if index == first.index || index == second.index {
-            let (adjacent, tangent_point) = if index == first.index {
-                (first, t1_start)
+            let (adjacent, tangent_point, tangent_end) = if index == first.index {
+                (first, t1_start, t1_end)
             } else {
-                (second, t2_start)
+                (second, t2_start, t2_end)
             };
             let far = clip_keep(&adjacent.outline, tangent_point, adjacent.inward);
+            // With an artificial cap the tangent plane passes through
+            // on-plane outline vertices, and the clip then emits
+            // coincident intersection points; drop those duplicates.
+            let far = if start_artificial || end_artificial {
+                dedupe_ring(&far, tol)
+            } else {
+                far
+            };
             push_piece(&mut pieces, make_piece(far, Vec::new()));
+            // At an artificial cap the prism stops at the cap plane
+            // through the trimmed vertex, so the part of this face on
+            // the removed side of the tangent line but beyond the cap
+            // is still boundary: emit it as a separate strip piece
+            // (the two pieces partition the outline along the tangent
+            // line and share only that boundary).
+            for (artificial, tangent_at_end, vertex_at_end, is_start) in [
+                (start_artificial, tangent_point, start, true),
+                (end_artificial, tangent_end, end, false),
+            ] {
+                if !artificial {
+                    continue;
+                }
+                let cap = if is_start { &start_cap } else { &end_cap };
+                let removed_side = clip_keep(&adjacent.outline, tangent_at_end, -adjacent.inward);
+                let strip = clip_keep(
+                    &removed_side,
+                    vertex_at_end,
+                    beyond_cap_dir(cap.plane_normal, axis, is_start),
+                );
+                let strip = dedupe_ring(&strip, tol);
+                // A strip that is only the cap line (the face ends at
+                // the cap plane) has no area and must not become a piece.
+                if strip.len() >= 3 && newell_normal(&strip).length() > tol.len * tol.len {
+                    push_piece(&mut pieces, make_piece(strip, Vec::new()));
+                }
+            }
+        } else if at_start[index] && at_end[index] {
+            return Err(FilletError::DegenerateEdge);
+        } else if (at_start[index] || at_end[index]) && surface.as_plane().is_none() {
+            // Cylindrical endpoint face from a previous fillet: keep the
+            // portion beyond this end's cap plane (the whole face when
+            // the cap is the artificial fallback through the trimmed
+            // vertex, as its outline already lies on that side).
+            if face.loops.len() != 1 {
+                return Err(FilletError::DegenerateEdge);
+            }
+            let is_start = at_start[index];
+            let (cap, vertex_point) = if is_start {
+                (&start_cap, start)
+            } else {
+                (&end_cap, end)
+            };
+            let outline = loop_outline(brep, face.loops[0], tol)?;
+            let clipped = clip_keep(
+                &outline,
+                vertex_point,
+                beyond_cap_dir(cap.plane_normal, axis, is_start),
+            );
+            let clipped = dedupe_ring(&clipped, tol);
+            push_piece(&mut pieces, make_piece(clipped, Vec::new()));
         } else if at_start[index] || at_end[index] {
             if at_start[index] && at_end[index] {
                 return Err(FilletError::DegenerateEdge);
@@ -2211,6 +2371,37 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
         } else {
             let outline = loop_outline(brep, face.loops[0], tol)?;
             push_piece(&mut pieces, make_piece(outline, holes));
+        }
+    }
+
+    // Planar cap pieces at artificial caps: the region in the fallback
+    // plane bounded by the trim arc and the two segments from its ends
+    // to the trimmed vertex. This is the boundary the sequential prism
+    // produces at that plane (there is no endpoint face there to fill
+    // it, unlike the planar-cap case above). No input surface is
+    // reused, so stitch creates the plane from the outward normal.
+    for (artificial, chain, vertex_point, is_start) in [
+        (start_artificial, &chain_start, start, true),
+        (end_artificial, &chain_end, end, false),
+    ] {
+        if !artificial {
+            continue;
+        }
+        let outward = if is_start {
+            if reflex { -axis } else { axis }
+        } else if reflex {
+            axis
+        } else {
+            -axis
+        };
+        let mut verts: Vec<Vec3> = chain.clone();
+        verts.push(vertex_point);
+        if newell_normal(&verts).dot(outward) < 0.0 {
+            verts.reverse();
+        }
+        match Polygon::new(verts, outward) {
+            Some(polygon) => pieces.push(polygon),
+            None => return Err(FilletError::DegenerateEdge),
         }
     }
 
@@ -2263,6 +2454,224 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     let result = stitch(pieces, tol, &[brep, &tool]).map_err(map_boolean)?;
     validate(&result).map_err(FilletError::InvalidResult)?;
     Ok(result)
+}
+
+/// A target edge of a sequential multi-edge fillet, captured from the
+/// input B-rep before any step runs (edge ids do not survive a step).
+struct FilletTarget {
+    /// Endpoint positions in the input B-rep (`v0` then `v1`).
+    endpoints: (Vec3, Vec3),
+    /// True for a closed edge (`v0 == v1`); its endpoints coincide, so
+    /// relocation additionally matches the curve identity below.
+    closed: bool,
+    /// The input curve geometry, when a circular rim must be matched.
+    circle: Option<Circle>,
+}
+
+/// Locate `target` in the current (intermediate) B-rep.
+///
+/// Matching is by endpoint positions, in either order, within
+/// `10 * tol.len`. A previous fillet at a shared corner trims the
+/// target edge back along its own line, so when no exact endpoint
+/// match exists a straight candidate whose endpoints lie on the
+/// original segment (within the same window, measured to the segment
+/// line) is accepted instead — the longest such remaining segment.
+/// A closed (rim) edge has coincident endpoints, so it is matched by
+/// its shared vertex position together with, for a circular curve,
+/// centre and radius within the same window. Returns `None` when no
+/// candidate matches.
+fn locate_fillet_target(brep: &Brep, target: &FilletTarget, tol: Tol) -> Option<EdgeId> {
+    let window = tol.len * 10.0; // numeric-const: endpoint relocation window (10x model tolerance)
+    let (a, b) = target.endpoints;
+    if target.closed {
+        let mut best: Option<(f64, EdgeId)> = None;
+        for (index, edge) in brep.edges.iter().enumerate() {
+            if edge.v0 != edge.v1 {
+                continue;
+            }
+            let point = brep.vertex(edge.v0)?.point;
+            let mut score = point.distance(a);
+            if score > window {
+                continue;
+            }
+            if let Some(circle) = target.circle {
+                match brep.curve(edge.curve) {
+                    Some(CurveGeom::Circle(candidate)) => {
+                        let centre = candidate.center.distance(circle.center);
+                        let radius = (candidate.radius - circle.radius).abs();
+                        if centre > window || radius > window {
+                            continue;
+                        }
+                        score += centre + radius;
+                    }
+                    _ => continue,
+                }
+            }
+            if best.is_none_or(|(best_score, _)| score < best_score) {
+                best = Some((score, EdgeId(index as u32)));
+            }
+        }
+        return best.map(|(_, edge)| edge);
+    }
+
+    // Exact endpoint match, either order (also the path by which an
+    // unsupported curve reaches `fillet_edge` and its own error).
+    let mut best: Option<(f64, EdgeId)> = None;
+    for (index, edge) in brep.edges.iter().enumerate() {
+        if edge.v0 == edge.v1 {
+            continue;
+        }
+        let p = brep.vertex(edge.v0)?.point;
+        let q = brep.vertex(edge.v1)?.point;
+        let forward_ok = p.distance(a) <= window && q.distance(b) <= window;
+        let backward_ok = p.distance(b) <= window && q.distance(a) <= window;
+        if forward_ok || backward_ok {
+            let score = (p.distance(a) + q.distance(b)).min(p.distance(b) + q.distance(a));
+            if best.is_none_or(|(best_score, _)| score < best_score) {
+                best = Some((score, EdgeId(index as u32)));
+            }
+        }
+    }
+    if let Some((_, edge)) = best {
+        return Some(edge);
+    }
+
+    // Trimmed match: a straight subsegment of the original edge, as a
+    // previous fillet at a shared corner leaves behind.
+    let length = a.distance(b);
+    if !(length > window) {
+        return None;
+    }
+    let axis = (b - a).normalized()?;
+    // (span, perpendicular error, edge): longest segment, then closest.
+    let mut best: Option<(f64, f64, EdgeId)> = None;
+    for (index, edge) in brep.edges.iter().enumerate() {
+        if edge.v0 == edge.v1 || !matches!(brep.curve(edge.curve), Some(CurveGeom::Line(_))) {
+            continue;
+        }
+        let p = brep.vertex(edge.v0)?.point;
+        let q = brep.vertex(edge.v1)?.point;
+        let sp = (p - a).dot(axis);
+        let sq = (q - a).dot(axis);
+        if sp < -window || sp > length + window || sq < -window || sq > length + window {
+            continue;
+        }
+        let perp_p = (p - (a + axis * sp)).length();
+        let perp_q = (q - (a + axis * sq)).length();
+        if perp_p > window || perp_q > window {
+            continue;
+        }
+        let span = (sq - sp).abs();
+        if !(span > tol.len) {
+            continue;
+        }
+        // Longest remaining segment wins; perpendicular error breaks ties.
+        let perp = perp_p + perp_q;
+        let better = match best {
+            None => true,
+            Some((best_span, best_perp, _)) => {
+                span > best_span || (span == best_span && perp < best_perp)
+            }
+        };
+        if better {
+            best = Some((span, perp, EdgeId(index as u32)));
+        }
+    }
+    best.map(|(_, _, edge)| edge)
+}
+
+/// Fillet several edges of `brep`, one after another, all at `radius`.
+///
+/// `edges` are ids in the *input* `brep`. Each step applies
+/// [`fillet_edge`] to the current intermediate B-rep, so ids from the
+/// input are stale after the first step: before starting, every
+/// target edge's endpoint positions are captured from the input
+/// geometry, and before each step the target is re-located in the
+/// current B-rep by those endpoints (either order, within
+/// `10 * tol.len`). Where a previous fillet at a shared corner has
+/// trimmed the target edge back along its own line, the remaining
+/// collinear segment is located instead (see
+/// `fillet_edges_variable` for the exact corner semantics). An empty
+/// slice returns a clone of the input.
+///
+/// # Errors
+///
+/// [`FilletError::DanglingReference`] when an input id (or its
+/// vertex/curve) does not resolve in the input B-rep.
+/// [`FilletError::DegenerateEdge`] when a target cannot be located in
+/// the current intermediate B-rep — for example when the same edge is
+/// listed twice (the first fillet consumes it), or when a previous
+/// fillet step moved its endpoints off the original segment. Any
+/// other error is the underlying [`fillet_edge`] error for that step,
+/// propagated unchanged; on error no (partial) result is returned.
+pub fn fillet_edges(
+    brep: &Brep,
+    edges: &[EdgeId],
+    radius: f64,
+    tol: Tol,
+) -> Result<Brep, FilletError> {
+    let targets: Vec<(EdgeId, f64)> = edges.iter().map(|&edge| (edge, radius)).collect();
+    fillet_edges_variable(brep, &targets, tol)
+}
+
+/// Fillet several edges of `brep`, one after another, each at its own
+/// radius. This is the variable-radius form backing [`fillet_edges`];
+/// see its docs for id capture, relocation and error rules.
+///
+/// Corner semantics, honestly: this is strictly sequential
+/// application of [`fillet_edge`] — there is no shared corner patch
+/// beyond what consecutive endpoint caps produce. When two filleted
+/// edges share a corner, the second fillet runs on the edge trimmed
+/// back along its line by the first, and where the first fillet's
+/// cylindrical face meets the trimmed vertex the second fillet's cap
+/// is the plane through that vertex perpendicular to the edge: the
+/// result keeps a flat cap face in that plane and the adjacent faces
+/// retain their strips beyond it, rather than intersecting the two
+/// fillet cylinders along a corner curve. Corners whose geometry
+/// does not fit that form (an endpoint moved off the original edge
+/// line by a previous step — as a rim fillet does to an incident
+/// straight edge — a non-cylindrical non-planar endpoint face, or a
+/// disconnected beyond-cap strip) fail with the documented errors
+/// instead of producing a patch.
+pub fn fillet_edges_variable(
+    brep: &Brep,
+    edges_with_radii: &[(EdgeId, f64)],
+    tol: Tol,
+) -> Result<Brep, FilletError> {
+    if edges_with_radii.is_empty() {
+        return Ok(brep.clone());
+    }
+    // Capture every target from the input before any step runs.
+    let mut targets: Vec<FilletTarget> = Vec::with_capacity(edges_with_radii.len());
+    for &(edge_id, _) in edges_with_radii {
+        let edge = brep.edge(edge_id).ok_or(FilletError::DanglingReference)?;
+        let start = brep
+            .vertex(edge.v0)
+            .ok_or(FilletError::DanglingReference)?
+            .point;
+        let end = brep
+            .vertex(edge.v1)
+            .ok_or(FilletError::DanglingReference)?
+            .point;
+        let circle = match brep.curve(edge.curve) {
+            Some(CurveGeom::Circle(circle)) => Some(*circle),
+            Some(_) => None,
+            None => return Err(FilletError::DanglingReference),
+        };
+        targets.push(FilletTarget {
+            endpoints: (start, end),
+            closed: edge.v0 == edge.v1,
+            circle,
+        });
+    }
+
+    let mut current = brep.clone();
+    for (target, &(_, radius)) in targets.iter().zip(edges_with_radii.iter()) {
+        let located =
+            locate_fillet_target(&current, target, tol).ok_or(FilletError::DegenerateEdge)?;
+        current = fillet_edge(&current, located, radius, tol)?;
+    }
+    Ok(current)
 }
 
 #[cfg(test)]
@@ -3344,5 +3753,181 @@ mod tests {
             fillet_edge(&brep, rim, 0.2, Tol::STANDARD),
             Err(FilletError::NonPlanarFace { .. })
         ));
+    }
+
+    /// The remaining segment of the original edge `a`--`b` in `brep`:
+    /// the longest straight edge whose endpoints lie on the segment
+    /// (a previous fillet at a shared corner trims the original edge
+    /// back along its own line). Test-side relocation reference for
+    /// the sequential single-edge fillets.
+    fn find_remaining_edge(brep: &Brep, a: Vec3, b: Vec3) -> EdgeId {
+        let axis = (b - a).normalized().expect("nondegenerate");
+        let length = a.distance(b);
+        let mut best: Option<(f64, EdgeId)> = None;
+        for (index, edge) in brep.edges.iter().enumerate() {
+            if edge.v0 == edge.v1 || !matches!(brep.curves[edge.curve.index()], CurveGeom::Line(_))
+            {
+                continue;
+            }
+            let p = brep.vertices[edge.v0.index()].point;
+            let q = brep.vertices[edge.v1.index()].point;
+            let sp = (p - a).dot(axis);
+            let sq = (q - a).dot(axis);
+            if sp < -1e-9 || sp > length + 1e-9 || sq < -1e-9 || sq > length + 1e-9 {
+                continue;
+            }
+            if (p - (a + axis * sp)).length() > 1e-9 || (q - (a + axis * sq)).length() > 1e-9 {
+                continue;
+            }
+            let span = (sq - sp).abs();
+            if best.is_none_or(|(best_span, _)| span > best_span) {
+                best = Some((span, EdgeId(index as u32)));
+            }
+        }
+        best.map(|(_, edge)| edge)
+            .unwrap_or_else(|| panic!("remaining edge {a:?}->{b:?} not found"))
+    }
+
+    #[test]
+    fn fillet_edges_empty_returns_clone() {
+        let brep = box_brep(Vec3::splat(2.0)).expect("box");
+        let result = fillet_edges(&brep, &[], 0.5, Tol::STANDARD).expect("empty fillet");
+        validate(&result).expect("clone must validate");
+        assert!((volume(&result) - 8.0).abs() < 1e-9);
+        let variable = fillet_edges_variable(&brep, &[], Tol::STANDARD).expect("empty variable");
+        assert!((volume(&variable) - 8.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fillet_edges_top_loop_sequential() {
+        let brep = box_brep(Vec3::splat(2.0)).expect("box");
+        let corners = [
+            Vec3::new(-1.0, 1.0, 1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(1.0, -1.0, 1.0),
+            Vec3::new(-1.0, -1.0, 1.0),
+        ];
+        let edges: Vec<EdgeId> = corners
+            .iter()
+            .zip(corners.iter().cycle().skip(1))
+            .map(|(&a, &b)| find_edge_between(&brep, a, b))
+            .collect();
+        let radius = 0.5;
+        let result = fillet_edges(&brep, &edges, radius, Tol::STANDARD).expect("top loop fillet");
+        validate(&result).expect("result must validate");
+        let mass = plumb_topo::mass_properties(&result).expect("mass");
+        assert!(mass.volume.is_finite());
+
+        // Sequential single-edge reference computed in-test: relocate
+        // each remaining segment by geometry and fillet it directly.
+        // Volume must decrease strictly at every step.
+        let mut reference = brep.clone();
+        let mut previous = volume(&reference);
+        for window in corners
+            .windows(2)
+            .chain(std::iter::once([corners[3], corners[0]].as_slice()))
+        {
+            let (a, b) = (window[0], window[1]);
+            let edge = find_remaining_edge(&reference, a, b);
+            reference = fillet_edge(&reference, edge, radius, Tol::STANDARD).expect("reference");
+            validate(&reference).expect("reference must validate");
+            let current = volume(&reference);
+            assert!(current < previous, "step must remove material");
+            previous = current;
+        }
+        let actual = volume(&result);
+        assert!(
+            (actual - previous).abs() / previous < 1e-9,
+            "multi-edge {actual} vs sequential reference {previous}"
+        );
+        // Analytic bound for the endpoint-cap semantics: the four
+        // prisms run along trimmed lengths 2, 1.5, 1.5, 1 (each corner
+        // fillet trims the next edge by its tangent distance 0.5) with
+        // the usual square-minus-quarter-disk cross-section, and the
+        // prisms only touch at cap planes, so the removals add.
+        let removed_area = radius * radius - std::f64::consts::PI * radius * radius / 4.0;
+        let expected = 8.0 - removed_area * (2.0 + 1.5 + 1.5 + 1.0);
+        // 1e-4 rather than 1e-6: at artificial caps the trim arc is
+        // sampled coarser (see the graze clearance in `fillet_edge`),
+        // so the faceted volume deviates from the analytic prism sum
+        // by a few parts in 1e6.
+        assert!(
+            (actual - expected).abs() / expected < 1e-4,
+            "{actual} vs analytic {expected}"
+        );
+        // And in particular above the box minus four full-length
+        // single-fillet losses (the corner overlaps are retained).
+        assert!(actual > 8.0 - 4.0 * removed_area * 2.0);
+        assert!(actual < 8.0);
+    }
+
+    #[test]
+    fn fillet_edges_variable_opposite_edges() {
+        let brep = box_brep(Vec3::splat(2.0)).expect("box");
+        let front = find_edge_between(&brep, Vec3::new(-1.0, 1.0, 1.0), Vec3::new(1.0, 1.0, 1.0));
+        let back = find_edge_between(&brep, Vec3::new(-1.0, -1.0, 1.0), Vec3::new(1.0, -1.0, 1.0));
+        let result = fillet_edges_variable(&brep, &[(front, 0.3), (back, 0.6)], Tol::STANDARD)
+            .expect("variable fillet");
+        validate(&result).expect("result must validate");
+        let removed = |r: f64| (r * r - std::f64::consts::PI * r * r / 4.0) * 2.0;
+        let expected = 8.0 - removed(0.3) - removed(0.6);
+        let actual = volume(&result);
+        assert!(
+            (actual - expected).abs() / expected < 1e-6,
+            "{actual} vs {expected}"
+        );
+        assert!(
+            actual < 8.0 - removed(0.3),
+            "second (larger) fillet must remove more"
+        );
+    }
+
+    #[test]
+    fn fillet_edges_duplicate_and_dangling_are_rejected() {
+        let brep = box_brep(Vec3::splat(2.0)).expect("box");
+        let edge = find_edge_between(&brep, Vec3::new(-1.0, 1.0, 1.0), Vec3::new(1.0, 1.0, 1.0));
+        // The first fillet consumes the edge; the second lookup in the
+        // intermediate B-rep finds no such edge: DegenerateEdge, as
+        // documented on `fillet_edges`.
+        assert!(matches!(
+            fillet_edges(&brep, &[edge, edge], 0.4, Tol::STANDARD),
+            Err(FilletError::DegenerateEdge)
+        ));
+        assert!(matches!(
+            fillet_edges_variable(&brep, &[(edge, 0.4), (edge, 0.4)], Tol::STANDARD),
+            Err(FilletError::DegenerateEdge)
+        ));
+        assert!(matches!(
+            fillet_edges(&brep, &[EdgeId(9999)], 0.4, Tol::STANDARD),
+            Err(FilletError::DanglingReference)
+        ));
+    }
+
+    #[test]
+    fn fillet_edges_two_cylinder_rims() {
+        // Closed rim edges have coincident endpoints, so relocation
+        // also matches the circle (centre/radius) identity.
+        let brep = plumb_topo::cylinder_brep(5.0, 10.0).expect("cylinder");
+        let top = find_rim_edge(&brep, Vec3::new(0.0, 0.0, 10.0), 5.0);
+        let bottom = find_rim_edge(&brep, Vec3::ZERO, 5.0);
+        let radius = 1.0;
+        let result = fillet_edges(&brep, &[top, bottom], radius, Tol::STANDARD).expect("rims");
+        validate(&result).expect("result must validate");
+        let expected =
+            std::f64::consts::PI * 25.0 * 10.0 - 2.0 * rim_corner_volume(5.0, -1.0, radius);
+        let actual = volume(&result);
+        assert!(
+            (actual - expected).abs() / expected < 1e-6,
+            "{actual} vs {expected}"
+        );
+        let torus_count = result
+            .surfaces
+            .iter()
+            .filter(|surface| matches!(surface, SurfaceGeom::Torus(_)))
+            .count();
+        assert!(
+            torus_count >= 2,
+            "both rim fillets must be tori, got {torus_count}"
+        );
     }
 }

@@ -170,6 +170,21 @@ button:active {
   transform: translateY(0);
 }
 
+.button-row {
+  display: flex;
+  gap: 8px;
+}
+
+.button-row button {
+  flex: 1;
+}
+
+button[aria-pressed='true'] {
+  border-color: rgba(185, 210, 255, 0.9);
+  background: linear-gradient(180deg, rgba(138, 180, 248, 0.38), rgba(138, 180, 248, 0.14));
+  color: #ffffff;
+}
+
 .status-block dl {
   display: grid;
   grid-template-columns: auto 1fr;

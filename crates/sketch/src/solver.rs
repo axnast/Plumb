@@ -1306,6 +1306,34 @@ mod tests {
             Constraint::Equal { a: 1, b: 2 },
             Constraint::Equal { a: 3, b: 5 },
             Constraint::Equal { a: 4, b: 6 },
+            // PointOnObject: Point entity on a line, a line endpoint
+            // on an arc, an arc endpoint on a circle, a line endpoint
+            // on the second circle, and an arc endpoint on a line.
+            Constraint::PointOnObject {
+                entity: 0,
+                point: PointRef::Start,
+                object: 1,
+            },
+            Constraint::PointOnObject {
+                entity: 1,
+                point: PointRef::End,
+                object: 4,
+            },
+            Constraint::PointOnObject {
+                entity: 4,
+                point: PointRef::Start,
+                object: 3,
+            },
+            Constraint::PointOnObject {
+                entity: 2,
+                point: PointRef::Start,
+                object: 5,
+            },
+            Constraint::PointOnObject {
+                entity: 6,
+                point: PointRef::End,
+                object: 1,
+            },
         ];
         let params = sketch.params();
         let analytic =
@@ -1417,6 +1445,219 @@ mod tests {
         assert_eq!(
             degrees_of_freedom(&circles, &[Constraint::Equal { a: 0, b: 1 }]),
             Some(5)
+        );
+    }
+
+    #[test]
+    fn point_on_object_drags_point_onto_diagonal_line_and_circle() {
+        const COORD_TOL: f64 = 1e-9; // numeric-const: solved coordinates must match the projected point on the object
+        const RESIDUAL_TOL: f64 = 1e-12; // numeric-const: tighter than default solver tolerance, so coordinates land within COORD_TOL
+
+        // Diagonal line y = x, held fixed by its endpoints; the free
+        // point starts at (2, 0) and must be dragged onto the line at
+        // its projection (1, 1). A Distance to the line's start pins
+        // the along-line DOF (otherwise any point of the line is a
+        // solution and the landing spot is path-dependent).
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.2, -0.1, 1.9, 2.2)); // 0: diagonal, perturbed
+        sketch.push(Entity::Point(Vec2::new(2.0, 0.0))); // 1: off the line
+        let constraints = [
+            Constraint::Fix {
+                entity: 0,
+                point: PointRef::Start,
+                x: 0.0,
+                y: 0.0,
+            },
+            Constraint::Fix {
+                entity: 0,
+                point: PointRef::End,
+                x: 2.0,
+                y: 2.0,
+            },
+            Constraint::PointOnObject {
+                entity: 1,
+                point: PointRef::Start,
+                object: 0,
+            },
+            Constraint::Distance {
+                entity_a: 1,
+                point_a: PointRef::Start,
+                entity_b: 0,
+                point_b: PointRef::Start,
+                value: std::f64::consts::SQRT_2,
+            },
+        ];
+        let options = SolverOptions {
+            tolerance: RESIDUAL_TOL,
+            ..SolverOptions::default()
+        };
+        let (solved, report) =
+            solve_with_options(&sketch, &constraints, &options).expect("point-on-line solves");
+        assert!(report.converged);
+        assert!(
+            report.final_residual_norm < 1e-9, // numeric-const: solved residual must be at coordinate tolerance scale
+            "residual {}",
+            report.final_residual_norm
+        );
+        let Entity::Point(p) = solved.entities[1] else {
+            panic!("expected point");
+        };
+        assert!(
+            close_point(p, Vec2::new(1.0, 1.0), COORD_TOL),
+            "point dragged to its projection on y = x, got {p:?}"
+        );
+
+        // Circle centred at the origin with radius 2, held fixed; the
+        // free point starts inside it at (1, 0) and must be dragged
+        // out onto the circle at (2, 0). A Distance to a second fixed
+        // point at (0, 3) (value sqrt(13) = |(2,0)-(0,3)|) pins the
+        // around-the-circle DOF, as in the line scenario.
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Circle {
+            center: Vec2::new(0.3, -0.2),
+            radius: 1.0,
+        }); // 0: circle, perturbed
+        sketch.push(Entity::Point(Vec2::new(1.0, 0.0))); // 1: inside the circle
+        sketch.push(Entity::Point(Vec2::new(2.5, 2.5))); // 2: reference point, perturbed
+        let constraints = [
+            Constraint::Fix {
+                entity: 0,
+                point: PointRef::Center,
+                x: 0.0,
+                y: 0.0,
+            },
+            Constraint::Radius {
+                entity: 0,
+                value: 2.0,
+            },
+            Constraint::PointOnObject {
+                entity: 1,
+                point: PointRef::Start,
+                object: 0,
+            },
+            Constraint::Fix {
+                entity: 2,
+                point: PointRef::Start,
+                x: 0.0,
+                y: 3.0,
+            },
+            Constraint::Distance {
+                entity_a: 1,
+                point_a: PointRef::Start,
+                entity_b: 2,
+                point_b: PointRef::Start,
+                value: 13.0f64.sqrt(),
+            },
+        ];
+        let (solved, report) =
+            solve_with_options(&sketch, &constraints, &options).expect("point-on-circle solves");
+        assert!(report.converged);
+        assert!(
+            report.final_residual_norm < 1e-9, // numeric-const: solved residual must be at coordinate tolerance scale
+            "residual {}",
+            report.final_residual_norm
+        );
+        let Entity::Point(p) = solved.entities[1] else {
+            panic!("expected point");
+        };
+        let Entity::Circle { center, radius } = solved.entities[0] else {
+            panic!("expected circle");
+        };
+        assert!(
+            close_point(p, Vec2::new(2.0, 0.0), COORD_TOL),
+            "point dragged onto the circle at (2, 0), got {p:?}"
+        );
+        assert!(
+            (p.distance(center) - radius).abs() < COORD_TOL, // numeric-const: point must lie on the circle within coordinate tolerance
+            "point-circle distance {} vs radius {radius}",
+            p.distance(center)
+        );
+    }
+
+    #[test]
+    fn point_on_object_validation_errors() {
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Point(Vec2::new(1.0, 1.0))); // 0
+        sketch.push(line(0.0, 0.0, 2.0, 0.0)); // 1
+
+        // Object is a Point entity: rejected.
+        let bad_object = [Constraint::PointOnObject {
+            entity: 0,
+            point: PointRef::Start,
+            object: 0,
+        }];
+        assert!(matches!(
+            solve(&sketch, &bad_object),
+            Err(SolveError::InvalidEntityKind {
+                entity: 0,
+                constraint: "point-on-object"
+            })
+        ));
+        assert_eq!(degrees_of_freedom(&sketch, &bad_object), None);
+        assert!(matches!(
+            degrees_of_freedom_result(&sketch, &bad_object),
+            Err(SolveError::InvalidEntityKind { .. })
+        ));
+
+        // Dangling object and dangling point entity.
+        let dangling_object = [Constraint::PointOnObject {
+            entity: 0,
+            point: PointRef::Start,
+            object: 99,
+        }];
+        assert!(matches!(
+            solve(&sketch, &dangling_object),
+            Err(SolveError::DanglingEntity { entity: 99 })
+        ));
+        let dangling_point = [Constraint::PointOnObject {
+            entity: 99,
+            point: PointRef::Start,
+            object: 1,
+        }];
+        assert!(matches!(
+            solve(&sketch, &dangling_point),
+            Err(SolveError::DanglingEntity { entity: 99 })
+        ));
+        assert_eq!(degrees_of_freedom(&sketch, &dangling_object), None);
+    }
+
+    #[test]
+    fn dof_drops_by_one_with_point_on_object() {
+        // Point + line (6 params): point-on-line removes exactly one
+        // DOF at a generic position.
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Point(Vec2::new(1.0, 1.0)));
+        sketch.push(line(0.0, 0.0, 2.0, 0.5));
+        assert_eq!(degrees_of_freedom(&sketch, &[]), Some(6));
+        assert_eq!(
+            degrees_of_freedom(
+                &sketch,
+                &[Constraint::PointOnObject {
+                    entity: 0,
+                    point: PointRef::Start,
+                    object: 1,
+                }]
+            ),
+            Some(5)
+        );
+
+        // Point + circle (5 params): point-on-circle removes one.
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Point(Vec2::new(1.0, 1.0)));
+        sketch.push(Entity::Circle {
+            center: Vec2::ZERO,
+            radius: 2.0,
+        });
+        assert_eq!(
+            degrees_of_freedom(
+                &sketch,
+                &[Constraint::PointOnObject {
+                    entity: 0,
+                    point: PointRef::Start,
+                    object: 1,
+                }]
+            ),
+            Some(4)
         );
     }
 

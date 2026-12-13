@@ -36,8 +36,9 @@
 //! All of [`Constraint::Coincident`], [`Constraint::Horizontal`],
 //! [`Constraint::Vertical`], [`Constraint::Distance`],
 //! [`Constraint::Radius`], [`Constraint::Angle`],
-//! [`Constraint::Parallel`], [`Constraint::Perpendicular`] and
-//! [`Constraint::Equal`] are invariant under a
+//! [`Constraint::Parallel`], [`Constraint::Perpendicular`],
+//! [`Constraint::Equal`] and [`Constraint::PointOnObject`] are
+//! invariant under a
 //! global translation of the sketch. Without an absolute anchor, a fully
 //! shaped sketch therefore
 //! always retains at least the two translation degrees of freedom.
@@ -443,6 +444,35 @@ pub enum Constraint {
         /// Second entity, of the same kind as `a`.
         b: usize,
     },
+    /// The referenced point lies on `object`. The point side mirrors
+    /// [`Constraint::Coincident`] / [`Constraint::Fix`]: `entity` plus
+    /// a which-point selector `point` (a `Point` entity itself, a line
+    /// endpoint, a circle/arc centre, or an arc endpoint — any valid
+    /// [`PointRef`] for the entity, see the module table).
+    /// `object` must be a line, circle or arc; a `Point` object (or
+    /// any other kind) is rejected by [`Constraint::validate`].
+    ///
+    /// Semantics per object kind:
+    ///
+    /// * Line: signed distance from the point to the *infinite* line
+    ///   through the segment, `cross(unit_dir, p - a)` (z-component;
+    ///   unit direction `start -> end`, `a` is `start`). The point
+    ///   may lie on the line's extension beyond the segment; it is
+    ///   not clamped to the segment. A zero-length line has no
+    ///   direction: the residual is then `NaN`, as for
+    ///   [`Constraint::Parallel`].
+    /// * Circle: `|p - centre| - radius`.
+    /// * Arc: as for a circle — the *full* circle, not clamped to
+    ///   the arc's angular range (`start_angle`/`end_angle` do not
+    ///   enter the residual or its Jacobian).
+    PointOnObject {
+        /// Entity holding the constrained point.
+        entity: usize,
+        /// Which point of `entity` (see [`PointRef`]).
+        point: PointRef,
+        /// Line, circle or arc the point must lie on.
+        object: usize,
+    },
 }
 
 impl Constraint {
@@ -458,7 +488,8 @@ impl Constraint {
             | Self::Angle { .. }
             | Self::Parallel { .. }
             | Self::Perpendicular { .. }
-            | Self::Equal { .. } => 1,
+            | Self::Equal { .. }
+            | Self::PointOnObject { .. } => 1,
         }
     }
 
@@ -486,7 +517,8 @@ impl Constraint {
     /// for its entity kind, the entity kind suits the constraint (e.g.
     /// horizontal/vertical/angle/parallel/perpendicular need a line,
     /// radius needs a circle or arc, equal needs two entities of the
-    /// same kind: line/line, circle/circle or arc/arc), and dimensional
+    /// same kind: line/line, circle/circle or arc/arc, point-on-object
+    /// needs a line, circle or arc as its object), and dimensional
     /// values are sane (finite; distance `>= 0`; radius `> 0`; angle
     /// `|degrees| <= 180`).
     ///
@@ -592,6 +624,23 @@ impl Constraint {
                     return Err(SolveError::InvalidEntityKind {
                         entity,
                         constraint: "equal",
+                    });
+                }
+            }
+            Self::PointOnObject {
+                entity,
+                point,
+                object,
+            } => {
+                check_point(sketch, entity, point)?;
+                let kind = check_entity(sketch, object)?;
+                if !matches!(
+                    kind,
+                    Entity::Line { .. } | Entity::Circle { .. } | Entity::Arc { .. }
+                ) {
+                    return Err(SolveError::InvalidEntityKind {
+                        entity: object,
+                        constraint: "point-on-object",
                     });
                 }
             }
@@ -767,6 +816,30 @@ impl Constraint {
                 (Entity::Arc { radius: r_a, .. }, Entity::Arc { radius: r_b, .. }) => r_a - r_b,
                 _ => f64::NAN,
             }]),
+            Self::PointOnObject {
+                entity,
+                point,
+                object,
+            } => {
+                let p = referenced_point(sketch, entity, point);
+                Ok(match (p, sketch.entities[object]) {
+                    // Infinite line: signed distance along the unit
+                    // normal, unclamped to the segment. A zero-length
+                    // line divides by zero here (NaN), as for
+                    // `Parallel`; its Jacobian row is empty.
+                    (Some(p), Entity::Line { start, end }) => {
+                        let dir = end - start;
+                        vec![(dir.cross(p - start) / dir.length())]
+                    }
+                    // Circle, and arc as its full circle (no angular
+                    // clamping; see the variant docs).
+                    (Some(p), Entity::Circle { center, radius })
+                    | (Some(p), Entity::Arc { center, radius, .. }) => {
+                        vec![p.distance(center) - radius]
+                    }
+                    _ => vec![f64::NAN],
+                })
+            }
         }
     }
 
@@ -782,11 +855,12 @@ impl Constraint {
     /// zeros dropped. Returns an empty row (all-zero derivative) when
     /// `residual_index` is out of range, a referenced entity/point is
     /// invalid, `params` has the wrong length, or the derivative is
-    /// undefined at `params` -- a `Distance` between coincident points
-    /// or a direction-based constraint (`Angle`, `Parallel`,
-    /// `Perpendicular`, line `Equal`) involving a zero-length line
-    /// (the same points at which a central-difference estimate also
-    /// yields ~0). Callers
+    /// undefined at `params` -- a `Distance` between coincident points,
+    /// a `PointOnObject` on a circle/arc whose centre coincides with
+    /// the point, or a direction-based constraint (`Angle`, `Parallel`,
+    /// `Perpendicular`, line `Equal`, line `PointOnObject`) involving
+    /// a zero-length line (the same points at which a
+    /// central-difference estimate also yields ~0). Callers
     /// that need validation errors should call
     /// [`Constraint::validate`] first, as the solver does.
     #[must_use]
@@ -1005,6 +1079,11 @@ impl Constraint {
                     _ => Vec::new(),
                 }
             }
+            Self::PointOnObject {
+                entity,
+                point,
+                object,
+            } => point_on_object_row(sketch, params, entity, point, object),
         }
     }
 
@@ -1270,6 +1349,81 @@ fn direction_residual_row(
         (offset_b + 2, grad_v.x),
         (offset_b + 3, grad_v.y),
     ])
+}
+
+/// Analytic Jacobian row for [`Constraint::PointOnObject`] at `params`.
+///
+/// Line object: with `u = end - start`, `L = |u|`, unit direction
+/// `unit = u / L`, unit normal `n = perp(unit)`, `w = p - start` and
+/// `s = w . unit` (position of `p` projected along the line), the
+/// residual is `n . w`. Its gradient w.r.t. `p` is `n`; w.r.t. the
+/// direction `u` it is `-(s / L) * n` (differentiating `n` w.r.t. `u`
+/// against `w` collapses to that term: the component of `perp(w)`
+/// along `unit` cancels), so w.r.t. `end` it is `-(s / L) * n` and
+/// w.r.t. `start` the negation of that plus the `-n` from `w` itself.
+///
+/// Circle/arc object: with `d = p - centre`, the residual is
+/// `|d| - radius`; gradients are `d / |d|` w.r.t. `p` (projected
+/// through the point reference's own derivatives), `-d / |d|` w.r.t.
+/// the centre and `-1` w.r.t. the radius. Arc angles never enter
+/// (full-circle semantics). Empty when the point reference or object
+/// is invalid at `params`, `params` has the wrong length, the line
+/// is zero-length, or `p` coincides with the centre (all undefined,
+/// as for `Distance` on coincident points). Point and object landing
+/// on the same parameters (e.g. a line's own endpoint on that line)
+/// merge by summation in [`sparse_merge`].
+fn point_on_object_row(
+    sketch: &Sketch,
+    params: &[f64],
+    entity: usize,
+    point: PointRef,
+    object: usize,
+) -> Vec<(usize, f64)> {
+    let Some((p, derivs)) = point_value_and_derivs(sketch, params, entity, point) else {
+        return Vec::new();
+    };
+    let Some((object_entity, offset)) = entity_at_params(sketch, params, object) else {
+        return Vec::new();
+    };
+    match object_entity {
+        Entity::Line { start, end } => {
+            let dir = end - start;
+            let len_sq = dir.length_squared();
+            if len_sq <= 0.0 || !len_sq.is_finite() {
+                return Vec::new();
+            }
+            let len = len_sq.sqrt();
+            let unit = Vec2::new(dir.x / len, dir.y / len);
+            let normal = unit.perp();
+            let s = (p - start).dot(unit);
+            let grad_dir = normal * (-s / len);
+            let mut pairs = projected_derivs(&derivs, normal);
+            pairs.extend([
+                (offset, -grad_dir.x - normal.x),
+                (offset + 1, -grad_dir.y - normal.y),
+                (offset + 2, grad_dir.x),
+                (offset + 3, grad_dir.y),
+            ]);
+            sparse_merge(pairs)
+        }
+        Entity::Circle { center, .. } | Entity::Arc { center, .. } => {
+            let delta = p - center;
+            let dist_sq = delta.length_squared();
+            if dist_sq <= 0.0 || !dist_sq.is_finite() {
+                return Vec::new();
+            }
+            let dist = dist_sq.sqrt();
+            let unit = Vec2::new(delta.x / dist, delta.y / dist);
+            let mut pairs = projected_derivs(&derivs, unit);
+            pairs.extend([
+                (offset, -unit.x),
+                (offset + 1, -unit.y),
+                (offset + 2, -1.0), // radius: offset + 2 for circle and arc
+            ]);
+            sparse_merge(pairs)
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// `unit . d(position)/d(param)` per parameter, for `Distance` rows.
@@ -1839,6 +1993,193 @@ mod tests {
             Constraint::Perpendicular { a: 0, b: 1 }
                 .jacobian_row(&sketch, &params, 4)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn point_on_object_residuals_and_validation() {
+        const TOL: f64 = 1e-12; // numeric-const: residual spot-check agreement
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.0, 0.0, 2.0, 0.0)); // 0: east line (the x-axis)
+        sketch.push(Entity::Point(Vec2::new(1.0, 1.0))); // 1: one above the x-axis
+        sketch.push(line(0.0, 0.0, 2.0, 2.0)); // 2: diagonal y = x
+        sketch.push(Entity::Point(Vec2::new(3.0, 3.0))); // 3: on y = x, past the segment end
+        sketch.push(Entity::Point(Vec2::new(3.0, 4.0))); // 4: signed distance 1/sqrt(2) from y = x
+        sketch.push(Entity::Circle {
+            center: Vec2::ZERO,
+            radius: 2.0,
+        }); // 5
+        sketch.push(Entity::Arc {
+            center: Vec2::ZERO,
+            radius: 2.0,
+            start_angle: 0.0,
+            end_angle: 1.0,
+        }); // 6: angles 0..1 rad only
+        // 7: on the full circle of arc 6 (angle 2 rad, outside its range)
+        sketch.push(Entity::Point(Vec2::new(
+            2.0 * 2.0f64.cos(),
+            2.0 * 2.0f64.sin(),
+        )));
+        sketch.push(line(3.0, 4.0, 3.0, 5.0)); // 8: line whose start is point 4's position
+
+        let on = |entity: usize, point: PointRef, object: usize| Constraint::PointOnObject {
+            entity,
+            point,
+            object,
+        };
+        let residual = |constraint: Constraint| constraint.residual(&sketch).expect("ok")[0];
+
+        // Line object: signed distance to the infinite line.
+        assert!((residual(on(1, PointRef::Start, 0)) - 1.0).abs() < TOL);
+        // On the extension beyond the segment still counts as on the
+        // (infinite) line: no segment clamping.
+        assert!(residual(on(3, PointRef::Start, 2)).abs() < TOL);
+        assert!((residual(on(4, PointRef::Start, 2)) - 1.0 / std::f64::consts::SQRT_2).abs() < TOL);
+        // A line endpoint as the point side (Coincident-style reference).
+        assert!((residual(on(8, PointRef::Start, 2)) - 1.0 / std::f64::consts::SQRT_2).abs() < TOL);
+        // Circle object: |p - centre| - radius.
+        assert!(
+            (residual(on(1, PointRef::Start, 5)) - (std::f64::consts::SQRT_2 - 2.0)).abs() < TOL
+        );
+        // Arc object: the full circle, not the arc's angular range.
+        assert!(residual(on(7, PointRef::Start, 6)).abs() < TOL);
+        assert_eq!(on(1, PointRef::Start, 0).residual_count(), 1);
+
+        // Object must be a line, circle or arc: a Point object is rejected.
+        assert!(matches!(
+            on(1, PointRef::Start, 3).validate(&sketch),
+            Err(SolveError::InvalidEntityKind {
+                entity: 3,
+                constraint: "point-on-object"
+            })
+        ));
+        assert!(matches!(
+            on(1, PointRef::Start, 3).residual(&sketch),
+            Err(SolveError::InvalidEntityKind { entity: 3, .. })
+        ));
+        // Dangling point entity and dangling object.
+        assert!(matches!(
+            on(99, PointRef::Start, 0).validate(&sketch),
+            Err(SolveError::DanglingEntity { entity: 99 })
+        ));
+        assert!(matches!(
+            on(1, PointRef::Start, 99).validate(&sketch),
+            Err(SolveError::DanglingEntity { entity: 99 })
+        ));
+        // Invalid point references on the point side.
+        assert!(matches!(
+            on(1, PointRef::End, 0).validate(&sketch),
+            Err(SolveError::InvalidPointRef {
+                entity: 1,
+                point_ref: PointRef::End
+            })
+        ));
+        assert!(matches!(
+            on(0, PointRef::Center, 5).validate(&sketch),
+            Err(SolveError::InvalidPointRef {
+                entity: 0,
+                point_ref: PointRef::Center
+            })
+        ));
+        assert!(on(1, PointRef::Start, 0).validate(&sketch).is_ok());
+        assert!(on(8, PointRef::End, 5).validate(&sketch).is_ok());
+        assert!(on(7, PointRef::Start, 6).validate(&sketch).is_ok());
+    }
+
+    #[test]
+    fn point_on_object_jacobian_rows_spot_check() {
+        const TOL: f64 = 1e-12; // numeric-const: Jacobian spot-check agreement
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Point(Vec2::new(1.0, 1.0))); // 0: params 0..2
+        sketch.push(line(0.0, 0.0, 2.0, 0.0)); // 1: params 2..6, east, length 2
+        sketch.push(Entity::Circle {
+            center: Vec2::ZERO,
+            radius: 2.0,
+        }); // 2: params 6..9
+        sketch.push(line(1.0, 1.0, 1.0, 1.0)); // 3: zero-length line, params 9..13
+        let params = sketch.params();
+
+        let assert_row = |constraint: Constraint, expected: &[(usize, f64)]| {
+            let row = constraint.jacobian_row(&sketch, &params, 0);
+            assert_eq!(row.len(), expected.len(), "{constraint:?} row {row:?}");
+            for ((index, value), (expected_index, expected_value)) in
+                row.iter().zip(expected.iter())
+            {
+                assert_eq!(index, expected_index, "{constraint:?}");
+                assert!(
+                    (value - expected_value).abs() < TOL,
+                    "{constraint:?} entry {index}: {value} vs {expected_value}"
+                );
+            }
+        };
+
+        // Point on the east line: unit (1, 0), normal (0, 1), s = 1,
+        // L = 2, so grad wrt direction = -(s/L)*n = (0, -1/2): the
+        // point's y gets +1, start's y gets +1/2 - 1 = -1/2, end's y -1/2.
+        assert_row(
+            Constraint::PointOnObject {
+                entity: 0,
+                point: PointRef::Start,
+                object: 1,
+            },
+            &[(1, 1.0), (3, -0.5), (5, -0.5)],
+        );
+        // Point on the circle: radial unit (1/sqrt(2), 1/sqrt(2)) at the
+        // point, negated at the centre, -1 on the radius param.
+        let radial = 1.0 / std::f64::consts::SQRT_2;
+        assert_row(
+            Constraint::PointOnObject {
+                entity: 0,
+                point: PointRef::Start,
+                object: 2,
+            },
+            &[
+                (0, radial),
+                (1, radial),
+                (6, -radial),
+                (7, -radial),
+                (8, -1.0),
+            ],
+        );
+        // Zero-length line object: undefined direction, empty row.
+        assert!(
+            Constraint::PointOnObject {
+                entity: 0,
+                point: PointRef::Start,
+                object: 3,
+            }
+            .jacobian_row(&sketch, &params, 0)
+            .is_empty()
+        );
+        // Point coincident with the circle centre: undefined radial
+        // direction, empty row (as for coincident-point Distance).
+        let centred = {
+            let mut s = Sketch::new();
+            s.push(Entity::Point(Vec2::ZERO));
+            s.push(Entity::Circle {
+                center: Vec2::ZERO,
+                radius: 2.0,
+            });
+            s
+        };
+        assert!(
+            Constraint::PointOnObject {
+                entity: 0,
+                point: PointRef::Start,
+                object: 1,
+            }
+            .jacobian_row(&centred, &centred.params(), 0)
+            .is_empty()
+        );
+        // Out-of-range row -> empty (zero) row.
+        assert!(
+            Constraint::PointOnObject {
+                entity: 0,
+                point: PointRef::Start,
+                object: 1,
+            }
+            .jacobian_row(&sketch, &params, 4)
+            .is_empty()
         );
     }
 

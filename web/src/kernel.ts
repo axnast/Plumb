@@ -20,6 +20,22 @@ export interface BooleanRequest {
   b_rotation_deg: [number, number, number, number];
 }
 
+/**
+ * An edge dress-up request on one primitive.
+ *
+ * `size` is the fillet radius, or the equal-leg chamfer distance;
+ * `distances` (chamfer only) gives the two legs [d1, d2] instead.
+ * Eligible edges are chosen in Rust: box fillet rounds the four upright
+ * edges, box chamfer cuts all twelve, cylinder/cone dress both rims;
+ * sphere/torus are rejected with an error.
+ */
+export interface DressupRequest {
+  spec: PrimitiveSpec;
+  op: 'fillet' | 'chamfer';
+  size: number;
+  distances?: [number, number];
+}
+
 export interface Kernel {
   readonly version: string;
   readonly source: 'wasm' | 'fallback';
@@ -30,6 +46,13 @@ export interface Kernel {
   booleanVolume(req: unknown): number;
   booleanStl(req: unknown): Uint8Array;
   primitiveStl(spec: unknown): Uint8Array;
+  /**
+   * Optional: only the WASM kernel can dress edges. The TypeScript
+   * fallback (`fallback.ts`) does not implement it, so callers must
+   * check for presence and surface a friendly error when absent.
+   */
+  dressupMesh?(req: unknown): KernelMesh;
+  dressupStl?(req: unknown): Uint8Array;
 }
 
 interface WasmMesh {
@@ -50,6 +73,15 @@ interface WasmModule {
   boolean_mesh?: (request: string) => WasmMesh;
   boolean_stl?: (request: string) => Uint8Array;
   boolean_volume?: (request: string) => number;
+  dressup_mesh?: (request: string) => WasmMesh;
+  dressup_stl?: (request: string) => Uint8Array;
+}
+
+function dressupUnavailable(): never {
+  throw new Error(
+    'edge dress-up needs a rebuilt WASM kernel (dressup_mesh export missing) — ' +
+      'rebuild public/wasm with wasm-pack, or use the box/boolean controls',
+  );
 }
 
 function toKernelMesh(mesh: WasmMesh): KernelMesh {
@@ -106,6 +138,16 @@ export async function loadKernel(): Promise<Kernel> {
       booleanStl: hasBoolean && typeof module.boolean_stl === 'function'
         ? (req) => module.boolean_stl!(JSON.stringify(req))
         : (req) => fallback!.booleanStl(req),
+      // No TypeScript fallback for dress-up: a stale wasm build (or the
+      // fallback kernel) surfaces an explicit error instead of a wrong shape.
+      dressupMesh:
+        typeof module.dressup_mesh === 'function'
+          ? (req) => toKernelMesh(module.dressup_mesh!(JSON.stringify(req)))
+          : dressupUnavailable,
+      dressupStl:
+        typeof module.dressup_stl === 'function'
+          ? (req) => module.dressup_stl!(JSON.stringify(req))
+          : dressupUnavailable,
     };
   } catch (error) {
     console.warn('[plumb] wasm kernel unavailable, using the TypeScript fallback:', error);

@@ -4,6 +4,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import {
   loadKernel,
   type BooleanRequest,
+  type DressupRequest,
   type Kernel,
   type KernelMesh,
   type PrimitiveSpec,
@@ -338,6 +339,57 @@ opSelect.addEventListener('change', () => {
 panel.insertBefore(primSection, panel.firstElementChild);
 panel.insertBefore(boolSection, primSection.nextSibling);
 
+// Edge dress-up (fillet/chamfer) on Primitive A, via the WASM kernel.
+type DressupChoice = 'none' | DressupRequest['op'];
+let dressupOp: DressupChoice = 'none';
+
+const dressupSection = el('section');
+dressupSection.append(el('h2', 'Edge dress-up'));
+const dressupHint = el(
+  'p',
+  'Applies to Primitive A only (set Boolean to “Primitive A only”). ' +
+    'Box chamfer cuts all 12 edges; box fillet rounds the 4 upright edges; ' +
+    'cylinder/cone dress both rims. Sphere/torus are not supported, and a ' +
+    'box fillet can take a moment. Click the active button again to turn it off.',
+);
+dressupHint.className = 'hint';
+dressupSection.append(dressupHint);
+
+const dressupSize = makeSliderRow('Radius / distance (mm)', 0.5, 20, 0.5, 5, () => rebuild());
+dressupSection.append(dressupSize.row);
+
+const dressupButtons = el('div');
+dressupButtons.className = 'button-row';
+const filletButton = el('button', 'Fillet');
+filletButton.type = 'button';
+const chamferButton = el('button', 'Chamfer');
+chamferButton.type = 'button';
+dressupButtons.append(filletButton, chamferButton);
+dressupSection.append(dressupButtons);
+
+function refreshDressupButtons(): void {
+  filletButton.setAttribute('aria-pressed', String(dressupOp === 'fillet'));
+  chamferButton.setAttribute('aria-pressed', String(dressupOp === 'chamfer'));
+}
+refreshDressupButtons();
+
+function setDressup(next: Exclude<DressupChoice, 'none'>): void {
+  dressupOp = dressupOp === next ? 'none' : next;
+  refreshDressupButtons();
+  if (dressupOp === 'none') {
+    rebuild(true);
+    return;
+  }
+  // The WASM call is synchronous and a box fillet can take seconds:
+  // show a working note and let the browser paint before blocking.
+  errorLabel.textContent = 'Working…';
+  setTimeout(() => rebuild(true), 30);
+}
+filletButton.addEventListener('click', () => setDressup('fillet'));
+chamferButton.addEventListener('click', () => setDressup('chamfer'));
+
+panel.insertBefore(dressupSection, boolSection.nextSibling);
+
 // Hide the legacy box sliders; their section keeps only the wireframe toggle.
 for (const id of ['#dx', '#dy', '#dz']) {
   const legacy = document.querySelector<HTMLElement>(`${id}`)?.closest('label');
@@ -382,7 +434,30 @@ function buildRequest(op: Exclude<BoolOpChoice, 'none'>): BooleanRequest {
   };
 }
 
-function rebuild(): void {
+function buildDressupRequest(op: Exclude<DressupChoice, 'none'>): DressupRequest {
+  return {
+    spec: aControls.getSpec(),
+    op,
+    size: Number(dressupSize.input.value),
+  };
+}
+
+// Dress-up rebuilds can be slow (a box fillet especially), so while one is
+// active, coalesce bursts of slider events into a single trailing rebuild.
+// Button clicks pass `force` to rebuild immediately.
+let dressupTimer: ReturnType<typeof setTimeout> | null = null;
+
+function rebuild(force = false): void {
+  if (!force && dressupOp !== 'none') {
+    if (dressupTimer !== null) {
+      clearTimeout(dressupTimer);
+    }
+    dressupTimer = setTimeout(() => {
+      dressupTimer = null;
+      rebuild(true);
+    }, 300);
+    return;
+  }
   if (!kernel) {
     return;
   }
@@ -390,7 +465,20 @@ function rebuild(): void {
     const op = currentOp();
     let data: KernelMesh;
     let volumeText: string;
-    if (op === 'none') {
+    if (dressupOp !== 'none') {
+      if (op !== 'none') {
+        throw new Error(
+          'Edge dress-up applies to Primitive A only — set Boolean to “Primitive A only” to fillet/chamfer.',
+        );
+      }
+      if (!kernel.dressupMesh) {
+        throw new Error(
+          'Edge dress-up needs the Rust/WASM kernel — the TypeScript fallback cannot fillet/chamfer.',
+        );
+      }
+      data = kernel.dressupMesh(buildDressupRequest(dressupOp));
+      volumeText = `${signedVolume(data).toFixed(1)} mm³ (mesh)`;
+    } else if (op === 'none') {
       data = kernel.primitiveMesh(aControls.getSpec());
       volumeText = `${signedVolume(data).toFixed(1)} mm³`;
     } else {
@@ -452,16 +540,33 @@ downloadButton.addEventListener('click', () => {
   }
   try {
     const op = currentOp();
-    const bytes =
-      op === 'none'
-        ? kernel.primitiveStl(aControls.getSpec())
-        : kernel.booleanStl(buildRequest(op));
+    let bytes: Uint8Array;
+    let filename = `plumb-${op}.stl`;
+    if (dressupOp !== 'none') {
+      if (op !== 'none') {
+        throw new Error(
+          'Edge dress-up applies to Primitive A only — set Boolean to “Primitive A only” to fillet/chamfer.',
+        );
+      }
+      if (!kernel.dressupStl) {
+        throw new Error(
+          'Edge dress-up needs the Rust/WASM kernel — the TypeScript fallback cannot fillet/chamfer.',
+        );
+      }
+      bytes = kernel.dressupStl(buildDressupRequest(dressupOp));
+      filename = `plumb-${dressupOp}.stl`;
+    } else {
+      bytes =
+        op === 'none'
+          ? kernel.primitiveStl(aControls.getSpec())
+          : kernel.booleanStl(buildRequest(op));
+    }
     errorLabel.textContent = '';
     const blob = new Blob([bytes.slice().buffer as ArrayBuffer], { type: 'model/stl' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `plumb-${op}.stl`;
+    link.download = filename;
     link.click();
     URL.revokeObjectURL(url);
   } catch (error: unknown) {

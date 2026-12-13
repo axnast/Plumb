@@ -8,10 +8,10 @@
 use js_sys::{Float32Array, Uint32Array};
 use plumb_geom::Mesh;
 use plumb_math::{Quat, Tol, Transform, Vec3};
-use plumb_ops::{BooleanOp, boolean_solids};
+use plumb_ops::{BooleanOp, boolean_solids, chamfer_edge, fillet_edge};
 use plumb_topo::{
-    Brep, box_brep, cone_brep, cylinder_brep, mass_properties, sphere_brep, tessellate, torus_brep,
-    validate,
+    Brep, CurveGeom, EdgeId, SurfaceGeom, box_brep, cone_brep, cylinder_brep, mass_properties,
+    sphere_brep, tessellate, torus_brep, validate,
 };
 use wasm_bindgen::prelude::*;
 
@@ -563,4 +563,423 @@ pub fn boolean_volume(request: &str) -> Result<f64, JsValue> {
         return Err(js_error("boolean volume is not finite".to_string()));
     }
     Ok(mass.volume)
+}
+
+// ---------------------------------------------------------------------------
+// Edge dress-up (fillet / chamfer) of a single primitive.
+//
+// `plumb-ops` dresses one edge at a time (`fillet_edge` / `chamfer_edge`),
+// so this layer selects the eligible edges of the primitive B-rep, applies
+// the single-edge op sequentially, and re-finds each remaining target edge
+// in the evolving B-rep (straight edges by their original supporting line,
+// rims by centre/radius) because every application re-indexes the B-rep.
+// ---------------------------------------------------------------------------
+
+/// Match tolerance (mm) when re-finding a target edge in an evolved B-rep.
+/// numeric-const: endpoints trimmed by a dress-up stay on the original
+/// supporting line up to construction noise, far below this.
+const EDGE_MATCH_TOL: f64 = 1e-6;
+
+/// Component tolerance on a *normalised* direction for "parallel to Z".
+/// numeric-const: `box_brep` edges are axis-exact by construction.
+const AXIS_PARALLEL_TOL: f64 = 1e-9;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DressupOp {
+    Fillet,
+    Chamfer,
+}
+
+/// A parsed dress-up request:
+/// `{"spec":{...},"op":"fillet|chamfer","size":5,"distances":[d1,d2]}`.
+/// `size` is the fillet radius or the equal-leg chamfer distance;
+/// `distances` (chamfer only) overrides the two legs.
+#[derive(Clone, Debug)]
+struct DressupRequest {
+    spec: Spec,
+    op: DressupOp,
+    size: f64,
+    distances: Option<[f64; 2]>,
+}
+
+/// Extract a `"key":<number>` field.
+fn extract_number_field(input: &str, key: &str) -> Result<Option<f64>, String> {
+    let Some(start) = find_value_start(input, key) else {
+        return Ok(None);
+    };
+    let bytes = input.as_bytes();
+    let start = skip_ws(bytes, start);
+    let mut end = start;
+    while end < bytes.len() && matches!(bytes[end], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+    {
+        end += 1;
+    }
+    if end == start {
+        return Err(format!("field \"{key}\" must be a number"));
+    }
+    let token = &input[start..end];
+    let value: f64 = token
+        .parse()
+        .map_err(|_| format!("field \"{key}\" has a non-numeric value: {token}"))?;
+    if !value.is_finite() {
+        return Err(format!("field \"{key}\" has a non-finite value: {token}"));
+    }
+    Ok(Some(value))
+}
+
+fn parse_dressup_request(request: &str) -> Result<DressupRequest, JsValue> {
+    let spec_text = extract_object_field(request, "spec")
+        .map_err(js_error)?
+        .ok_or_else(|| js_error("dress-up request is missing object field \"spec\"".to_string()))?;
+    let spec = parse_spec(spec_text)?;
+
+    let op_text = extract_string_field(request, "op")
+        .ok_or_else(|| js_error("dress-up request is missing a string \"op\" field".to_string()))?;
+    let op = match op_text.as_str() {
+        "fillet" => DressupOp::Fillet,
+        "chamfer" => DressupOp::Chamfer,
+        other => {
+            return Err(js_error(format!(
+                "unknown dress-up op: {other} (expected fillet or chamfer)"
+            )));
+        }
+    };
+
+    let size = extract_number_field(request, "size")
+        .map_err(js_error)?
+        .ok_or_else(|| {
+            js_error("dress-up request is missing a numeric \"size\" field".to_string())
+        })?;
+    if size <= 0.0 {
+        return Err(js_error(format!(
+            "dress-up \"size\" must be positive, got {size}"
+        )));
+    }
+
+    let mut distances = None;
+    if let Some(values) = extract_array_field(request, "distances").map_err(js_error)? {
+        if op == DressupOp::Fillet {
+            return Err(js_error(
+                "\"distances\" is only valid for chamfer (fillet uses \"size\" as its radius)"
+                    .to_string(),
+            ));
+        }
+        if values.len() != 2 || values.iter().any(|value| *value <= 0.0) {
+            return Err(js_error(format!(
+                "\"distances\" expects exactly 2 positive numbers, got {values:?}"
+            )));
+        }
+        distances = Some([
+            values.first().copied().unwrap_or(0.0),
+            values.get(1).copied().unwrap_or(0.0),
+        ]);
+    }
+
+    Ok(DressupRequest {
+        spec,
+        op,
+        size,
+        distances,
+    })
+}
+
+/// A dress-up target edge, captured from the pristine primitive B-rep so it
+/// can be re-found after earlier dress-ups have re-indexed the topology.
+#[derive(Clone, Copy, Debug)]
+enum EdgeTarget {
+    /// Straight edge through endpoints `a`..`b` (the supporting line is what
+    /// survives trimming at incident corners).
+    Straight { a: Vec3, b: Vec3 },
+    /// Closed circular rim edge.
+    Rim { centre: Vec3, radius: f64 },
+}
+
+/// Distinct faces incident to `edge`, in face order.
+fn adjacent_face_indices(brep: &Brep, edge: EdgeId) -> Vec<usize> {
+    let mut adjacent: Vec<usize> = Vec::new();
+    for (index, face) in brep.faces.iter().enumerate() {
+        let incident = face.loops.iter().any(|&loop_id| {
+            brep.loop_(loop_id).is_some_and(|loop_| {
+                loop_.coedges.iter().any(|&coedge_id| {
+                    brep.coedge(coedge_id)
+                        .is_some_and(|coedge| coedge.edge == edge)
+                })
+            })
+        });
+        if incident && !adjacent.contains(&index) {
+            adjacent.push(index);
+        }
+    }
+    adjacent
+}
+
+fn face_surface(brep: &Brep, face_index: usize) -> Option<&SurfaceGeom> {
+    brep.faces
+        .get(face_index)
+        .and_then(|face| brep.surface(face.surface))
+}
+
+/// Eligible dress-up edges of a primitive, in B-rep edge order.
+///
+/// * Straight edges shared by exactly two distinct planar faces. (The seam
+///   edge of a cylinder/cone is shared only by the lateral face, and its
+///   faces are not planar, so it is excluded.)
+/// * Closed rim edges shared by one planar cap and one cylindrical/conical
+///   lateral face — the configuration `fillet_edge`/`chamfer_edge` dress
+///   with a torus/cone patch.
+///
+/// Selection policy by primitive kind (see `dressup_brep` for why fillet
+/// and chamfer differ on a box):
+/// * `box` + fillet: only the four upright (Z-parallel) straight edges;
+/// * `box` + chamfer: all twelve straight edges;
+/// * `cylinder`/`cone`: both rim edges (either op).
+fn eligible_targets(brep: &Brep, kind: &str, op: DressupOp) -> Vec<EdgeTarget> {
+    let mut targets: Vec<EdgeTarget> = Vec::new();
+    for (index, edge) in brep.edges.iter().enumerate() {
+        let Some(curve) = brep.curve(edge.curve) else {
+            continue;
+        };
+        let adjacent = adjacent_face_indices(brep, EdgeId(index as u32));
+        if adjacent.len() != 2 {
+            continue;
+        }
+        let surfaces: Vec<&SurfaceGeom> = adjacent
+            .iter()
+            .filter_map(|&face_index| face_surface(brep, face_index))
+            .collect();
+        if surfaces.len() != 2 {
+            continue;
+        }
+        match curve {
+            CurveGeom::Line(_) => {
+                if !surfaces
+                    .iter()
+                    .all(|surface| matches!(surface, SurfaceGeom::Plane(_)))
+                {
+                    continue;
+                }
+                let (Some(v0), Some(v1)) = (brep.vertex(edge.v0), brep.vertex(edge.v1)) else {
+                    continue;
+                };
+                let (a, b) = (v0.point, v1.point);
+                if a.distance(b) <= Tol::STANDARD.len {
+                    continue;
+                }
+                if kind == "box" && op == DressupOp::Fillet {
+                    // Upright edges only: see the policy note above.
+                    let Some(dir) = (b - a).normalized() else {
+                        continue;
+                    };
+                    if dir.x.abs() > AXIS_PARALLEL_TOL || dir.y.abs() > AXIS_PARALLEL_TOL {
+                        continue;
+                    }
+                } else if kind != "box" {
+                    // Only box-like primitives contribute straight edges.
+                    continue;
+                }
+                targets.push(EdgeTarget::Straight { a, b });
+            }
+            CurveGeom::Circle(circle) if edge.v0 == edge.v1 => {
+                let mut planes = 0usize;
+                let mut laterals = 0usize;
+                for surface in &surfaces {
+                    match surface {
+                        SurfaceGeom::Plane(_) => planes += 1,
+                        SurfaceGeom::Cylinder(_) | SurfaceGeom::Cone(_) => laterals += 1,
+                        _ => {}
+                    }
+                }
+                if (kind == "cylinder" || kind == "cone") && planes == 1 && laterals == 1 {
+                    targets.push(EdgeTarget::Rim {
+                        centre: circle.center,
+                        radius: circle.radius,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
+/// Re-find `target` in an evolved B-rep. Straight edges are matched by
+/// their supporting line plus the original span (trimmed survivors stay on
+/// the line, inside the span; tangent edges created by a dress-up are
+/// offset from it). Rims are matched by centre and radius.
+fn find_target(brep: &Brep, target: &EdgeTarget) -> Option<EdgeId> {
+    for (index, edge) in brep.edges.iter().enumerate() {
+        match target {
+            EdgeTarget::Straight { a, b } => {
+                if !matches!(brep.curve(edge.curve), Some(CurveGeom::Line(_))) {
+                    continue;
+                }
+                let span = a.distance(*b);
+                let dir = (*b - *a).normalized()?;
+                let (Some(v0), Some(v1)) = (brep.vertex(edge.v0), brep.vertex(edge.v1)) else {
+                    continue;
+                };
+                let on_line = |p: Vec3| (p - *a).cross(dir).length() < EDGE_MATCH_TOL;
+                let in_span = |p: Vec3| {
+                    let along = (p - *a).dot(dir);
+                    along >= -EDGE_MATCH_TOL && along <= span + EDGE_MATCH_TOL
+                };
+                if on_line(v0.point)
+                    && on_line(v1.point)
+                    && in_span(v0.point)
+                    && in_span(v1.point)
+                    && v0.point.distance(v1.point) > Tol::STANDARD.len
+                {
+                    return Some(EdgeId(index as u32));
+                }
+            }
+            EdgeTarget::Rim { centre, radius } => {
+                if edge.v0 != edge.v1 {
+                    continue;
+                }
+                if let Some(CurveGeom::Circle(circle)) = brep.curve(edge.curve) {
+                    if circle.center.distance(*centre) < EDGE_MATCH_TOL
+                        && (circle.radius - radius).abs() < EDGE_MATCH_TOL
+                    {
+                        return Some(EdgeId(index as u32));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Build a primitive, dress its eligible edges and return the B-rep.
+///
+/// Sequential single-edge ops: after each success the target list is
+/// re-found in the new B-rep. Chamfer is strict — it is a half-space clip
+/// per edge and composes at corners, so all eligible edges must dress;
+/// a failure aborts with the kernel error (usually "size too large").
+/// Fillet skips an edge it cannot dress (the wrapped `fillet_edge` builds
+/// no corner patches where two fillets would meet, and a radius may fit
+/// one cone rim but not the other) and only errors when no edge dressed.
+///
+/// Both ops run at [`Tol::STANDARD`]: `fillet_edge` stamps `tol.len` onto
+/// the entities it builds and `validate` caps entity tolerances at
+/// `TOL_LEN_MAX`, so a coarser preview tolerance is not available there.
+/// The cost is documented on `dressup_mesh`.
+fn dressup_brep(request: &DressupRequest) -> Result<Brep, JsValue> {
+    let tol = Tol::STANDARD;
+    let brep = brep_from_spec(&request.spec)?;
+    validate(&brep).map_err(|errors| {
+        let message = errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        js_error(format!("primitive B-rep is invalid: {message}"))
+    })?;
+
+    let op_name = match request.op {
+        DressupOp::Fillet => "fillet",
+        DressupOp::Chamfer => "chamfer",
+    };
+    let targets = eligible_targets(&brep, &request.spec.kind, request.op);
+    if targets.is_empty() {
+        return Err(js_error(format!(
+            "{op_name} is not supported for primitive '{}': it has no eligible straight or rim edges \
+             (sphere and torus dress-up is not supported)",
+            request.spec.kind
+        )));
+    }
+    let total = targets.len();
+
+    let [dist1, dist2] = match request.op {
+        DressupOp::Fillet => [request.size, request.size],
+        DressupOp::Chamfer => request.distances.unwrap_or([request.size, request.size]),
+    };
+
+    let mut current = brep;
+    let mut applied = 0usize;
+    let mut first_error: Option<String> = None;
+    for (position, target) in targets.iter().enumerate() {
+        let label = format!("edge {} of {total}", position + 1);
+        let Some(edge) = find_target(&current, target) else {
+            let message =
+                format!("{op_name} failed: {label} was not found after earlier dress-ups");
+            if request.op == DressupOp::Chamfer {
+                return Err(js_error(message));
+            }
+            first_error.get_or_insert(message);
+            continue;
+        };
+        let result: Result<Brep, String> = match request.op {
+            DressupOp::Fillet => {
+                fillet_edge(&current, edge, request.size, tol).map_err(|e| e.to_string())
+            }
+            DressupOp::Chamfer => {
+                chamfer_edge(&current, edge, dist1, dist2, tol).map_err(|e| e.to_string())
+            }
+        };
+        match result {
+            Ok(next) => {
+                current = next;
+                applied += 1;
+            }
+            Err(error) => {
+                let message = format!("{op_name} failed on {label}: {error}");
+                if request.op == DressupOp::Chamfer {
+                    return Err(js_error(message));
+                }
+                first_error.get_or_insert(message);
+            }
+        }
+    }
+    if applied == 0 {
+        let detail = first_error.unwrap_or_else(|| "no eligible edge could be dressed".to_string());
+        return Err(js_error(format!(
+            "{op_name} failed on every eligible edge of '{}': {detail}",
+            request.spec.kind
+        )));
+    }
+    Ok(current)
+}
+
+fn dressup_mesh_checked(request: &DressupRequest) -> Result<Mesh, JsValue> {
+    let brep = dressup_brep(request)?;
+    let mesh = tessellate_checked(
+        &brep,
+        coarse_tol(spec_max_dimension(&request.spec)),
+        "dress-up result",
+    )?;
+    if mesh.indices.is_empty() {
+        return Err(js_error("empty result".to_string()));
+    }
+    Ok(mesh)
+}
+
+/// A primitive with filleted/chamfered edges as a coarse preview mesh.
+///
+/// `request` is a JSON string: `{"spec":{"type":"box","params":[60,40,30]},
+/// "op":"fillet","size":5}` (`size` = fillet radius, or equal-leg chamfer
+/// distance; chamfer also accepts `"distances":[d1,d2]`).
+///
+/// Eligible edges: a `box` fillet rounds its four upright edges (incident
+/// fillets would need corner patches the kernel does not build), a `box`
+/// chamfer cuts all twelve edges, and `cylinder`/`cone` dress both rim
+/// edges. `sphere`/`torus` have no eligible edges and are rejected.
+///
+/// Cost note: a straight-edge fillet assembles its end arcs from sampled
+/// segments at standard tolerance (hundreds per fillet), so filleting a
+/// box takes noticeably longer — and tessellates far denser — than a
+/// chamfer or a rim fillet. The result is still tessellated at the coarse
+/// preview tolerance; only the B-rep assembly is at standard tolerance.
+#[wasm_bindgen]
+pub fn dressup_mesh(request: &str) -> Result<MeshData, JsValue> {
+    let parsed = parse_dressup_request(request)?;
+    let mesh = dressup_mesh_checked(&parsed)?;
+    Ok(MeshData::from_mesh(&mesh))
+}
+
+/// A filleted/chamfered primitive as binary STL bytes.
+#[wasm_bindgen]
+pub fn dressup_stl(request: &str) -> Result<Vec<u8>, JsValue> {
+    let parsed = parse_dressup_request(request)?;
+    let mesh = dressup_mesh_checked(&parsed)?;
+    plumb_io::write_stl_binary(&mesh).map_err(|error| js_error(error.to_string()))
 }
