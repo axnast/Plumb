@@ -546,7 +546,7 @@ fn loop_signed_area(samples: &[BoundarySample]) -> f64 {
 /// geometry (features at least ~1e-3 in xyz) have areas many orders of
 /// magnitude larger, while degenerate out-and-back slit walks (a seam
 /// excursion to a pole, a full-circle edge alone) sit at rounding level.
-const SLIT_MIN_SIGNED_AREA: f64 = 1e-12;
+const SLIT_MIN_SIGNED_AREA: f64 = 1e-12; // numeric-const: zero-area slit/out-and-back excursion threshold (uv^2)
 
 /// Start vertex of a coedge's traversal, or `None` on a dangling reference.
 fn coedge_start(brep: &Brep, coedge_id: CoedgeId) -> Option<VertexId> {
