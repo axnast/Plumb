@@ -1330,15 +1330,23 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
         if uv.len() < 2 {
             return 0.0;
         }
+        // Period-aware: consecutive copies can sit a whole period apart in
+        // raw uv (a seam-copy junction between joined pieces, or an endpoint
+        // snapped to the loop frame's copy). The raw distance of such a
+        // segment is ~one period, which would inflate the join threshold in
+        // `join_score` by orders of magnitude and glue unrelated seam pieces
+        // whose endpoints merely lie within a period in uv.
+        let periods = face.surface.periods();
+        let step = |a: Vec2, b: Vec2| plumb_geom::wrap_delta(b - a, periods).length();
         let mut best = 0.0_f64;
         if at_start {
             for pair in uv.iter().take(4).zip(uv.iter().skip(1).take(3)) {
-                best = best.max(pair.0.distance(*pair.1));
+                best = best.max(step(*pair.0, *pair.1));
             }
         } else {
             let start = uv.len().saturating_sub(4);
             for pair in uv[start..].windows(2) {
-                best = best.max(pair[0].distance(pair[1]));
+                best = best.max(step(pair[0], pair[1]));
             }
         }
         best
