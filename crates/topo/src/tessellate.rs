@@ -132,9 +132,12 @@ pub fn tessellate(brep: &Brep, tol: Tol) -> Result<Mesh, TessError> {
                     .or_else(|| sphere_pole_grid(surface, &polygon, &ordered_points, tol.len))
         {
             // Structured-grid path for full-period parameter rectangles
-            // (torus faces, cylinder/cone laterals) and for sphere octants
+            // (torus faces, cylinder/cone laterals), partial-period
+            // parameter rectangles (torus patches, trimmed
+            // cylinder/cone/sphere panels), and for sphere octants
             // (a partial-period rectangle with one collapsed pole edge).
-            // See `structured_grid` and `sphere_pole_grid`.
+            // See `structured_grid`, `partial_rectangle_grid` and
+            // `sphere_pole_grid`.
             let base = positions.len() as u32;
             for triangle in grid_triangles {
                 let p = triangle.map(|i| grid_points[i as usize]);
@@ -923,8 +926,10 @@ type StructuredGrid = (Vec<Vec3>, Vec<Vec2>, Vec<[u32; 3]>);
 ///
 /// Detection is purely from the unwrapped loop: the span covers a full
 /// period in the periodic dimension(s) and every loop point lies on the
-/// rectangle perimeter. Returns `None` for every other face, which keeps
-/// the zip + refiner path (`sphere_pole_grid` handles sphere octants).
+/// rectangle perimeter. Partial-period rectangles (no full-period span)
+/// are delegated to `partial_rectangle_grid`. Returns `None` for every
+/// other face, which keeps the zip + refiner path (`sphere_pole_grid`
+/// handles sphere octants).
 ///
 /// Boundary segments shared with neighbouring faces are preserved exactly:
 /// grid lines include all sample parameters of external (non-seam) sides,
@@ -963,15 +968,26 @@ fn structured_grid(
         period.is_some_and(|p| span >= 0.999 * p && span <= 1.001 * p)
     };
     let (u_full, v_full) = (full(span_u, period_u), full(span_v, period_v));
-    match (period_u.is_some(), period_v.is_some()) {
-        // Full period in u, bounded or full in v: a cylinder/cone
-        // lateral, a full torus face, or a torus patch (for example a
-        // rim fillet's quarter torus). All are parameter rectangles
-        // with the u sides identified at the seam; the v sides are
-        // external unless v is also a full period.
-        (true, _) if u_full => {}
-        _ => return None,
+    // numeric-const: a span beyond this fraction of the period is over-wrapped, not a single patch
+    if period_u.is_some_and(|p| span_u > 1.001 * p) || period_v.is_some_and(|p| span_v > 1.001 * p)
+    {
+        return None;
     }
+    if !u_full {
+        // Partial-period parameter rectangle: no side is a seam of this
+        // face, so every side is external (see `partial_rectangle_grid`).
+        // A v-full-only rectangle (seam in v rather than u) keeps the
+        // zip + refiner fallback for now.
+        if v_full {
+            return None;
+        }
+        return partial_rectangle_grid(surface, polygon, points, tol_len);
+    }
+    // Full period in u, bounded or full in v: a cylinder/cone
+    // lateral, a full torus face, or a torus patch (for example a
+    // rim fillet's quarter torus). All are parameter rectangles
+    // with the u sides identified at the seam; the v sides are
+    // external unless v is also a full period.
     let (eps_u, eps_v) = (1e-6 * span_u.max(1.0), 1e-6 * span_v.max(1.0)); // numeric-const: perimeter tolerance in parameter units, scaled to the span
     let (mut bottom_u, mut top_u, mut left_v, mut right_v) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -1187,6 +1203,386 @@ fn structured_grid(
                     quad(&mut triangles, row, col);
                 }
             }
+        }
+    }
+    if triangles.is_empty()
+        || triangles
+            .iter()
+            .any(|t| t[0] == t[1] || t[1] == t[2] || t[2] == t[0])
+    {
+        return None;
+    }
+    Some((grid_points, grid_uv, triangles))
+}
+
+/// Structured-grid tessellation for a partial-period parameter
+/// rectangle: a single-loop face whose unwrapped loop samples lie on a
+/// uv-rectangle perimeter, neither span covering a full period (so no
+/// side is a seam of this same face and all four sides are external).
+/// This covers torus patches (for example a quarter-azimuth wedge
+/// patch, including one straddling the `v` wrap at `pi`, whose samples
+/// `loop_samples` has already unwrapped into a contiguous rectangle)
+/// and, generally, trimmed cylinder/cone/sphere panel faces. Sphere
+/// faces reaching a pole are rejected here (vanishing parameter
+/// metric) and keep `sphere_pole_grid`; a v-full-only rectangle is
+/// rejected by the caller and keeps the zip + refiner fallback.
+///
+/// Boundary fidelity follows `sphere_pole_grid`'s frame approach: the
+/// dense outer boundary loop carries every side's exact sample
+/// parameters and the neighbours' exact 3D sample points, an inset
+/// sparse interior rectangle carries the `(nu x nv)` grid the sagitta
+/// bound needs (`needed_segments` per direction), and a frame strip
+/// zips the two loops by a corner-normalised perimeter parameter (each
+/// side owns a quarter of `[0, 1)`). A dense x dense product grid would
+/// instead mix the opposite sides' sample parameters into each side's
+/// boundary segments and break shared edges.
+fn partial_rectangle_grid(
+    surface: &SurfaceGeom,
+    polygon: &[Vec2],
+    points: &[Vec3],
+    tol_len: f64,
+) -> Option<StructuredGrid> {
+    if polygon.len() < 4 || polygon.len() != points.len() || !(tol_len > 0.0 && tol_len.is_finite())
+    {
+        return None;
+    }
+    let umin = polygon.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let umax = polygon
+        .iter()
+        .map(|p| p.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let vmin = polygon.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+    let vmax = polygon
+        .iter()
+        .map(|p| p.y)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let (span_u, span_v) = (umax - umin, vmax - vmin);
+    if !(span_u > 0.0 && span_v > 0.0) {
+        return None;
+    }
+    let (period_u, period_v) = surface.periods();
+    // numeric-const: a span within this fraction of the period counts as full, beyond it is over-wrapped
+    let full = |span: f64, period: Option<f64>| {
+        period.is_some_and(|p| span >= 0.999 * p && span <= 1.001 * p)
+    };
+    if full(span_u, period_u)
+        || full(span_v, period_v)
+        || period_u.is_some_and(|p| span_u > 1.001 * p)
+        || period_v.is_some_and(|p| span_v > 1.001 * p)
+    {
+        return None;
+    }
+    let (eps_u, eps_v) = (1e-6 * span_u.max(1.0), 1e-6 * span_v.max(1.0)); // numeric-const: perimeter tolerance in parameter units, scaled to the span
+    let (mut bottom_u, mut top_u, mut left_v, mut right_v) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut corners = [false; 4];
+    for p in polygon {
+        let on_left = (p.x - umin).abs() <= eps_u;
+        let on_right = (p.x - umax).abs() <= eps_u;
+        let on_bottom = (p.y - vmin).abs() <= eps_v;
+        let on_top = (p.y - vmax).abs() <= eps_v;
+        if !(on_left || on_right || on_bottom || on_top) {
+            return None;
+        }
+        if on_bottom {
+            bottom_u.push(p.x);
+        }
+        if on_top {
+            top_u.push(p.x);
+        }
+        if on_left {
+            left_v.push(p.y);
+        }
+        if on_right {
+            right_v.push(p.y);
+        }
+        corners[0] |= on_left && on_bottom;
+        corners[1] |= on_right && on_bottom;
+        corners[2] |= on_right && on_top;
+        corners[3] |= on_left && on_top;
+    }
+    if bottom_u.len() < 2
+        || top_u.len() < 2
+        || left_v.len() < 2
+        || right_v.len() < 2
+        || !corners.iter().all(|&present| present)
+    {
+        return None;
+    }
+    // A pole/apex on the loop is not a regular grid (`sphere_pole_grid`
+    // owns sphere poles); threshold mirrors `loop_samples`.
+    const DEGENERATE_METRIC: f64 = 1e-9; // numeric-const: relative degeneracy threshold for the parameter metric
+    let max_metric = polygon
+        .iter()
+        .map(|&p| surface.param_metric(p))
+        .fold(0.0_f64, f64::max);
+    if max_metric <= 0.0
+        || polygon
+            .iter()
+            .any(|&p| surface.param_metric(p) <= max_metric * DEGENERATE_METRIC)
+    {
+        return None;
+    }
+    let area2: f64 = (0..polygon.len())
+        .map(|i| polygon[i].cross(polygon[(i + 1) % polygon.len()]))
+        .sum();
+    if area2 == 0.0 {
+        return None;
+    }
+    let ccw = area2 > 0.0;
+
+    // Side boundary samples, deduplicated as `grid_lines` welds them.
+    let weld_u = 1e-10 * span_u.max(1.0); // numeric-const: weld scale for near-identical sample parameters
+    let weld_v = 1e-10 * span_v.max(1.0); // numeric-const: weld scale for near-identical sample parameters
+    let mut bottom_boundary = dedupe_sorted(bottom_u.clone(), weld_u);
+    let mut top_boundary = dedupe_sorted(top_u.clone(), weld_u);
+    let mut left_boundary = dedupe_sorted(left_v.clone(), weld_v);
+    let mut right_boundary = dedupe_sorted(right_v.clone(), weld_v);
+    if bottom_boundary.len() < 2
+        || top_boundary.len() < 2
+        || left_boundary.len() < 2
+        || right_boundary.len() < 2
+    {
+        return None;
+    }
+    bottom_boundary[0] = umin;
+    *bottom_boundary.last_mut()? = umax;
+    top_boundary[0] = umin;
+    *top_boundary.last_mut()? = umax;
+    left_boundary[0] = vmin;
+    *left_boundary.last_mut()? = vmax;
+    right_boundary[0] = vmin;
+    *right_boundary.last_mut()? = vmax;
+
+    // numeric-const: refuse absurd grids rather than exhaust memory
+    const MAX_GRID_POINTS: usize = 4_000_000;
+    let outer_estimate =
+        bottom_boundary.len() + top_boundary.len() + left_boundary.len() + right_boundary.len();
+    if outer_estimate > MAX_GRID_POINTS {
+        return None;
+    }
+
+    // Sparse interior spacing from the sagitta sampled along grid lines,
+    // halved: the frame triangles span a full sparse cell diagonally, as
+    // in `sphere_pole_grid`.
+    let target = tol_len * 0.5; // numeric-const: sagitta target for the rectangle grid, tightened so frame diagonals stay within tolerance
+    let n_u = needed_segments(surface, umin, umax, vmin, vmax, true, target)?;
+    let n_v = needed_segments(surface, umin, umax, vmin, vmax, false, target)?;
+    let h_u = span_u / n_u as f64;
+    let h_v = span_v / n_v as f64;
+
+    let mut u_boundary_all = bottom_u.clone();
+    u_boundary_all.extend(top_u.iter().copied());
+    let mut v_boundary_all = left_v.clone();
+    v_boundary_all.extend(right_v.iter().copied());
+    let mut u_sparse = grid_lines(umin, umax, &u_boundary_all, h_u, false);
+    if u_sparse.len() < 4 {
+        // numeric-const: at least three sparse segments, so the inset frame has interior lines
+        u_sparse = grid_lines(umin, umax, &u_boundary_all, span_u / 3.0, false);
+    }
+    let mut v_sparse = grid_lines(vmin, vmax, &v_boundary_all, h_v, false);
+    if v_sparse.len() < 4 {
+        // numeric-const: at least three sparse segments, so the inset frame has interior lines
+        v_sparse = grid_lines(vmin, vmax, &v_boundary_all, span_v / 3.0, false);
+    }
+    if u_sparse.len() < 4 || v_sparse.len() < 4 {
+        return None;
+    }
+    let (inner_u, inner_v) = (
+        &u_sparse[1..u_sparse.len() - 1],
+        &v_sparse[1..v_sparse.len() - 1],
+    );
+    let (inner_cols, inner_rows) = (inner_u.len(), inner_v.len());
+    if inner_cols
+        .checked_mul(inner_rows)
+        .and_then(|count| count.checked_add(outer_estimate))
+        .is_none_or(|total| total > MAX_GRID_POINTS)
+    {
+        return None;
+    }
+
+    // Dense outer boundary vertices, corners shared between their sides.
+    let mut grid_points: Vec<Vec3> = Vec::new();
+    let mut grid_uv: Vec<Vec2> = Vec::new();
+    let mut bottom_idx: Vec<u32> = Vec::with_capacity(bottom_boundary.len());
+    for &u in &bottom_boundary {
+        let uv = Vec2::new(u, vmin);
+        bottom_idx.push(grid_points.len() as u32);
+        grid_uv.push(uv);
+        grid_points.push(surface.eval(uv));
+    }
+    let mut top_idx: Vec<u32> = Vec::with_capacity(top_boundary.len());
+    for &u in &top_boundary {
+        let uv = Vec2::new(u, vmax);
+        top_idx.push(grid_points.len() as u32);
+        grid_uv.push(uv);
+        grid_points.push(surface.eval(uv));
+    }
+    let mut left_idx: Vec<u32> = Vec::with_capacity(left_boundary.len());
+    left_idx.push(bottom_idx[0]);
+    for &v in &left_boundary[1..left_boundary.len() - 1] {
+        let uv = Vec2::new(umin, v);
+        left_idx.push(grid_points.len() as u32);
+        grid_uv.push(uv);
+        grid_points.push(surface.eval(uv));
+    }
+    left_idx.push(top_idx[0]);
+    let mut right_idx: Vec<u32> = Vec::with_capacity(right_boundary.len());
+    right_idx.push(*bottom_idx.last().expect("non-empty bottom"));
+    for &v in &right_boundary[1..right_boundary.len() - 1] {
+        let uv = Vec2::new(umax, v);
+        right_idx.push(grid_points.len() as u32);
+        grid_uv.push(uv);
+        grid_points.push(surface.eval(uv));
+    }
+    right_idx.push(*top_idx.last().expect("non-empty top"));
+
+    // Boundary vertices carry the neighbours' exact sample points.
+    for (p, point) in polygon.iter().zip(points) {
+        if (p.y - vmin).abs() <= eps_v
+            && let Some(col) = nearest_line_index(&bottom_boundary, p.x, eps_u)
+        {
+            grid_points[bottom_idx[col] as usize] = *point;
+        }
+        if (p.y - vmax).abs() <= eps_v
+            && let Some(col) = nearest_line_index(&top_boundary, p.x, eps_u)
+        {
+            grid_points[top_idx[col] as usize] = *point;
+        }
+        if (p.x - umin).abs() <= eps_u
+            && let Some(row) = nearest_line_index(&left_boundary, p.y, eps_v)
+        {
+            grid_points[left_idx[row] as usize] = *point;
+        }
+        if (p.x - umax).abs() <= eps_u
+            && let Some(row) = nearest_line_index(&right_boundary, p.y, eps_v)
+        {
+            grid_points[right_idx[row] as usize] = *point;
+        }
+    }
+
+    // Sparse interior grid on the inset rectangle.
+    let mut inner_grid: Vec<Vec<u32>> = Vec::with_capacity(inner_rows);
+    for &v in inner_v {
+        let mut row: Vec<u32> = Vec::with_capacity(inner_cols);
+        for &u in inner_u {
+            let uv = Vec2::new(u, v);
+            let index = grid_points.len() as u32;
+            grid_uv.push(uv);
+            grid_points.push(surface.eval(uv));
+            row.push(index);
+        }
+        inner_grid.push(row);
+    }
+
+    // Loops for the frame strip, counter-clockwise in (u, v) starting at
+    // their bottom-left corners, tagged with a corner-normalised
+    // perimeter parameter s in [0, 1): each side owns a quarter.
+    let (mut outer_loop, mut outer_s) = (Vec::new(), Vec::new());
+    for (k, &u) in bottom_boundary.iter().enumerate() {
+        outer_loop.push(bottom_idx[k]);
+        outer_s.push(0.25 * (u - umin) / span_u);
+    }
+    for k in 1..right_boundary.len() {
+        outer_loop.push(right_idx[k]);
+        outer_s.push(0.25 + 0.25 * (right_boundary[k] - vmin) / span_v);
+    }
+    for k in (0..top_boundary.len() - 1).rev() {
+        outer_loop.push(top_idx[k]);
+        outer_s.push(0.5 + 0.25 * (umax - top_boundary[k]) / span_u);
+    }
+    for k in (1..left_boundary.len() - 1).rev() {
+        outer_loop.push(left_idx[k]);
+        outer_s.push(0.75 + 0.25 * (vmax - left_boundary[k]) / span_v);
+    }
+
+    let (inner_u0, inner_u1) = (inner_u[0], inner_u[inner_cols - 1]);
+    let (inner_v0, inner_v1) = (inner_v[0], inner_v[inner_rows - 1]);
+    let (mut inner_loop, mut inner_s) = (Vec::new(), Vec::new());
+    for c in 0..inner_cols {
+        inner_loop.push(inner_grid[0][c]);
+        inner_s.push(0.25 * (inner_u[c] - inner_u0) / (inner_u1 - inner_u0));
+    }
+    for r in 1..inner_rows {
+        inner_loop.push(inner_grid[r][inner_cols - 1]);
+        inner_s.push(0.25 + 0.25 * (inner_v[r] - inner_v0) / (inner_v1 - inner_v0));
+    }
+    for c in (0..inner_cols - 1).rev() {
+        inner_loop.push(inner_grid[inner_rows - 1][c]);
+        inner_s.push(0.5 + 0.25 * (inner_u1 - inner_u[c]) / (inner_u1 - inner_u0));
+    }
+    for r in (1..inner_rows - 1).rev() {
+        inner_loop.push(inner_grid[r][0]);
+        inner_s.push(0.75 + 0.25 * (inner_v1 - inner_v[r]) / (inner_v1 - inner_v0));
+    }
+
+    let mut triangles: Vec<[u32; 3]> = Vec::new();
+    // Interior sparse grid quads.
+    for r in 0..inner_rows - 1 {
+        for c in 0..inner_cols - 1 {
+            let (a, b, cc, d) = (
+                inner_grid[r][c],
+                inner_grid[r][c + 1],
+                inner_grid[r + 1][c + 1],
+                inner_grid[r + 1][c],
+            );
+            triangles.push(oriented_tri(a, b, cc, ccw));
+            triangles.push(oriented_tri(a, cc, d, ccw));
+        }
+    }
+    // Frame strip: zip the two loops by advancing whichever loop's next
+    // point has the smaller perimeter parameter.
+    let (outer_n, inner_n) = (outer_loop.len(), inner_loop.len());
+    let (mut oi, mut ii) = (0_usize, 0_usize);
+    let (mut o_base, mut i_base) = (0.0_f64, 0.0_f64);
+    let (mut o_adv, mut i_adv) = (0_usize, 0_usize);
+    while o_adv < outer_n || i_adv < inner_n {
+        let o_next_s = if o_adv >= outer_n {
+            f64::INFINITY
+        } else if oi + 1 < outer_n {
+            o_base + outer_s[oi + 1]
+        } else {
+            o_base + 1.0
+        };
+        let i_next_s = if i_adv >= inner_n {
+            f64::INFINITY
+        } else if ii + 1 < inner_n {
+            i_base + inner_s[ii + 1]
+        } else {
+            i_base + 1.0
+        };
+        let (o_cur, i_cur) = (outer_loop[oi], inner_loop[ii]);
+        if o_next_s < i_next_s {
+            let o_next = outer_loop[(oi + 1) % outer_n];
+            triangles.push(oriented_tri(o_cur, o_next, i_cur, ccw));
+            oi = (oi + 1) % outer_n;
+            if oi == 0 {
+                o_base += 1.0;
+            }
+            o_adv += 1;
+        } else if i_next_s < o_next_s {
+            let i_next = inner_loop[(ii + 1) % inner_n];
+            triangles.push(oriented_tri(o_cur, i_next, i_cur, ccw));
+            ii = (ii + 1) % inner_n;
+            if ii == 0 {
+                i_base += 1.0;
+            }
+            i_adv += 1;
+        } else {
+            let o_next = outer_loop[(oi + 1) % outer_n];
+            let i_next = inner_loop[(ii + 1) % inner_n];
+            triangles.push(oriented_tri(o_cur, o_next, i_next, ccw));
+            triangles.push(oriented_tri(o_cur, i_next, i_cur, ccw));
+            oi = (oi + 1) % outer_n;
+            if oi == 0 {
+                o_base += 1.0;
+            }
+            o_adv += 1;
+            ii = (ii + 1) % inner_n;
+            if ii == 0 {
+                i_base += 1.0;
+            }
+            i_adv += 1;
         }
     }
     if triangles.is_empty()
@@ -1856,9 +2252,8 @@ mod tests {
 /// sphere octant, a torus patch closed by planes, and a hollow tube.
 /// Each is validated (exact mass vs analytic) and tessellated at both
 /// audit tolerances, asserting watertightness, mesh validity and signed
-/// volume within 1% of the analytic volume. Case B's tessellation is
-/// currently ignored: it exposes a zip+refiner defect on partial-period
-/// torus patches (see that test).
+/// volume within 1% of the analytic volume. Case B's partial-period
+/// torus patches go through the structured frame grid (see that test).
 #[cfg(test)]
 mod arrangement_shape_tests {
     use super::*;
@@ -2293,13 +2688,20 @@ mod arrangement_shape_tests {
     }
 
     #[test]
-    #[ignore = "known defect: zip+refiner mishandles partial-period torus patches (probe 2026-12-13: full solid 363k tris/not watertight/+7.1% vol at 1e-3, 1.48M tris/-26% at 1e-4; outer patch alone 332k tris at 1e-3, inner patch degenerate triangles)"]
     fn case_b_torus_patch_wedge_tessellates() {
-        // Desired behaviour once a structured/patch path covers
-        // partial-period torus rectangles (see `structured_grid`'s
-        // full-period-u requirement and `sphere_pole_grid`): watertight,
-        // valid, signed volume within 1% at both audit tolerances.
+        // Partial-period torus rectangles go through the structured
+        // frame grid (`partial_rectangle_grid`, via `structured_grid`):
+        // watertight, valid, signed volume within 1% at both audit
+        // tolerances, with a sane triangle count at the coarse tolerance
+        // (the previous zip+refiner path emitted ~363k triangles there).
         let (brep, analytic) = case_b_torus_wedge();
+        let coarse = Tol::new(1e-3, TOL_ANG); // numeric-const: audit tolerance 1e-3 mm
+        let mesh = tessellate(&brep, coarse).expect("case B coarse tessellation");
+        assert!(
+            mesh.triangle_count() < 200_000, // numeric-const: triangle-count tripwire at 1e-3 for this wedge
+            "B-torus-wedge tol=1e-3: {} triangles exceeds tripwire",
+            mesh.triangle_count()
+        );
         tessellate_case("B-torus-wedge", &brep, analytic);
     }
 }
