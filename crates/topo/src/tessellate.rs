@@ -1850,3 +1850,456 @@ mod tests {
         );
     }
 }
+
+/// Hand-built arrangement-shaped solids (boolean-result shapes built with
+/// the topo builder only, since topo cannot depend on ops): a trimmed
+/// sphere octant, a torus patch closed by planes, and a hollow tube.
+/// Each is validated (exact mass vs analytic) and tessellated at both
+/// audit tolerances, asserting watertightness, mesh validity and signed
+/// volume within 1% of the analytic volume. Case B's tessellation is
+/// currently ignored: it exposes a zip+refiner defect on partial-period
+/// torus patches (see that test).
+#[cfg(test)]
+mod arrangement_shape_tests {
+    use super::*;
+    use crate::brep::{BrepBuilder, VertexId};
+    use crate::geom::CurveGeom;
+    use plumb_geom::{Circle, Cylinder, Line, Plane, Sphere, Torus};
+    use plumb_math::{TOL_ANG, TOL_LEN};
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
+
+    fn vtx(b: &mut BrepBuilder, p: Vec3) -> VertexId {
+        b.add_vertex(p, TOL_LEN)
+    }
+
+    fn line_edge(b: &mut BrepBuilder, p0: Vec3, va: VertexId, vb: VertexId) -> EdgeId {
+        let line = Line::new(p0, b.brep().vertices[vb.index()].point - p0).unwrap();
+        let curve = b.add_curve(CurveGeom::Line(line));
+        let len = p0.distance(b.brep().vertices[vb.index()].point);
+        b.add_edge(curve, va, vb, 0.0, len, TOL_LEN)
+    }
+
+    fn circle_edge(
+        b: &mut BrepBuilder,
+        center: Vec3,
+        u: Vec3,
+        v: Vec3,
+        radius: f64,
+        va: VertexId,
+        vb: VertexId,
+        t0: f64,
+        t1: f64,
+    ) -> EdgeId {
+        let curve = b.add_curve(CurveGeom::Circle(Circle {
+            center,
+            u_axis: u,
+            v_axis: v,
+            radius,
+        }));
+        b.add_edge(curve, va, vb, t0, t1, TOL_LEN)
+    }
+
+    fn plane_surface(b: &mut BrepBuilder, origin: Vec3, normal: Vec3) -> crate::SurfaceId {
+        b.add_surface(SurfaceGeom::Plane(
+            Plane::from_normal(origin, normal).unwrap(),
+        ))
+    }
+
+    fn validate_case(name: &str, brep: &Brep, analytic_volume: f64, genus: i64) -> f64 {
+        let validation =
+            crate::validate::validate(brep).unwrap_or_else(|e| panic!("{name} validate: {e:?}"));
+        assert_eq!(validation.shells.len(), 1, "{name}");
+        assert_eq!(validation.shells[0].genus, genus, "{name}");
+        let mass_re = (validation.mass.volume - analytic_volume).abs() / analytic_volume;
+        assert!(
+            mass_re < 1e-6, // numeric-const: exact-mass gate for hand-built solids
+            "{name}: mass volume {} vs analytic {analytic_volume} rel err {mass_re:e}",
+            validation.mass.volume
+        );
+        validation.mass.volume
+    }
+
+    fn tessellate_case(name: &str, brep: &Brep, analytic_volume: f64) {
+        for len in [1e-3_f64, 1e-4] {
+            // numeric-const: audit tolerances 1e-3 and 1e-4 mm
+            let tol = Tol::new(len, TOL_ANG);
+            let mesh = tessellate(brep, tol).unwrap_or_else(|e| panic!("{name} tol={len:e}: {e}"));
+            let rel = (mesh.signed_volume() - analytic_volume).abs() / analytic_volume;
+            assert!(
+                mesh.is_watertight(),
+                "{name} tol={len:e}: not watertight ({} tris, signed vol {}, analytic {analytic_volume})",
+                mesh.triangle_count(),
+                mesh.signed_volume()
+            );
+            assert!(
+                mesh.validate().is_ok(),
+                "{name} tol={len:e}: mesh invalid: {:?}",
+                mesh.validate()
+            );
+            assert!(
+                rel < 1e-2, // numeric-const: 1% signed-volume gate
+                "{name} tol={len:e}: signed volume {} vs analytic {analytic_volume} rel err {rel:e}",
+                mesh.signed_volume()
+            );
+        }
+    }
+
+    fn check_case(name: &str, brep: &Brep, analytic_volume: f64, genus: i64) {
+        validate_case(name, brep, analytic_volume, genus);
+        tessellate_case(name, brep, analytic_volume);
+    }
+
+    /// Case A: ball octant {x,y,z >= 0} cap radius R: one sphere octant
+    /// face (equator + two meridians meeting at the pole) closed by three
+    /// quarter-disk plane faces through the origin.
+    fn sphere_octant_solid(radius: f64) -> Brep {
+        let r = radius;
+        let origin = Vec3::ZERO;
+        let a_pt = Vec3::new(r, 0.0, 0.0);
+        let b_pt = Vec3::new(0.0, r, 0.0);
+        let n_pt = Vec3::new(0.0, 0.0, r);
+        let mut b = BrepBuilder::new();
+        let o = vtx(&mut b, origin);
+        let va = vtx(&mut b, a_pt);
+        let vb = vtx(&mut b, b_pt);
+        let vn = vtx(&mut b, n_pt);
+        let eq = circle_edge(&mut b, origin, Vec3::X, Vec3::Y, r, va, vb, 0.0, FRAC_PI_2);
+        let ma = circle_edge(&mut b, origin, Vec3::X, Vec3::Z, r, va, vn, 0.0, FRAC_PI_2);
+        let mb = circle_edge(&mut b, origin, Vec3::Y, Vec3::Z, r, vb, vn, 0.0, FRAC_PI_2);
+        let loa = line_edge(&mut b, origin, o, va);
+        let lob = line_edge(&mut b, origin, o, vb);
+        let lon = line_edge(&mut b, origin, o, vn);
+
+        let sphere_surface = b.add_surface(SurfaceGeom::Sphere(Sphere::new(origin, r).unwrap()));
+        let sphere_loop = b.add_loop(&[(eq, true), (mb, true), (ma, false)]);
+        let sphere_face = b.add_face(sphere_surface, true, &[sphere_loop], TOL_LEN);
+
+        // z=0 quarter disk, outward -Z: A -> O -> B -> arc -> A.
+        let bot_surf = plane_surface(&mut b, origin, -Vec3::Z);
+        let bot_loop = b.add_loop(&[(loa, false), (lob, true), (eq, false)]);
+        let bot_face = b.add_face(bot_surf, true, &[bot_loop], TOL_LEN);
+        // y=0 quarter disk, outward -Y: O -> A -> N -> O.
+        let y_surf = plane_surface(&mut b, origin, -Vec3::Y);
+        let y_loop = b.add_loop(&[(loa, true), (ma, true), (lon, false)]);
+        let y_face = b.add_face(y_surf, true, &[y_loop], TOL_LEN);
+        // x=0 quarter disk, outward -X: O -> N -> B -> O.
+        let x_surf = plane_surface(&mut b, origin, -Vec3::X);
+        let x_loop = b.add_loop(&[(lon, true), (mb, false), (lob, false)]);
+        let x_face = b.add_face(x_surf, true, &[x_loop], TOL_LEN);
+
+        b.add_shell(&[sphere_face, bot_face, y_face, x_face], true);
+        b.finish().unwrap()
+    }
+
+    #[test]
+    fn case_a_sphere_octant_patch() {
+        let r = 2.0_f64; // numeric-const: octant radius
+        let brep = sphere_octant_solid(r);
+        assert_eq!(brep.faces.len(), 4);
+        let analytic = PI * r * r * r / 6.0;
+        check_case("A-sphere-octant", &brep, analytic, 0);
+    }
+
+    /// Case C: hollow tube (annular cylinder) from two lateral cylinder
+    /// faces and two plane annulus caps (outer loop + hole loop each).
+    fn tube_solid(r_out: f64, r_in: f64, height: f64) -> Brep {
+        let h = height;
+        let mut b = BrepBuilder::new();
+        let ob_pt = Vec3::new(r_out, 0.0, 0.0);
+        let ot_pt = Vec3::new(r_out, 0.0, h);
+        let ib_pt = Vec3::new(r_in, 0.0, 0.0);
+        let it_pt = Vec3::new(r_in, 0.0, h);
+        let vob = vtx(&mut b, ob_pt);
+        let vot = vtx(&mut b, ot_pt);
+        let vib = vtx(&mut b, ib_pt);
+        let vit = vtx(&mut b, it_pt);
+        let eob = circle_edge(
+            &mut b,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            r_out,
+            vob,
+            vob,
+            0.0,
+            TAU,
+        );
+        let eot = circle_edge(
+            &mut b,
+            Vec3::new(0.0, 0.0, h),
+            Vec3::X,
+            Vec3::Y,
+            r_out,
+            vot,
+            vot,
+            0.0,
+            TAU,
+        );
+        let eib = circle_edge(
+            &mut b,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            r_in,
+            vib,
+            vib,
+            0.0,
+            TAU,
+        );
+        let eit = circle_edge(
+            &mut b,
+            Vec3::new(0.0, 0.0, h),
+            Vec3::X,
+            Vec3::Y,
+            r_in,
+            vit,
+            vit,
+            0.0,
+            TAU,
+        );
+        let so = line_edge(&mut b, ob_pt, vob, vot);
+        let si = line_edge(&mut b, ib_pt, vib, vit);
+
+        let outer_surf = b.add_surface(SurfaceGeom::Cylinder(Cylinder {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius: r_out,
+            e1: Vec3::X,
+            e2: Vec3::Y,
+        }));
+        let outer_loop = b.add_loop(&[(eob, true), (so, true), (eot, false), (so, false)]);
+        let outer_face = b.add_face(outer_surf, true, &[outer_loop], TOL_LEN);
+
+        // Inner lateral: solid outward is -radial, so same_sense=false and
+        // the (u, v) loop runs clockwise.
+        let inner_surf = b.add_surface(SurfaceGeom::Cylinder(Cylinder {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius: r_in,
+            e1: Vec3::X,
+            e2: Vec3::Y,
+        }));
+        let inner_loop = b.add_loop(&[(si, true), (eit, true), (si, false), (eib, false)]);
+        let inner_face = b.add_face(inner_surf, false, &[inner_loop], TOL_LEN);
+
+        // Top annulus cap, outward +Z: outer CCW, hole CW.
+        let top_surf = plane_surface(&mut b, Vec3::new(0.0, 0.0, h), Vec3::Z);
+        let top_outer = b.add_loop(&[(eot, true)]);
+        let top_hole = b.add_loop(&[(eit, false)]);
+        let top_face = b.add_face(top_surf, true, &[top_outer, top_hole], TOL_LEN);
+        // Bottom annulus cap, outward -Z: outer CW from above, hole CCW.
+        let bot_surf = plane_surface(&mut b, Vec3::ZERO, -Vec3::Z);
+        let bot_outer = b.add_loop(&[(eob, false)]);
+        let bot_hole = b.add_loop(&[(eib, true)]);
+        let bot_face = b.add_face(bot_surf, true, &[bot_outer, bot_hole], TOL_LEN);
+
+        b.add_shell(&[outer_face, inner_face, top_face, bot_face], true);
+        b.finish().unwrap()
+    }
+
+    #[test]
+    fn case_c_hollow_tube() {
+        let (r_out, r_in, h) = (2.5_f64, 1.0_f64, 4.0_f64); // numeric-const: tube radii/height
+        let brep = tube_solid(r_out, r_in, h);
+        assert_eq!(brep.faces.len(), 4);
+        let analytic = PI * (r_out * r_out - r_in * r_in) * h;
+        check_case("C-hollow-tube", &brep, analytic, 1);
+    }
+
+    /// Case B: torus solid cut by the slab |z| <= r sin(a) and the
+    /// azimuthal wedge 0 <= u <= pi/2. Boundary: outer torus patch
+    /// (v in [-a, a]), inner torus patch (v in [pi-a, pi+a]), top and
+    /// bottom annular-sector planes, and the two wedge planes. This is
+    /// the arrangement shape ops would produce for a torus clipped by
+    /// three planes, rebuilt by hand.
+    fn torus_wedge_solid(major: f64, minor: f64) -> Brep {
+        let (maj, min) = (major, minor);
+        let a = FRAC_PI_4;
+        let (sin_a, cos_a) = a.sin_cos();
+        let rho_o = maj + min * cos_a;
+        let rho_i = maj - min * cos_a;
+        let zt = min * sin_a;
+        // Vertex order: 0 u0/top/outer, 1 u0/top/inner, 2 u0/bot/outer,
+        // 3 u0/bot/inner, 4 u90/top/outer, 5 u90/top/inner,
+        // 6 u90/bot/outer, 7 u90/bot/inner.
+        let pts = [
+            Vec3::new(rho_o, 0.0, zt),
+            Vec3::new(rho_i, 0.0, zt),
+            Vec3::new(rho_o, 0.0, -zt),
+            Vec3::new(rho_i, 0.0, -zt),
+            Vec3::new(0.0, rho_o, zt),
+            Vec3::new(0.0, rho_i, zt),
+            Vec3::new(0.0, rho_o, -zt),
+            Vec3::new(0.0, rho_i, -zt),
+        ];
+        let mut b = BrepBuilder::new();
+        let vs: Vec<VertexId> = pts.iter().map(|&p| vtx(&mut b, p)).collect();
+        let top_c = Vec3::new(0.0, 0.0, zt);
+        let bot_c = Vec3::new(0.0, 0.0, -zt);
+        // Torus patch boundary arcs (circles in the top/bottom planes).
+        let eot = circle_edge(
+            &mut b,
+            top_c,
+            Vec3::X,
+            Vec3::Y,
+            rho_o,
+            vs[0],
+            vs[4],
+            0.0,
+            FRAC_PI_2,
+        );
+        let eob = circle_edge(
+            &mut b,
+            bot_c,
+            Vec3::X,
+            Vec3::Y,
+            rho_o,
+            vs[2],
+            vs[6],
+            0.0,
+            FRAC_PI_2,
+        );
+        let eit = circle_edge(
+            &mut b,
+            top_c,
+            Vec3::X,
+            Vec3::Y,
+            rho_i,
+            vs[1],
+            vs[5],
+            0.0,
+            FRAC_PI_2,
+        );
+        let eib = circle_edge(
+            &mut b,
+            bot_c,
+            Vec3::X,
+            Vec3::Y,
+            rho_i,
+            vs[3],
+            vs[7],
+            0.0,
+            FRAC_PI_2,
+        );
+        // Meridian arcs in the wedge planes: tube circles at u=0 and u=pi/2.
+        let eo0 = circle_edge(
+            &mut b,
+            Vec3::new(maj, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Z,
+            min,
+            vs[2],
+            vs[0],
+            -a,
+            a,
+        );
+        let eo90 = circle_edge(
+            &mut b,
+            Vec3::new(0.0, maj, 0.0),
+            Vec3::Y,
+            Vec3::Z,
+            min,
+            vs[6],
+            vs[4],
+            -a,
+            a,
+        );
+        let ei0 = circle_edge(
+            &mut b,
+            Vec3::new(maj, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Z,
+            min,
+            vs[1],
+            vs[3],
+            PI - a,
+            PI + a,
+        );
+        let ei90 = circle_edge(
+            &mut b,
+            Vec3::new(0.0, maj, 0.0),
+            Vec3::Y,
+            Vec3::Z,
+            min,
+            vs[5],
+            vs[7],
+            PI - a,
+            PI + a,
+        );
+        // Radial plane edges at the four slab corners.
+        let rt0 = line_edge(&mut b, pts[1], vs[1], vs[0]);
+        let rt90 = line_edge(&mut b, pts[5], vs[5], vs[4]);
+        let rb0 = line_edge(&mut b, pts[3], vs[3], vs[2]);
+        let rb90 = line_edge(&mut b, pts[7], vs[7], vs[6]);
+
+        let torus_surf = b.add_surface(SurfaceGeom::Torus(Torus {
+            center: Vec3::ZERO,
+            axis: Vec3::Z,
+            major: maj,
+            minor: min,
+            e1: Vec3::X,
+            e2: Vec3::Y,
+        }));
+        // Outer patch, CCW in (u, v): bottom arc, up the pi/2 meridian,
+        // top arc reversed, u=0 meridian reversed.
+        let outer_loop = b.add_loop(&[(eob, true), (eo90, true), (eot, false), (eo0, false)]);
+        let outer_face = b.add_face(torus_surf, true, &[outer_loop], TOL_LEN);
+        // Inner patch, CCW in (u, v) over v in [pi-a, pi+a].
+        let inner_loop = b.add_loop(&[(eit, true), (ei90, true), (eib, false), (ei0, false)]);
+        let inner_face = b.add_face(torus_surf, true, &[inner_loop], TOL_LEN);
+        // Top sector plane, outward +Z.
+        let top_surf = plane_surface(&mut b, top_c, Vec3::Z);
+        let top_loop = b.add_loop(&[(eot, true), (rt90, false), (eit, false), (rt0, true)]);
+        let top_face = b.add_face(top_surf, true, &[top_loop], TOL_LEN);
+        // Bottom sector plane, outward -Z.
+        let bot_surf = plane_surface(&mut b, bot_c, -Vec3::Z);
+        let bot_loop = b.add_loop(&[(eob, false), (rb0, false), (eib, true), (rb90, true)]);
+        let bot_face = b.add_face(bot_surf, true, &[bot_loop], TOL_LEN);
+        // Wedge plane u=0 (y=0), outward -Y.
+        let w0_surf = plane_surface(&mut b, Vec3::new(maj, 0.0, 0.0), -Vec3::Y);
+        let w0_loop = b.add_loop(&[(eo0, true), (rt0, false), (ei0, true), (rb0, true)]);
+        let w0_face = b.add_face(w0_surf, true, &[w0_loop], TOL_LEN);
+        // Wedge plane u=pi/2 (x=0), outward -X.
+        let w90_surf = plane_surface(&mut b, Vec3::new(0.0, maj, 0.0), -Vec3::X);
+        let w90_loop = b.add_loop(&[(rb90, false), (ei90, false), (rt90, true), (eo90, false)]);
+        let w90_face = b.add_face(w90_surf, true, &[w90_loop], TOL_LEN);
+
+        b.add_shell(
+            &[
+                outer_face, inner_face, top_face, bot_face, w0_face, w90_face,
+            ],
+            true,
+        );
+        b.finish().unwrap()
+    }
+
+    fn case_b_torus_wedge() -> (Brep, f64) {
+        let (major, minor) = (3.0_f64, 1.0_f64); // numeric-const: torus radii
+        let brep = torus_wedge_solid(major, minor);
+        assert_eq!(brep.faces.len(), 6);
+        // Quarter-azimuth torus slab |z| <= r sin(pi/4):
+        // V = pi * R * r^2 * (a + sin a cos a), a = pi/4.
+        let a = FRAC_PI_4;
+        let analytic = PI * major * minor * minor * (a + a.sin() * a.cos());
+        (brep, analytic)
+    }
+
+    #[test]
+    fn case_b_torus_patch_wedge_validates() {
+        // The hand-built arrangement shape itself is sound: it validates
+        // and its exact mass matches the analytic slab volume.
+        let (brep, analytic) = case_b_torus_wedge();
+        validate_case("B-torus-wedge", &brep, analytic, 0);
+    }
+
+    #[test]
+    #[ignore = "known defect: zip+refiner mishandles partial-period torus patches (probe 2026-12-13: full solid 363k tris/not watertight/+7.1% vol at 1e-3, 1.48M tris/-26% at 1e-4; outer patch alone 332k tris at 1e-3, inner patch degenerate triangles)"]
+    fn case_b_torus_patch_wedge_tessellates() {
+        // Desired behaviour once a structured/patch path covers
+        // partial-period torus rectangles (see `structured_grid`'s
+        // full-period-u requirement and `sphere_pole_grid`): watertight,
+        // valid, signed volume within 1% at both audit tolerances.
+        let (brep, analytic) = case_b_torus_wedge();
+        tessellate_case("B-torus-wedge", &brep, analytic);
+    }
+}
