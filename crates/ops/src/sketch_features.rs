@@ -10,12 +10,16 @@
 //! * [`Wire::Circle`] profiles extrude as exact analytic cylinders
 //!   ([`plumb_topo::cylinder_brep`], translated so the sketch centre lands
 //!   at `(cx, cy)` and the solid spans `z = 0..depth`).
-//! * A `Circle` wire cannot revolve in this slice: revolving the full
-//!   circle outline about the Y axis would generate a torus (or a
-//!   self-intersecting spindle torus when the circle crosses the axis),
-//!   but [`revolve_wire`] only accepts polygons, so the case is rejected
-//!   with [`SketchFeatureError::UnsupportedCircleRevolve`] rather than
-//!   silently discretising the circle into a faceted profile.
+//! * A lone `Circle` wire cannot revolve via [`revolve_sketch`]: that
+//!   single-wire entry point only accepts polygons and rejects circles
+//!   with [`SketchFeatureError::UnsupportedCircleRevolve`].
+//!   [`revolve_sketch_holes`] does support circle wires: a circle through
+//!   `(cx, cy)` with radius `r` becomes the analytic torus obtained by
+//!   revolving its disk about the Y axis (major radius `cx`, minor
+//!   radius `r`, centre `(0, cy, 0)`, axis `+Y`). A circle centred at
+//!   negative `cx`, or one crossing the axis (`cx - r < -tol.len`), would
+//!   give a spindle/self-intersecting torus and is rejected with
+//!   [`SketchFeatureError::CircleCrossesAxis`].
 //!
 //! [`extrude_sketch_general`] additionally extrudes the single wire in an
 //! arbitrary frame (see [`crate::features::sweep_wire`]): polygon wires are
@@ -24,14 +28,15 @@
 //! (see its docs for the exact semantics/limits).
 //!
 //! Only one closed wire is supported by [`extrude_sketch`]/[`revolve_sketch`]
-//! (see [`plumb_sketch::extract_wire`]). [`extrude_sketch_holes`] additionally
-//! handles multi-loop sketches (holes and disjoint outers, classified by
-//! [`plumb_sketch::extract_wires`]) by extruding each outer, subtracting its
-//! holes with through-extruded tools, and unioning the per-outer solids.
-//! Revolving with holes is **not** supported: there is no revolve-hole entry
-//! point, and a holed sketch passed to [`revolve_sketch`] fails with
-//! [`WireError::MultipleWires`] (a revolved hole profile would need its own
-//! through-axis design, which this slice deliberately skips).
+//! (see [`plumb_sketch::extract_wire`]); a holed sketch passed to either
+//! fails with [`WireError::MultipleWires`]. [`extrude_sketch_holes`]
+//! additionally handles multi-loop sketches (holes and disjoint outers,
+//! classified by [`plumb_sketch::extract_wires`]) by extruding each outer,
+//! subtracting its holes with through-extruded tools, and unioning the
+//! per-outer solids. [`revolve_sketch_holes`] is the revolve analogue:
+//! each outer is revolved, each hole is subtracted with its own revolved
+//! tool, and the per-outer solids are unioned (see its docs for the exact
+//! hole semantics and limits).
 //!
 //! The circle extrusion path inherits the primitive's own fixed model
 //! tolerance and dimension limits (`cylinder_brep` does not take the
@@ -55,6 +60,12 @@ use crate::revolve::{RevolveError, revolve_wire};
 const HOLE_TOOL_DEPTH_FRACTION: f64 = 0.01; // numeric-const: hole tool overshoot is 1% of depth per end
 /// Hole-tool overshoot per end, as a multiple of the model length tolerance.
 const HOLE_TOOL_TOL_FACTOR: f64 = 10.0; // numeric-const: hole tool overshoot is at least 10x Tol::len per end
+/// Axial hole-tool overshoot per end for revolved polygon holes, as a
+/// fraction of the outer profile's axial (y) extent.
+const REVOLVE_HOLE_TOOL_FRACTION: f64 = 0.01; // numeric-const: revolved hole overshoot is 1% of axial extent per end
+/// Axial hole-tool overshoot per end for revolved polygon holes, as a
+/// multiple of the model length tolerance.
+const REVOLVE_HOLE_TOOL_TOL_FACTOR: f64 = 10.0; // numeric-const: revolved hole overshoot is at least 10x Tol::len per end
 
 /// Why building a solid from a sketch failed.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,6 +85,17 @@ pub enum SketchFeatureError {
     InvalidResult(Vec<ValidateError>),
     /// A full circle wire was asked to revolve; see the module docs.
     UnsupportedCircleRevolve {
+        /// Centre of the circle wire in sketch coordinates.
+        center: Vec2,
+        /// Radius of the circle wire.
+        radius: f64,
+    },
+    /// A circle wire asked to revolve in [`revolve_sketch_holes`] is
+    /// centred at negative `x`, or crosses the revolution axis
+    /// (`center.x - radius < -tol.len`): revolving its disk would give a
+    /// mirrored or spindle/self-intersecting torus rather than a torus
+    /// solid bounded by [`plumb_topo::torus_brep`].
+    CircleCrossesAxis {
         /// Centre of the circle wire in sketch coordinates.
         center: Vec2,
         /// Radius of the circle wire.
@@ -104,6 +126,12 @@ impl fmt::Display for SketchFeatureError {
                 "a full circle wire (centre {center:?}, radius {radius}) cannot be revolved \
                  in this slice; only polygon wires revolve"
             ),
+            Self::CircleCrossesAxis { center, radius } => write!(
+                f,
+                "a full circle wire (centre {center:?}, radius {radius}) cannot be revolved \
+                 about the sketch Y axis: it is centred at negative x or crosses the axis, \
+                 so its solid would be a spindle/self-intersecting torus"
+            ),
         }
     }
 }
@@ -116,7 +144,9 @@ impl std::error::Error for SketchFeatureError {
             Self::Revolve(error) => Some(error),
             Self::Topology(error) => Some(error),
             Self::Boolean(error) => Some(error),
-            Self::InvalidResult(_) | Self::UnsupportedCircleRevolve { .. } => None,
+            Self::InvalidResult(_)
+            | Self::UnsupportedCircleRevolve { .. }
+            | Self::CircleCrossesAxis { .. } => None,
         }
     }
 }
@@ -281,8 +311,8 @@ pub fn extrude_sketch_general(
 /// outer, including any island inside another outer's hole).
 ///
 /// A sketch with a single wire and no holes behaves exactly like
-/// [`extrude_sketch`]. Revolving holed sketches is not supported (see the
-/// module docs).
+/// [`extrude_sketch`]. For revolving holed sketches see
+/// [`revolve_sketch_holes`].
 ///
 /// # Errors
 ///
@@ -366,6 +396,189 @@ pub fn revolve_sketch(sketch: &Sketch, tol: Tol) -> Result<Brep, SketchFeatureEr
             Err(SketchFeatureError::UnsupportedCircleRevolve { center, radius })
         }
     }
+}
+
+/// Axial (sketch `y`) range of a wire: `(y_min, y_max)`.
+fn wire_axial_range(wire: &Wire) -> (f64, f64) {
+    match wire {
+        Wire::Polygon(points) => {
+            let mut y_min = f64::INFINITY;
+            let mut y_max = f64::NEG_INFINITY;
+            for point in points {
+                y_min = y_min.min(point.y);
+                y_max = y_max.max(point.y);
+            }
+            (y_min, y_max)
+        }
+        Wire::Circle { center, radius } => (center.y - radius, center.y + radius),
+    }
+}
+
+/// Revolve one circle wire into its analytic torus solid.
+///
+/// Sketch `(x, y)` maps to world `(x, y, 0)` and the revolution axis is
+/// the world Y axis, so the torus centre is `(0, cy, 0)`, its axis is
+/// `+Y`, the major radius is `cx` and the minor radius is `r`.
+/// [`plumb_topo::torus_brep`] builds the torus about `+Z` at the origin,
+/// so it is placed with the shortest-arc rotation `+Z -> +Y` and the
+/// translation `(0, cy, 0)`.
+fn revolve_circle_wire(center: Vec2, radius: f64, tol: Tol) -> Result<Brep, SketchFeatureError> {
+    if center.x < 0.0 || center.x - radius < -tol.len {
+        return Err(SketchFeatureError::CircleCrossesAxis { center, radius });
+    }
+    let torus = plumb_topo::torus_brep(center.x, radius)?;
+    let rotation = quat_from_unit_vectors(Vec3::Z, Vec3::Y);
+    Ok(torus.transformed(Transform::from_parts(
+        rotation,
+        Vec3::new(0.0, center.y, 0.0),
+        1.0,
+    )))
+}
+
+/// Revolve one wire (an outer, or a circle hole) into a solid.
+fn revolve_solid_for_wire(wire: &Wire, tol: Tol) -> Result<Brep, SketchFeatureError> {
+    match wire {
+        Wire::Polygon(points) => Ok(revolve_wire(points, tol)?),
+        Wire::Circle { center, radius } => revolve_circle_wire(*center, *radius, tol),
+    }
+}
+
+/// Extend a polygon hole's extreme vertices axially past its outer.
+///
+/// Only vertices at the polygon's minimum `y` (within `tol.len`) move,
+/// and only when that minimum touches or reaches beyond the outer's
+/// minimum (within `tol.len`); they are set to `outer_y_min - margin`.
+/// Symmetrically for the maximum. Interior vertices keep their
+/// coordinates, so for a rectangle the side edges simply lengthen; for
+/// a general polygon the result may self-intersect, in which case
+/// [`revolve_wire`]'s own checks reject it and the caller sees a
+/// [`SketchFeatureError::Revolve`] error.
+fn extended_hole_polygon(
+    points: &[Vec2],
+    outer_y_min: f64,
+    outer_y_max: f64,
+    margin: f64,
+    tol: Tol,
+) -> Vec<Vec2> {
+    let y_min = points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+    let y_max = points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+    let extend_low = y_min <= outer_y_min + tol.len;
+    let extend_high = y_max >= outer_y_max - tol.len;
+    if !extend_low && !extend_high {
+        return points.to_vec();
+    }
+    points
+        .iter()
+        .map(|point| {
+            if extend_low && point.y <= y_min + tol.len {
+                Vec2::new(point.x, outer_y_min - margin)
+            } else if extend_high && point.y >= y_max - tol.len {
+                Vec2::new(point.x, outer_y_max + margin)
+            } else {
+                *point
+            }
+        })
+        .collect()
+}
+
+/// Build the revolved subtraction tool for one hole of `outer`.
+///
+/// * Polygon holes strictly inside the outer's axial range are revolved
+///   as-is: subtracting the tool leaves a blind (enclosed) toroidal
+///   void, which is exactly the solid obtained by revolving the profile
+///   region `outer - hole`.
+/// * Polygon holes whose `y` range touches or reaches beyond the
+///   outer's axial range are first extended axially by
+///   [`extended_hole_polygon`] so the tool pokes past both outer caps
+///   it reaches (no tool face coplanar with a cap), turning the void
+///   into a through opening there. The extension moves only the
+///   extreme vertices; if that makes the polygon self-intersecting the
+///   revolve fails and the error propagates.
+/// * Circle holes are revolved as-is (a torus tool about the sketch Y
+///   axis). A circle hole tangent to an outer cap therefore stays
+///   tangent in the tool, and the boolean may fail on the tangency.
+fn revolve_hole_tool(outer: &Wire, hole: &Wire, tol: Tol) -> Result<Brep, SketchFeatureError> {
+    match hole {
+        Wire::Circle { .. } => revolve_solid_for_wire(hole, tol),
+        Wire::Polygon(points) => {
+            let (outer_y_min, outer_y_max) = wire_axial_range(outer);
+            let axial_extent = outer_y_max - outer_y_min;
+            let margin = (axial_extent * REVOLVE_HOLE_TOOL_FRACTION)
+                .max(tol.len * REVOLVE_HOLE_TOOL_TOL_FACTOR);
+            let extended = extended_hole_polygon(points, outer_y_min, outer_y_max, margin, tol);
+            Ok(revolve_wire(&extended, tol)?)
+        }
+    }
+}
+
+/// Revolve a multi-loop sketch a full 360 degrees about the sketch Y
+/// axis (`x = 0`), where the profile `x` is the radius.
+///
+/// Wires come from [`extract_wires`]: each outer is revolved to a solid
+/// (polygon outers via [`revolve_wire`], circle outers as the analytic
+/// torus described in the module docs), each of its holes is subtracted
+/// with a revolved tool (see `revolve_hole_tool` for the exact hole
+/// semantics: strictly interior holes leave a blind void, polygon holes
+/// touching or crossing the outer's axial caps are extended past those
+/// caps and so open through there, circle holes are subtracted as-is),
+/// and the per-outer solids are unioned. Subtracting per outer (rather
+/// than unioning all outers first) keeps islands correct: an island
+/// outer inside a hole is not removed by its parent's hole tool.
+/// Disjoint outers therefore yield a multi-shell solid (one shell per
+/// outer, including any island inside another outer's hole).
+///
+/// A sketch with a single polygon wire and no holes behaves exactly like
+/// [`revolve_sketch`]; a single circle wire (no holes) yields its torus
+/// solid instead of [`revolve_sketch`]'s
+/// [`SketchFeatureError::UnsupportedCircleRevolve`].
+///
+/// Limits, beyond those of [`revolve_wire`] and the boolean kernel:
+///
+/// * Hole classification is [`extract_wires`]'s: wires that touch or
+///   cross their outer (rather than nest strictly inside it) have no
+///   well-defined containment depth, so a *touching* bore hole (a hole
+///   profile sharing an edge with the outer profile, the usual tube
+///   profile) is classified by sample-point position, not intent, and
+///   may not arrive here as a hole at all. Model such tubes as a single
+///   simple (C-shaped) polygon profile instead.
+/// * The axial extension of a polygon hole moves only its extreme
+///   vertices; for non-convex holes that can self-intersect, which is
+///   reported as a [`SketchFeatureError::Revolve`] error rather than
+///   repaired.
+/// * Circle wires crossing the axis (including any centred at negative
+///   `x`) are rejected with [`SketchFeatureError::CircleCrossesAxis`];
+///   circle holes tangent to an outer cap are subtracted as-is.
+/// * The boolean kernel may reject an extended polygon tool whose
+///   intersection circles land on an *annular* end face (a pipe profile
+///   `x = r_in..r_out`): splitting that annulus face is currently
+///   [`BooleanError::UnsupportedArrangement`], whereas the same tool
+///   through a disk cap (a profile reaching the axis) works.
+///
+/// # Errors
+///
+/// Returns [`SketchFeatureError`] when wire extraction fails, when a
+/// circle wire crosses the axis, when a revolve fails (including an
+/// extended hole polygon that self-intersects), when a hole subtraction
+/// or outer union boolean fails (including an empty result, e.g. a hole
+/// covering its whole outer), or when the final solid fails validation.
+pub fn revolve_sketch_holes(sketch: &Sketch, tol: Tol) -> Result<Brep, SketchFeatureError> {
+    let set = extract_wires(sketch, tol.len)?;
+
+    let mut combined: Option<Brep> = None;
+    for (outer, holes) in set.outers.iter().zip(&set.holes) {
+        let mut solid = revolve_solid_for_wire(outer, tol)?;
+        for hole in holes {
+            let tool = revolve_hole_tool(outer, hole, tol)?;
+            solid = boolean_solids(&solid, &tool, BooleanOp::Difference, tol)?;
+        }
+        combined = Some(match combined {
+            None => solid,
+            Some(previous) => boolean_solids(&previous, &solid, BooleanOp::Union, tol)?,
+        });
+    }
+    let result = combined.ok_or(SketchFeatureError::Wire(WireError::Empty))?;
+    validate(&result).map_err(SketchFeatureError::InvalidResult)?;
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -696,6 +909,150 @@ mod tests {
                 FeatureError::InvalidDepth { .. }
             ))
         ));
+    }
+
+    /// Pappus volume (2 * pi * centroid_radius * signed_area) of a CCW
+    /// polygon profile, via the shoelace area and centroid formulas.
+    fn polygon_pappus_volume(points: &[(f64, f64)]) -> f64 {
+        let mut twice_area = 0.0;
+        let mut cx_sum = 0.0;
+        for (i, &(x0, y0)) in points.iter().enumerate() {
+            let (x1, y1) = points[(i + 1) % points.len()];
+            let cross = x0 * y1 - x1 * y0;
+            twice_area += cross;
+            cx_sum += (x0 + x1) * cross;
+        }
+        let area = twice_area * 0.5;
+        let centroid_x = cx_sum / (6.0 * area);
+        2.0 * PI * centroid_x * area
+    }
+
+    #[test]
+    fn donut_circles_revolve_to_hollow_torus_shell() {
+        // Outer circle centre (10, 0) r=4, coaxial bore circle r=2: the
+        // profile region is the annulus between the two disks, so the
+        // solid is torus(10, 4) minus torus(10, 2) as solids.
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Circle {
+            center: Vec2::new(10.0, 0.0),
+            radius: 4.0,
+        });
+        sketch.push(Entity::Circle {
+            center: Vec2::new(10.0, 0.0),
+            radius: 2.0,
+        });
+        let tol = Tol::new(1e-5, plumb_math::TOL_ANG); // numeric-const: loosest valid tolerance keeps the torus boolean fast
+        let brep = revolve_sketch_holes(&sketch, tol).expect("donut revolves");
+        let expected = 2.0 * PI * PI * 10.0 * (16.0 - 4.0);
+        assert_volume_rel(&brep, expected);
+    }
+
+    #[test]
+    fn circle_outer_alone_revolves_to_analytic_torus() {
+        // Centre (10, 2) r=3: torus centre (0, 2, 0), axis +Y, major 10,
+        // minor 3; volume 2*pi^2 * R * r^2.
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Circle {
+            center: Vec2::new(10.0, 2.0),
+            radius: 3.0,
+        });
+        let brep = revolve_sketch_holes(&sketch, Tol::STANDARD).expect("circle revolves");
+        assert_volume_rel(&brep, 2.0 * PI * PI * 10.0 * 9.0);
+        assert!(!brep.vertices.is_empty());
+        for vertex in &brep.vertices {
+            let p = vertex.point;
+            let radial = (p.x * p.x + p.z * p.z).sqrt();
+            let dist = ((radial - 10.0).powi(2) + (p.y - 2.0).powi(2)).sqrt();
+            assert!(
+                (dist - 3.0).abs() < 1e-9,
+                "vertex {p:?} tube distance {dist}"
+            ); // numeric-const: torus placement bound
+        }
+    }
+
+    #[test]
+    fn polygon_outer_with_rectangular_hole_revolves_to_pappus_difference() {
+        // Outer rectangle x=2..6, y=0..5 with a strictly interior
+        // rectangular hole x=3..5, y=1..4. The hole is subtracted as-is
+        // (a blind toroidal void); volume is the Pappus difference.
+        let mut sketch = Sketch::new();
+        push_rect(&mut sketch, 2.0, 0.0, 6.0, 5.0);
+        push_rect(&mut sketch, 3.0, 1.0, 5.0, 4.0);
+        let brep = revolve_sketch_holes(&sketch, Tol::STANDARD).expect("holed profile revolves");
+        let outer = polygon_pappus_volume(&[(2.0, 0.0), (6.0, 0.0), (6.0, 5.0), (2.0, 5.0)]);
+        let hole = polygon_pappus_volume(&[(3.0, 1.0), (5.0, 1.0), (5.0, 4.0), (3.0, 4.0)]);
+        assert_volume_rel(&brep, outer - hole);
+    }
+
+    #[test]
+    fn polygon_hole_reaching_past_outer_cap_is_extended_through_it() {
+        // Outer x=0..6, y=0..5 (a solid cylinder); hole x=3..5, y=-1..4
+        // reaches past the bottom cap only. Its extreme (bottom)
+        // vertices are moved to y = -margin, so the void opens through
+        // the bottom cap and stays blind at the top (y=4). Material
+        // removed is the tool intersected with the outer: profile
+        // x=3..5, y=0..4.
+        // Lines are pushed starting at the interior corner (5, 4) so
+        // the hole wire's sample point classifies it as a hole.
+        let mut sketch = Sketch::new();
+        push_rect(&mut sketch, 0.0, 0.0, 6.0, 5.0);
+        sketch.push(line(5.0, 4.0, 3.0, 4.0));
+        sketch.push(line(3.0, 4.0, 3.0, -1.0));
+        sketch.push(line(3.0, -1.0, 5.0, -1.0));
+        sketch.push(line(5.0, -1.0, 5.0, 4.0));
+        let brep = revolve_sketch_holes(&sketch, Tol::STANDARD).expect("extended hole revolves");
+        let outer = polygon_pappus_volume(&[(0.0, 0.0), (6.0, 0.0), (6.0, 5.0), (0.0, 5.0)]);
+        let removed = polygon_pappus_volume(&[(3.0, 0.0), (5.0, 0.0), (5.0, 4.0), (3.0, 4.0)]);
+        assert_volume_rel(&brep, outer - removed);
+    }
+
+    #[test]
+    fn single_polygon_revolve_holes_agrees_with_revolve_sketch() {
+        let mut sketch = Sketch::new();
+        push_rect(&mut sketch, 0.0, 0.0, 2.0, 3.0);
+        let plain = revolve_sketch(&sketch, Tol::STANDARD).expect("plain revolve");
+        let holed = revolve_sketch_holes(&sketch, Tol::STANDARD).expect("holes revolve");
+        assert_eq!(mass(&plain).volume, mass(&holed).volume);
+    }
+
+    #[test]
+    fn circle_crossing_axis_is_rejected() {
+        // Centred at negative x.
+        let mut negative = Sketch::new();
+        negative.push(Entity::Circle {
+            center: Vec2::new(-10.0, 0.0),
+            radius: 4.0,
+        });
+        assert_eq!(
+            revolve_sketch_holes(&negative, Tol::STANDARD),
+            Err(SketchFeatureError::CircleCrossesAxis {
+                center: Vec2::new(-10.0, 0.0),
+                radius: 4.0,
+            })
+        );
+        // Centred on the positive side but crossing the axis (spindle).
+        let mut spindle = Sketch::new();
+        spindle.push(Entity::Circle {
+            center: Vec2::new(2.0, 0.0),
+            radius: 4.0,
+        });
+        assert!(matches!(
+            revolve_sketch_holes(&spindle, Tol::STANDARD),
+            Err(SketchFeatureError::CircleCrossesAxis { .. })
+        ));
+    }
+
+    #[test]
+    fn two_disjoint_polygon_outers_revolve_to_summed_volume() {
+        // Radially disjoint profiles about the same axis: volumes add.
+        let mut sketch = Sketch::new();
+        push_rect(&mut sketch, 2.0, 0.0, 3.0, 2.0);
+        push_rect(&mut sketch, 5.0, 0.0, 6.0, 2.0);
+        let brep = revolve_sketch_holes(&sketch, Tol::STANDARD).expect("two outers revolve");
+        assert_eq!(brep.shells.len(), 2);
+        let first = polygon_pappus_volume(&[(2.0, 0.0), (3.0, 0.0), (3.0, 2.0), (2.0, 2.0)]);
+        let second = polygon_pappus_volume(&[(5.0, 0.0), (6.0, 0.0), (6.0, 2.0), (5.0, 2.0)]);
+        assert_volume_rel(&brep, first + second);
     }
 
     #[test]
