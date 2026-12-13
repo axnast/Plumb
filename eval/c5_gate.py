@@ -116,10 +116,15 @@ def heldout_synthetic_count() -> int | None:
     """Expected synthetic count from the committed held-out manifest (metadata only)."""
     if not HELDOUT_MANIFEST.exists():
         return None
-    manifest = json.loads(HELDOUT_MANIFEST.read_text(encoding="utf-8"))
-    synthetic = manifest.get("synthetic") or {}
-    count = synthetic.get("count")
-    return int(count) if count is not None else None
+    try:
+        manifest = json.loads(HELDOUT_MANIFEST.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise Abort(f"held-out manifest is not a JSON object: {HELDOUT_MANIFEST}")
+        synthetic = manifest.get("synthetic") or {}
+        count = synthetic.get("count") if isinstance(synthetic, dict) else None
+        return int(count) if count is not None else None
+    except (json.JSONDecodeError, TypeError, ValueError) as error:
+        raise Abort(f"held-out manifest unreadable ({HELDOUT_MANIFEST}): {error}") from error
 
 
 def verify_manifest(corpus: Path, manifest_path: Path | None, *, is_default_c5: bool) -> dict:
@@ -142,6 +147,7 @@ def verify_manifest(corpus: Path, manifest_path: Path | None, *, is_default_c5: 
         "manifest_sha256": None,
         "manifest_case_count": None,
         "case_list_sha256": None,
+        "case_list_sha256_match": None,
         "verified_against_manifest": False,
         "pinned_sha256_applied": False,
         "pinned_sha256_match": None,
@@ -172,7 +178,12 @@ def verify_manifest(corpus: Path, manifest_path: Path | None, *, is_default_c5: 
         verification["manifest_path"] = str(manifest_path) if manifest_path else None
         return verification
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise Abort(f"manifest is not valid JSON ({manifest_path}): {error}") from error
+    if not isinstance(manifest, dict):
+        raise Abort(f"manifest is not a JSON object: {manifest_path}")
     manifest_sha256 = manifest.get("sha256")
     # Held-out-manifest shape carries the count under synthetic.count and a
     # case_list_sha256 (hash of the id list, not of the file bytes); the
@@ -185,13 +196,31 @@ def verify_manifest(corpus: Path, manifest_path: Path | None, *, is_default_c5: 
     verification["manifest_path"] = str(manifest_path)
     verification["manifest_sha256"] = manifest_sha256
     verification["manifest_case_count"] = expected_count
-    verification["case_list_sha256"] = manifest.get("case_list_sha256") or synthetic.get("case_list_sha256")
+    verification["case_list_sha256"] = manifest.get("case_list_sha256") or (
+        synthetic.get("case_list_sha256") if isinstance(synthetic, dict) else None
+    )
 
+    # A present-but-empty manifest verifies nothing; do not claim otherwise.
+    # (For the default C5 path the generation manifest always carries the
+    # file sha256, and the pinned hash above guards the file itself.)
+    if manifest_sha256 is None and expected_count is None and not verification["case_list_sha256"]:
+        raise Abort(
+            f"manifest carries no sha256/count/case_list_sha256 expectation: {manifest_path}"
+        )
+    if is_default_c5 and manifest_sha256 is None:
+        raise Abort(
+            f"manifest for the default C5 corpus carries no sha256 field: {manifest_path} "
+            "(expected the gen_c5.py generation manifest, eval/corpus/C5.manifest.json)"
+        )
+    try:
+        expected_count_int = int(expected_count) if expected_count is not None else None
+    except (TypeError, ValueError) as error:
+        raise Abort(f"manifest case count is not an integer: {expected_count!r}") from error
     if manifest_sha256 is not None and manifest_sha256 != actual_sha256:
         raise Abort(
             f"manifest SHA256 mismatch: corpus {actual_sha256} != manifest {manifest_sha256}"
         )
-    if expected_count is not None and int(expected_count) != actual_count:
+    if expected_count_int is not None and expected_count_int != actual_count:
         raise Abort(
             f"manifest case-count mismatch: corpus {actual_count} != manifest {expected_count}"
         )
@@ -212,9 +241,13 @@ def git_sha() -> str:
 
 
 def resolve_runner(override: Path | None) -> Path:
-    candidates: list[Path] = []
+    # An explicit --runner is authoritative: never silently fall back to a
+    # default binary the operator did not ask for.
     if override is not None:
-        candidates.append(override)
+        if override.exists():
+            return override
+        raise Abort(f"corpus_runner --runner override not found: {override}")
+    candidates: list[Path] = []
     target_dir = os.environ.get("CARGO_TARGET_DIR")
     bases = [Path(target_dir)] if target_dir else [ROOT / "target"]
     for base in bases:
@@ -296,10 +329,39 @@ def main() -> int:
               file=sys.stderr)
         return 1
 
-    all_cases = read_jsonl(corpus)
+    try:
+        all_cases = read_jsonl(corpus)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        print(f"ABORT: corpus is not valid JSON-lines ({corpus}): {error}", file=sys.stderr)
+        return 1
     if len(all_cases) != verification["case_count"]:
         print("ABORT: parsed case count differs from verified line count", file=sys.stderr)
         return 1
+    if any(not isinstance(case, dict) or "id" not in case for case in all_cases):
+        print("ABORT: corpus case without an id", file=sys.stderr)
+        return 1
+    corpus_ids = [case["id"] for case in all_cases]
+    duplicate_corpus_ids = [cid for cid, n in Counter(corpus_ids).items() if n > 1]
+    if duplicate_corpus_ids:
+        print(f"ABORT: corpus has duplicate case ids: {duplicate_corpus_ids[:5]}", file=sys.stderr)
+        return 1
+    expected_case_list_sha256 = verification["case_list_sha256"]
+    if expected_case_list_sha256:
+        # Manifest case-list hash: SHA256 of ids in file order, one per line
+        # (gen_cases.case_list_hash). Verified here, before any kernel/oracle run.
+        actual_case_list_sha256 = hashlib.sha256(
+            ("\n".join(str(cid) for cid in corpus_ids) + "\n").encode("utf-8")
+        ).hexdigest()
+        verification["case_list_sha256_match"] = (
+            actual_case_list_sha256 == expected_case_list_sha256
+        )
+        if not verification["case_list_sha256_match"]:
+            print(
+                "ABORT: case-list SHA256 mismatch: corpus ids "
+                f"{actual_case_list_sha256} != manifest {expected_case_list_sha256}",
+                file=sys.stderr,
+            )
+            return 1
 
     work_dir = (args.work_dir or default_work_dir()) / f"run-{hash12}-shards{args.shards}"
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -308,27 +370,45 @@ def main() -> int:
     plumb: list[dict] = []
     for shard in range(args.shards):
         shard_out = work_dir / f"c5-shard-{shard}.jsonl"
-        subprocess.run(
-            [str(runner), str(corpus), str(shard_out),
-             "--stride", str(args.shards), "--offset", str(shard)],
-            check=True,
-        )
-        plumb.extend(read_jsonl(shard_out))
+        try:
+            subprocess.run(
+                [str(runner), str(corpus), str(shard_out),
+                 "--stride", str(args.shards), "--offset", str(shard)],
+                check=True,
+            )
+            shard_rows = read_jsonl(shard_out)
+        except (subprocess.CalledProcessError, OSError, json.JSONDecodeError) as error:
+            print(f"ABORT: corpus_runner shard {shard} failed ({shard_out}): {error}",
+                  file=sys.stderr)
+            return 1
+        if any(not isinstance(row, dict) or "id" not in row for row in shard_rows):
+            print(f"ABORT: shard {shard} output row without an id: {shard_out}", file=sys.stderr)
+            return 1
+        plumb.extend(shard_rows)
     by_id = {row["id"]: row for row in plumb}
     missing = [c["id"] for c in all_cases if c["id"] not in by_id]
-    duplicates = len(plumb) - len(by_id)
-    print(f"merged {len(plumb)} rows; missing from shards: {len(missing)}; duplicates: {duplicates}")
-    if missing or duplicates or len(plumb) != len(all_cases):
+    duplicate_ids = [cid for cid, n in Counter(row["id"] for row in plumb).items() if n > 1]
+    duplicates = len(duplicate_ids)
+    unknown_ids = [cid for cid in by_id if cid not in set(corpus_ids)]
+    print(f"merged {len(plumb)} rows; missing from shards: {len(missing)}; "
+          f"duplicate ids: {duplicates}; unknown ids: {len(unknown_ids)}")
+    if missing or duplicates or unknown_ids or len(plumb) != len(all_cases):
         print("ABORT: shard merge incomplete; results not written.", file=sys.stderr)
         print("first missing:", missing[:5], file=sys.stderr)
+        print("duplicate ids:", duplicate_ids[:5], file=sys.stderr)
+        print("unknown ids:", unknown_ids[:5], file=sys.stderr)
         return 1
 
     # OCCT oracle in parallel over subsets (score_full.py pattern).
     subsets = [all_cases[i:: args.shards] for i in range(args.shards)]
     oracle: dict[str, dict] = {}
-    with ThreadPoolExecutor(max_workers=args.shards) as pool:
-        for part in pool.map(oracle_subset, subsets):
-            oracle.update(part)
+    try:
+        with ThreadPoolExecutor(max_workers=args.shards) as pool:
+            for part in pool.map(oracle_subset, subsets):
+                oracle.update(part)
+    except Exception as error:  # oracle subprocess died / bad JSON: abort, write nothing
+        print(f"ABORT: oracle run failed: {error}", file=sys.stderr)
+        return 1
     references = {
         cid: resp["volume"]
         for cid, resp in oracle.items()
