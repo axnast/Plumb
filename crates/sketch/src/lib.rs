@@ -11,7 +11,7 @@ pub mod constraints;
 pub mod solver;
 pub mod wire;
 
-pub use constraints::{Constraint, PointRef};
+pub use constraints::{Constraint, PointRef, SymmetricAxis};
 pub use solver::{
     SolveError, SolveReport, SolverOptions, degrees_of_freedom, degrees_of_freedom_result, solve,
     solve_with_options,

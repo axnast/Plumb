@@ -637,6 +637,7 @@ fn matrix_rank(jacobian: &[Vec<f64>]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constraints::SymmetricAxis;
     use crate::{Entity, PointRef};
     use plumb_math::Vec2;
 
@@ -1334,6 +1335,26 @@ mod tests {
                 point: PointRef::End,
                 object: 1,
             },
+            // Symmetric: Point vs line-end across a line, arc-start
+            // vs circle-centre about a second circle's centre
+            // (canonical point axis), and arc-end vs line-start about
+            // a Point entity. Together these exercise the reflection
+            // Jacobian through every point-derivative kind.
+            Constraint::Symmetric {
+                a: (0, PointRef::Start),
+                b: (1, PointRef::End),
+                axis: SymmetricAxis::Line(2),
+            },
+            Constraint::Symmetric {
+                a: (4, PointRef::Start),
+                b: (3, PointRef::Center),
+                axis: SymmetricAxis::Point(5),
+            },
+            Constraint::Symmetric {
+                a: (6, PointRef::End),
+                b: (2, PointRef::Start),
+                axis: SymmetricAxis::Point(0),
+            },
         ];
         let params = sketch.params();
         let analytic =
@@ -1659,6 +1680,297 @@ mod tests {
             ),
             Some(4)
         );
+    }
+
+    #[test]
+    fn symmetric_about_diagonal_pins_square_and_about_point_drags_mirror() {
+        const COORD_TOL: f64 = 1e-9; // numeric-const: solved coordinates must match the target square / mirror point
+        const RESIDUAL_TOL: f64 = 1e-12; // numeric-const: tighter than default solver tolerance, so coordinates land within COORD_TOL
+        use PointRef::{End, Start};
+
+        // Target square (0,0)-(4,0)-(4,4)-(0,4) plus a separate
+        // diagonal axis line (0,0)-(4,4), all perturbed. The bottom
+        // side is anchored and sized; H/V + coincident corners leave
+        // a rectangle (w, h) free, and the Symmetric row between the
+        // bottom-right corner (4, 0) and the top-left corner (0, 4)
+        // across the diagonal y = x (reflection swaps the corners,
+        // forcing w = h) is what pins it to the square.
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.2, -0.1, 3.9, 4.2)); // 0: diagonal axis
+        sketch.push(line(0.3, -0.2, 4.2, 0.3)); // 1: bottom
+        sketch.push(line(3.9, 0.2, 4.3, 4.1)); // 2: right
+        sketch.push(line(4.2, 3.9, -0.3, 4.3)); // 3: top
+        sketch.push(line(0.2, 4.2, -0.2, 0.2)); // 4: left
+        let constraints = vec![
+            Constraint::Coincident {
+                entity_a: 1,
+                point_a: End,
+                entity_b: 2,
+                point_b: Start,
+            },
+            Constraint::Coincident {
+                entity_a: 2,
+                point_a: End,
+                entity_b: 3,
+                point_b: Start,
+            },
+            Constraint::Coincident {
+                entity_a: 3,
+                point_a: End,
+                entity_b: 4,
+                point_b: Start,
+            },
+            Constraint::Coincident {
+                entity_a: 4,
+                point_a: End,
+                entity_b: 1,
+                point_b: Start,
+            },
+            Constraint::Fix {
+                entity: 0,
+                point: Start,
+                x: 0.0,
+                y: 0.0,
+            },
+            Constraint::Fix {
+                entity: 0,
+                point: End,
+                x: 4.0,
+                y: 4.0,
+            },
+            Constraint::Fix {
+                entity: 1,
+                point: Start,
+                x: 0.0,
+                y: 0.0,
+            },
+            Constraint::Horizontal(1),
+            Constraint::Horizontal(3),
+            Constraint::Vertical(2),
+            Constraint::Vertical(4),
+            Constraint::Distance {
+                entity_a: 1,
+                point_a: Start,
+                entity_b: 1,
+                point_b: End,
+                value: 4.0,
+            },
+            // Bottom-right and top-left corners mirror across y = x.
+            Constraint::Symmetric {
+                a: (1, End),
+                b: (3, End),
+                axis: SymmetricAxis::Line(0),
+            },
+        ];
+        let options = SolverOptions {
+            tolerance: RESIDUAL_TOL,
+            ..SolverOptions::default()
+        };
+        let (solved, report) =
+            solve_with_options(&sketch, &constraints, &options).expect("symmetric square solves");
+        assert!(report.converged);
+        assert!(
+            report.final_residual_norm < 1e-9, // numeric-const: solved residual must be at coordinate tolerance scale
+            "residual {}",
+            report.final_residual_norm
+        );
+        let expected_diag_start = Vec2::new(0.0, 0.0);
+        let expected_diag_end = Vec2::new(4.0, 4.0);
+        let corners = [
+            (Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0)), // bottom
+            (Vec2::new(4.0, 0.0), Vec2::new(4.0, 4.0)), // right
+            (Vec2::new(4.0, 4.0), Vec2::new(0.0, 4.0)), // top
+            (Vec2::new(0.0, 4.0), Vec2::new(0.0, 0.0)), // left
+        ];
+        let Entity::Line { start, end } = solved.entities[0] else {
+            panic!("expected diagonal line");
+        };
+        assert!(
+            close_point(start, expected_diag_start, COORD_TOL),
+            "diag {start:?}"
+        );
+        assert!(
+            close_point(end, expected_diag_end, COORD_TOL),
+            "diag {end:?}"
+        );
+        for (i, entity) in solved.entities.iter().enumerate().skip(1) {
+            let Entity::Line { start, end } = entity else {
+                panic!("expected line {i}");
+            };
+            let (expected_start, expected_end) = corners[i - 1];
+            assert!(
+                close_point(*start, expected_start, COORD_TOL),
+                "line {i} start {start:?}"
+            );
+            assert!(
+                close_point(*end, expected_end, COORD_TOL),
+                "line {i} end {end:?}"
+            );
+        }
+
+        // Point axis: b must land at the mirror of fixed a=(4,0)
+        // about fixed centre c=(2,2), i.e. at 2c - a = (0, 4).
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Point(Vec2::new(4.3, -0.2))); // 0: a, perturbed
+        sketch.push(Entity::Point(Vec2::new(1.8, 2.3))); // 1: c, perturbed
+        sketch.push(Entity::Point(Vec2::new(0.2, 5.0))); // 2: b, perturbed
+        let constraints = [
+            Constraint::Fix {
+                entity: 0,
+                point: Start,
+                x: 4.0,
+                y: 0.0,
+            },
+            Constraint::Fix {
+                entity: 1,
+                point: Start,
+                x: 2.0,
+                y: 2.0,
+            },
+            Constraint::Symmetric {
+                a: (0, Start),
+                b: (2, Start),
+                axis: SymmetricAxis::Point(1),
+            },
+        ];
+        let (solved, report) =
+            solve_with_options(&sketch, &constraints, &options).expect("point-symmetric solves");
+        assert!(report.converged);
+        assert!(
+            report.final_residual_norm < 1e-9, // numeric-const: solved residual must be at coordinate tolerance scale
+            "residual {}",
+            report.final_residual_norm
+        );
+        let Entity::Point(b) = solved.entities[2] else {
+            panic!("expected point");
+        };
+        assert!(
+            close_point(b, Vec2::new(0.0, 4.0), COORD_TOL),
+            "b mirrored to (0, 4), got {b:?}"
+        );
+    }
+
+    #[test]
+    fn dof_drops_by_two_with_symmetric() {
+        // Line axis: two points + a line (8 params); the 2-vector
+        // mirror residual removes exactly two DOF at a generic
+        // position.
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Point(Vec2::new(1.0, 3.0))); // a
+        sketch.push(Entity::Point(Vec2::new(4.0, 0.0))); // b
+        sketch.push(line(0.0, 0.0, 2.0, 2.0)); // diagonal axis
+        assert_eq!(degrees_of_freedom(&sketch, &[]), Some(8));
+        assert_eq!(
+            degrees_of_freedom(
+                &sketch,
+                &[Constraint::Symmetric {
+                    a: (0, PointRef::Start),
+                    b: (1, PointRef::Start),
+                    axis: SymmetricAxis::Line(2),
+                }]
+            ),
+            Some(6)
+        );
+
+        // Point axis: three points (6 params) -> 4 DOF.
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Point(Vec2::new(1.0, 3.0))); // a
+        sketch.push(Entity::Point(Vec2::new(4.0, -1.0))); // b
+        sketch.push(Entity::Point(Vec2::new(2.0, 1.0))); // c
+        assert_eq!(degrees_of_freedom(&sketch, &[]), Some(6));
+        assert_eq!(
+            degrees_of_freedom(
+                &sketch,
+                &[Constraint::Symmetric {
+                    a: (0, PointRef::Start),
+                    b: (1, PointRef::Start),
+                    axis: SymmetricAxis::Point(2),
+                }]
+            ),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn symmetric_validation_errors() {
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Point(Vec2::new(1.0, 3.0))); // 0: a
+        sketch.push(Entity::Point(Vec2::new(3.0, 1.0))); // 1: b
+        sketch.push(line(0.0, 0.0, 2.0, 2.0)); // 2: diagonal line
+        sketch.push(Entity::Circle {
+            center: Vec2::new(2.0, 2.0),
+            radius: 1.0,
+        }); // 3: circle
+
+        // Invalid point reference on a (Coincident-style check_point).
+        let bad_a = [Constraint::Symmetric {
+            a: (0, PointRef::End),
+            b: (1, PointRef::Start),
+            axis: SymmetricAxis::Line(2),
+        }];
+        assert!(matches!(
+            solve(&sketch, &bad_a),
+            Err(SolveError::InvalidPointRef {
+                entity: 0,
+                point_ref: PointRef::End
+            })
+        ));
+        assert_eq!(degrees_of_freedom(&sketch, &bad_a), None);
+
+        // Dangling b, dangling axes.
+        for constraint in [
+            Constraint::Symmetric {
+                a: (0, PointRef::Start),
+                b: (99, PointRef::Start),
+                axis: SymmetricAxis::Line(2),
+            },
+            Constraint::Symmetric {
+                a: (0, PointRef::Start),
+                b: (1, PointRef::Start),
+                axis: SymmetricAxis::Line(99),
+            },
+            Constraint::Symmetric {
+                a: (0, PointRef::Start),
+                b: (1, PointRef::Start),
+                axis: SymmetricAxis::Point(99),
+            },
+        ] {
+            assert!(matches!(
+                solve(&sketch, &[constraint]),
+                Err(SolveError::DanglingEntity { entity: 99 })
+            ));
+            assert_eq!(degrees_of_freedom(&sketch, &[constraint]), None);
+        }
+
+        // Line axis on a circle, and point axis on a line.
+        let bad_line_axis = [Constraint::Symmetric {
+            a: (0, PointRef::Start),
+            b: (1, PointRef::Start),
+            axis: SymmetricAxis::Line(3),
+        }];
+        assert!(matches!(
+            solve(&sketch, &bad_line_axis),
+            Err(SolveError::InvalidEntityKind {
+                entity: 3,
+                constraint: "symmetric"
+            })
+        ));
+        let bad_point_axis = [Constraint::Symmetric {
+            a: (0, PointRef::Start),
+            b: (1, PointRef::Start),
+            axis: SymmetricAxis::Point(2),
+        }];
+        assert!(matches!(
+            solve(&sketch, &bad_point_axis),
+            Err(SolveError::InvalidEntityKind {
+                entity: 2,
+                constraint: "symmetric"
+            })
+        ));
+        assert!(matches!(
+            degrees_of_freedom_result(&sketch, &bad_point_axis),
+            Err(SolveError::InvalidEntityKind { .. })
+        ));
     }
 
     #[test]

@@ -37,8 +37,8 @@
 //! [`Constraint::Vertical`], [`Constraint::Distance`],
 //! [`Constraint::Radius`], [`Constraint::Angle`],
 //! [`Constraint::Parallel`], [`Constraint::Perpendicular`],
-//! [`Constraint::Equal`] and [`Constraint::PointOnObject`] are
-//! invariant under a
+//! [`Constraint::Equal`], [`Constraint::PointOnObject`] and
+//! [`Constraint::Symmetric`] are invariant under a
 //! global translation of the sketch. Without an absolute anchor, a fully
 //! shaped sketch therefore
 //! always retains at least the two translation degrees of freedom.
@@ -354,6 +354,23 @@ impl Sketch {
     }
 }
 
+/// Mirror axis for [`Constraint::Symmetric`]: the line or centre point
+/// across which the two constrained points must be mirror images.
+/// See the variant docs for the exact residuals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SymmetricAxis {
+    /// Mirror across the infinite line through the referenced line
+    /// entity (not clamped to the segment). The entity must be a line
+    /// (see [`Constraint::validate`]).
+    Line(usize),
+    /// Mirror across (point symmetry about) the referenced entity's
+    /// unique point: a `Point` entity itself, or the centre of a
+    /// `Circle`/`Arc` entity. A `Line` entity has two endpoints and
+    /// no stored [`PointRef`] to choose between them, so it is
+    /// rejected by validation as a point axis.
+    Point(usize),
+}
+
 /// A sketch constraint. See [`Constraint::residual`] for the residual each
 /// variant contributes to the solver.
 ///
@@ -473,6 +490,36 @@ pub enum Constraint {
         /// Line, circle or arc the point must lie on.
         object: usize,
     },
+    /// Points `a` and `b` are mirror images across `axis`. The point
+    /// side mirrors [`Constraint::Coincident`] / [`Constraint::Fix`]:
+    /// each of `a` and `b` is an entity index plus a which-point
+    /// selector (a `Point` entity itself, a line endpoint, a
+    /// circle/arc centre, or an arc endpoint — any valid [`PointRef`]
+    /// for the entity, see the module table), validated via
+    /// `check_point` exactly as for `Coincident`.
+    ///
+    /// Semantics per axis (both residuals are 2-vectors):
+    ///
+    /// * [`SymmetricAxis::Line`]: with `m` the reflection of `a`
+    ///   across the infinite line through the axis line entity
+    ///   (unclamped to the segment; see [`Constraint::PointOnObject`]
+    ///   for the same infinite-line convention), the residual is
+    ///   `(m.x - b.x, m.y - b.y)`. A zero-length axis line has no
+    ///   direction: both residuals are then `NaN`, as for
+    ///   [`Constraint::PointOnObject`] on a zero-length line, and its
+    ///   Jacobian rows are empty.
+    /// * [`SymmetricAxis::Point`]: with `c` the axis entity's unique
+    ///   point (see [`SymmetricAxis`]), the residual is
+    ///   `(a.x + b.x - 2*c.x, a.y + b.y - 2*c.y)`, i.e. `b = 2c - a`
+    ///   (the midpoint of `a` and `b` is `c`).
+    Symmetric {
+        /// First mirrored point: entity plus which-point selector.
+        a: (usize, PointRef),
+        /// Second mirrored point: entity plus which-point selector.
+        b: (usize, PointRef),
+        /// Line or centre point across which `a`/`b` mirror.
+        axis: SymmetricAxis,
+    },
 }
 
 impl Constraint {
@@ -480,7 +527,7 @@ impl Constraint {
     #[must_use]
     pub fn residual_count(&self) -> usize {
         match self {
-            Self::Coincident { .. } | Self::Fix { .. } => 2,
+            Self::Coincident { .. } | Self::Fix { .. } | Self::Symmetric { .. } => 2,
             Self::Horizontal(_)
             | Self::Vertical(_)
             | Self::Distance { .. }
@@ -518,7 +565,8 @@ impl Constraint {
     /// horizontal/vertical/angle/parallel/perpendicular need a line,
     /// radius needs a circle or arc, equal needs two entities of the
     /// same kind: line/line, circle/circle or arc/arc, point-on-object
-    /// needs a line, circle or arc as its object), and dimensional
+    /// needs a line, circle or arc as its object, symmetric needs a
+    /// line axis / a point-entity-or-centre point axis), and dimensional
     /// values are sane (finite; distance `>= 0`; radius `> 0`; angle
     /// `|degrees| <= 180`).
     ///
@@ -642,6 +690,24 @@ impl Constraint {
                         entity: object,
                         constraint: "point-on-object",
                     });
+                }
+            }
+            Self::Symmetric { a, b, axis } => {
+                check_point(sketch, a.0, a.1)?;
+                check_point(sketch, b.0, b.1)?;
+                match axis {
+                    SymmetricAxis::Line(entity) => {
+                        check_line(sketch, entity, "symmetric")?;
+                    }
+                    SymmetricAxis::Point(entity) => {
+                        let kind = check_entity(sketch, entity)?;
+                        if symmetric_axis_point_ref(kind).is_none() {
+                            return Err(SolveError::InvalidEntityKind {
+                                entity,
+                                constraint: "symmetric",
+                            });
+                        }
+                    }
                 }
             }
             Self::Fix {
@@ -840,6 +906,40 @@ impl Constraint {
                     _ => vec![f64::NAN],
                 })
             }
+            Self::Symmetric { a, b, axis } => {
+                let pa = referenced_point(sketch, a.0, a.1);
+                let pb = referenced_point(sketch, b.0, b.1);
+                Ok(match (pa, pb, axis) {
+                    // Reflection of `a` across the infinite axis line,
+                    // minus `b`. A zero-length axis line has no
+                    // direction: NaN, as for `PointOnObject` above.
+                    (Some(pa), Some(pb), SymmetricAxis::Line(entity)) => {
+                        match sketch.entities[entity] {
+                            Entity::Line { start, end } => {
+                                match reflect_across_line(pa, start, end) {
+                                    Some(m) => vec![m.x - pb.x, m.y - pb.y],
+                                    None => vec![f64::NAN, f64::NAN],
+                                }
+                            }
+                            _ => vec![f64::NAN, f64::NAN],
+                        }
+                    }
+                    // `a + b - 2c`: the midpoint of `a` and `b` is the
+                    // axis entity's unique point `c`.
+                    (Some(pa), Some(pb), SymmetricAxis::Point(entity)) => {
+                        let c_ref = symmetric_axis_point_ref(&sketch.entities[entity]);
+                        let c =
+                            c_ref.and_then(|point_ref| referenced_point(sketch, entity, point_ref));
+                        match c {
+                            Some(c) => {
+                                vec![pa.x + pb.x - 2.0 * c.x, pa.y + pb.y - 2.0 * c.y]
+                            }
+                            None => vec![f64::NAN, f64::NAN],
+                        }
+                    }
+                    _ => vec![f64::NAN, f64::NAN],
+                })
+            }
         }
     }
 
@@ -858,7 +958,8 @@ impl Constraint {
     /// undefined at `params` -- a `Distance` between coincident points,
     /// a `PointOnObject` on a circle/arc whose centre coincides with
     /// the point, or a direction-based constraint (`Angle`, `Parallel`,
-    /// `Perpendicular`, line `Equal`, line `PointOnObject`) involving
+    /// `Perpendicular`, line `Equal`, line `PointOnObject`, line-axis
+    /// `Symmetric`) involving
     /// a zero-length line (the same points at which a
     /// central-difference estimate also yields ~0). Callers
     /// that need validation errors should call
@@ -1084,6 +1185,9 @@ impl Constraint {
                 point,
                 object,
             } => point_on_object_row(sketch, params, entity, point, object),
+            Self::Symmetric { a, b, axis } => {
+                symmetric_row(sketch, params, a, b, axis, residual_index)
+            }
         }
     }
 
@@ -1423,6 +1527,132 @@ fn point_on_object_row(
             sparse_merge(pairs)
         }
         _ => Vec::new(),
+    }
+}
+
+/// The unique point of a [`SymmetricAxis::Point`] entity (see the
+/// enum docs): a `Point` itself, the centre of a `Circle`/`Arc`, and
+/// `None` for a `Line` (two endpoints, no stored [`PointRef`] to
+/// choose between them).
+fn symmetric_axis_point_ref(entity: &Entity) -> Option<PointRef> {
+    match entity {
+        Entity::Point(_) => Some(PointRef::Start),
+        Entity::Circle { .. } | Entity::Arc { .. } => Some(PointRef::Center),
+        Entity::Line { .. } => None,
+    }
+}
+
+/// Reflection of `p` across the infinite line through `start`/`end`,
+/// or `None` for a zero-length (or non-finite) line. With unit
+/// direction `u` and `w = p - start`, the reflection is
+/// `start + R w` for the reflection matrix `R = 2 u u^T - I`.
+fn reflect_across_line(p: Vec2, start: Vec2, end: Vec2) -> Option<Vec2> {
+    let dir = end - start;
+    let len_sq = dir.length_squared();
+    if len_sq <= 0.0 || !len_sq.is_finite() {
+        return None;
+    }
+    let len = len_sq.sqrt();
+    let unit = Vec2::new(dir.x / len, dir.y / len);
+    let w = p - start;
+    Some(start + unit * (2.0 * unit.dot(w)) - w)
+}
+
+/// Analytic Jacobian row `residual_index` (0 = x, 1 = y) for
+/// [`Constraint::Symmetric`] at `params`.
+///
+/// Point axis: the residual is `a + b - 2c`, so each row is the
+/// corresponding component of the `a`/`b` point derivatives (through
+/// [`point_value_and_derivs`]) plus `-2` times that of `c`.
+///
+/// Line axis: with `m` the reflection of `a` across the axis line,
+/// `u` its unit direction, `R = 2 u u^T - I` and `w = a - start`
+/// (`m = start + R w`), differentiating gives: w.r.t. `a`,
+/// `R * da`; w.r.t. `b`, `-db`; and w.r.t. the line endpoints, for
+/// a variation `ds` of `start` and `dv` of the direction vector
+/// `end - start`, `dm = ds + R (da - ds) + 2 (du (u . w) + u (du . w))`
+/// with `da = 0` and `du = (I - u u^T) dv / |end - start|` (the
+/// derivative `dR w` of `R = 2 u u^T - I`). The endpoint parameters
+/// are the four basis variations (`ds = +/-e_i` at `start`,
+/// `dv = e_i` at `end`). Empty when a point reference or the axis is
+/// invalid at `params` (including a `Line` point axis),
+/// `params` has the wrong length, or the axis line is zero-length
+/// (direction undefined, as for `PointOnObject`).
+fn symmetric_row(
+    sketch: &Sketch,
+    params: &[f64],
+    a: (usize, PointRef),
+    b: (usize, PointRef),
+    axis: SymmetricAxis,
+    residual_index: usize,
+) -> Vec<(usize, f64)> {
+    let component = |value: Vec2| {
+        if residual_index == 0 {
+            value.x
+        } else {
+            value.y
+        }
+    };
+    let Some((pos_a, derivs_a)) = point_value_and_derivs(sketch, params, a.0, a.1) else {
+        return Vec::new();
+    };
+    let Some((_, derivs_b)) = point_value_and_derivs(sketch, params, b.0, b.1) else {
+        return Vec::new();
+    };
+    match axis {
+        SymmetricAxis::Point(entity) => {
+            let Some((axis_entity, _)) = entity_at_params(sketch, params, entity) else {
+                return Vec::new();
+            };
+            let Some(point_ref) = symmetric_axis_point_ref(&axis_entity) else {
+                return Vec::new();
+            };
+            let Some((_, derivs_c)) = point_value_and_derivs(sketch, params, entity, point_ref)
+            else {
+                return Vec::new();
+            };
+            let mut pairs: Vec<(usize, f64)> =
+                derivs_a.iter().map(|(i, d)| (*i, component(*d))).collect();
+            pairs.extend(derivs_b.iter().map(|(i, d)| (*i, component(*d))));
+            pairs.extend(derivs_c.iter().map(|(i, d)| (*i, -2.0 * component(*d))));
+            sparse_merge(pairs)
+        }
+        SymmetricAxis::Line(entity) => {
+            let Some((axis_entity, offset)) = entity_at_params(sketch, params, entity) else {
+                return Vec::new();
+            };
+            let Entity::Line { start, end } = axis_entity else {
+                return Vec::new();
+            };
+            let dir = end - start;
+            let len_sq = dir.length_squared();
+            if len_sq <= 0.0 || !len_sq.is_finite() {
+                return Vec::new();
+            }
+            let len = len_sq.sqrt();
+            let unit = Vec2::new(dir.x / len, dir.y / len);
+            // Reflection matrix `R = 2 u u^T - I` applied to a vector.
+            let reflect = |value: Vec2| unit * (2.0 * unit.dot(value)) - value;
+            let w = pos_a - start;
+            let mut pairs: Vec<(usize, f64)> = derivs_a
+                .iter()
+                .map(|(i, d)| (*i, component(reflect(*d))))
+                .collect();
+            pairs.extend(derivs_b.iter().map(|(i, d)| (*i, -component(*d))));
+            // Endpoint basis variations: `(param, ds, dv)` with `dv`
+            // the variation of `end - start`.
+            for (index, ds, dv) in [
+                (offset, Vec2::X, -Vec2::X),
+                (offset + 1, Vec2::Y, -Vec2::Y),
+                (offset + 2, Vec2::ZERO, Vec2::X),
+                (offset + 3, Vec2::ZERO, Vec2::Y),
+            ] {
+                let du = (dv - unit * unit.dot(dv)) / len;
+                let dm = ds + reflect(-ds) + du * (2.0 * unit.dot(w)) + unit * (2.0 * du.dot(w));
+                pairs.push((index, component(dm)));
+            }
+            sparse_merge(pairs)
+        }
     }
 }
 
@@ -2181,6 +2411,262 @@ mod tests {
             .jacobian_row(&sketch, &params, 4)
             .is_empty()
         );
+    }
+
+    #[test]
+    fn symmetric_residuals_and_validation() {
+        const TOL: f64 = 1e-12; // numeric-const: residual spot-check agreement
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.0, 0.0, 2.0, 2.0)); // 0: diagonal y = x (line axis)
+        sketch.push(Entity::Point(Vec2::new(1.0, 3.0))); // 1: a
+        sketch.push(Entity::Point(Vec2::new(3.0, 1.0))); // 2: mirror of a across y = x and about (2, 2)
+        sketch.push(Entity::Point(Vec2::new(3.0, 2.0))); // 3: shifted b
+        sketch.push(Entity::Point(Vec2::new(2.0, 2.0))); // 4: centre point
+        sketch.push(Entity::Circle {
+            center: Vec2::new(2.0, 2.0),
+            radius: 5.0,
+        }); // 5: centre as a point axis
+        sketch.push(line(1.0, 1.0, 1.0, 1.0)); // 6: zero-length line axis
+        sketch.push(Entity::Point(Vec2::new(2.0, 2.0))); // 7: coincides with line 0's end
+
+        let symmetric = |a: (usize, PointRef), b: (usize, PointRef), axis: SymmetricAxis| {
+            Constraint::Symmetric { a, b, axis }
+        };
+        let residual = |constraint: Constraint| constraint.residual(&sketch).expect("ok");
+
+        // Line axis (y = x swaps coordinates): a=(1,3) reflects to
+        // (3,1)=b, so the residual vanishes; the shifted b=(3,2)
+        // leaves reflection(a) - b = (3,1) - (3,2) = (0,-1).
+        let line_axis = symmetric(
+            (1, PointRef::Start),
+            (2, PointRef::Start),
+            SymmetricAxis::Line(0),
+        );
+        assert_eq!(line_axis.residual_count(), 2);
+        let r = residual(line_axis);
+        assert!(
+            r[0].abs() < TOL && r[1].abs() < TOL,
+            "mirror residual {r:?}"
+        );
+        let r = residual(symmetric(
+            (1, PointRef::Start),
+            (3, PointRef::Start),
+            SymmetricAxis::Line(0),
+        ));
+        assert!(
+            (r[0]).abs() < TOL && (r[1] + 1.0).abs() < TOL,
+            "shifted {r:?}"
+        );
+        // Line-endpoint point references (Coincident-style) work too:
+        // line 0's end (2,2) lies on y = x, so it mirrors to itself.
+        assert!(
+            symmetric(
+                (0, PointRef::End),
+                (7, PointRef::Start),
+                SymmetricAxis::Line(0),
+            )
+            .validate(&sketch)
+            .is_ok()
+        );
+
+        // Point axis: a + b - 2c = (1+3-4, 3+1-4) = 0 for the mirror
+        // pair about c=(2,2); for the shifted b it is (0, 1). A circle
+        // centre as the point axis gives the same centre (2, 2).
+        let point_axis = symmetric(
+            (1, PointRef::Start),
+            (2, PointRef::Start),
+            SymmetricAxis::Point(4),
+        );
+        assert_eq!(point_axis.residual_count(), 2);
+        let r = residual(point_axis);
+        assert!(
+            r[0].abs() < TOL && r[1].abs() < TOL,
+            "point-mirror residual {r:?}"
+        );
+        let r = residual(symmetric(
+            (1, PointRef::Start),
+            (3, PointRef::Start),
+            SymmetricAxis::Point(4),
+        ));
+        assert!(
+            r[0].abs() < TOL && (r[1] - 1.0).abs() < TOL,
+            "shifted {r:?}"
+        );
+        let r = residual(symmetric(
+            (1, PointRef::Start),
+            (2, PointRef::Start),
+            SymmetricAxis::Point(5),
+        ));
+        assert!(
+            r[0].abs() < TOL && r[1].abs() < TOL,
+            "circle-centre axis {r:?}"
+        );
+
+        // Zero-length line axis: no direction, NaN residuals.
+        let r = residual(symmetric(
+            (1, PointRef::Start),
+            (2, PointRef::Start),
+            SymmetricAxis::Line(6),
+        ));
+        assert_eq!(r.len(), 2);
+        assert!(r.iter().all(|v| v.is_nan()), "zero-length axis {r:?}");
+
+        // Validation mirrors Coincident: a/b via check_point.
+        assert!(matches!(
+            symmetric(
+                (1, PointRef::End),
+                (2, PointRef::Start),
+                SymmetricAxis::Line(0),
+            )
+            .validate(&sketch),
+            Err(SolveError::InvalidPointRef {
+                entity: 1,
+                point_ref: PointRef::End
+            })
+        ));
+        assert!(matches!(
+            symmetric(
+                (1, PointRef::Start),
+                (2, PointRef::Center),
+                SymmetricAxis::Point(4),
+            )
+            .validate(&sketch),
+            Err(SolveError::InvalidPointRef {
+                entity: 2,
+                point_ref: PointRef::Center
+            })
+        ));
+        assert!(matches!(
+            symmetric(
+                (99, PointRef::Start),
+                (2, PointRef::Start),
+                SymmetricAxis::Line(0),
+            )
+            .validate(&sketch),
+            Err(SolveError::DanglingEntity { entity: 99 })
+        ));
+        assert!(matches!(
+            symmetric(
+                (1, PointRef::Start),
+                (99, PointRef::Start),
+                SymmetricAxis::Line(0),
+            )
+            .validate(&sketch),
+            Err(SolveError::DanglingEntity { entity: 99 })
+        ));
+        // Line axis must be a line entity (a circle is rejected).
+        assert!(matches!(
+            symmetric(
+                (1, PointRef::Start),
+                (2, PointRef::Start),
+                SymmetricAxis::Line(5),
+            )
+            .validate(&sketch),
+            Err(SolveError::InvalidEntityKind {
+                entity: 5,
+                constraint: "symmetric"
+            })
+        ));
+        assert!(matches!(
+            symmetric(
+                (1, PointRef::Start),
+                (2, PointRef::Start),
+                SymmetricAxis::Line(99),
+            )
+            .validate(&sketch),
+            Err(SolveError::DanglingEntity { entity: 99 })
+        ));
+        // Point axis must exist and have a unique point: dangling and
+        // line entities are rejected.
+        assert!(matches!(
+            symmetric(
+                (1, PointRef::Start),
+                (2, PointRef::Start),
+                SymmetricAxis::Point(99),
+            )
+            .validate(&sketch),
+            Err(SolveError::DanglingEntity { entity: 99 })
+        ));
+        assert!(matches!(
+            symmetric(
+                (1, PointRef::Start),
+                (2, PointRef::Start),
+                SymmetricAxis::Point(0),
+            )
+            .validate(&sketch),
+            Err(SolveError::InvalidEntityKind {
+                entity: 0,
+                constraint: "symmetric"
+            })
+        ));
+        // Residuals surface the same validation errors.
+        assert!(matches!(
+            symmetric(
+                (1, PointRef::Start),
+                (2, PointRef::Start),
+                SymmetricAxis::Line(5),
+            )
+            .residual(&sketch),
+            Err(SolveError::InvalidEntityKind { entity: 5, .. })
+        ));
+    }
+
+    #[test]
+    fn symmetric_jacobian_rows_spot_check() {
+        const TOL: f64 = 1e-12; // numeric-const: Jacobian spot-check agreement
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Point(Vec2::new(1.0, 3.0))); // 0: a, params 0..2
+        sketch.push(Entity::Point(Vec2::new(3.0, -3.0))); // 1: b, params 2..4
+        sketch.push(line(0.0, 0.0, 2.0, 0.0)); // 2: x-axis line, params 4..8
+        sketch.push(Entity::Point(Vec2::new(2.0, 2.0))); // 3: centre c, params 8..10
+        sketch.push(line(1.0, 1.0, 1.0, 1.0)); // 4: zero-length line, params 10..14
+        let params = sketch.params();
+
+        let assert_row = |constraint: Constraint, row_index: usize, expected: &[(usize, f64)]| {
+            let row = constraint.jacobian_row(&sketch, &params, row_index);
+            assert_eq!(row.len(), expected.len(), "{constraint:?} row {row:?}");
+            for ((index, value), (expected_index, expected_value)) in
+                row.iter().zip(expected.iter())
+            {
+                assert_eq!(index, expected_index, "{constraint:?}");
+                assert!(
+                    (value - expected_value).abs() < TOL,
+                    "{constraint:?} entry {index}: {value} vs {expected_value}"
+                );
+            }
+        };
+
+        // Line axis (the x-axis): R = diag(1, -1), w = a - start =
+        // (1, 3). Row 0: a.x +1, b.x -1, start.y -3, end.y +3 (the
+        // start/end x entries vanish by symmetry). Row 1: a.y -1
+        // (reflected), b.y -1, start.y/end.y +1.
+        let line_axis = Constraint::Symmetric {
+            a: (0, PointRef::Start),
+            b: (1, PointRef::Start),
+            axis: SymmetricAxis::Line(2),
+        };
+        assert_row(line_axis, 0, &[(0, 1.0), (2, -1.0), (5, -3.0), (7, 3.0)]);
+        assert_row(line_axis, 1, &[(1, -1.0), (3, -1.0), (5, 1.0), (7, 1.0)]);
+
+        // Point axis: a + b - 2c componentwise.
+        let point_axis = Constraint::Symmetric {
+            a: (0, PointRef::Start),
+            b: (1, PointRef::Start),
+            axis: SymmetricAxis::Point(3),
+        };
+        assert_row(point_axis, 0, &[(0, 1.0), (2, 1.0), (8, -2.0)]);
+        assert_row(point_axis, 1, &[(1, 1.0), (3, 1.0), (9, -2.0)]);
+
+        // Zero-length line axis: undefined direction, empty rows.
+        let zero_axis = Constraint::Symmetric {
+            a: (0, PointRef::Start),
+            b: (1, PointRef::Start),
+            axis: SymmetricAxis::Line(4),
+        };
+        assert!(zero_axis.jacobian_row(&sketch, &params, 0).is_empty());
+        assert!(zero_axis.jacobian_row(&sketch, &params, 1).is_empty());
+        // Out-of-range row -> empty (zero) row.
+        assert!(line_axis.jacobian_row(&sketch, &params, 2).is_empty());
     }
 
     #[test]
