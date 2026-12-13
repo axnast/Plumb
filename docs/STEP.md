@@ -124,9 +124,10 @@ Two mapping choices worth knowing:
   unsupported (both directions) — the B-rep has none yet. Ellipse
   curves are supported: they arise e.g. where a slanted plane cuts a
   fillet cylinder.
-- No colours, names or presentation: every named entity is written with
-  an empty name except the product (`plumb 1`), and there are no
-  `STYLED_ITEM`/`COLOUR_RGB` or layer entities.
+- No colours or presentation: each solid (and its closed shell) is named
+  `PlumbSolid1`, `PlumbSolid2`, … in shell order, and the shared product
+  is `plumb 1`; every other named entity is written with an empty name,
+  and there are no `STYLED_ITEM`/`COLOUR_RGB` or layer entities.
 - Shell orientation (`Shell.orientation`) is not encoded separately;
   the solid's orientation comes entirely from the faces. Shells are
   assumed outward-oriented, as produced by the primitives. A B-rep with

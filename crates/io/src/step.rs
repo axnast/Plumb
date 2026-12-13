@@ -356,6 +356,23 @@ fn fmt_refs(ids: &[usize]) -> String {
         .join(",")
 }
 
+/// Format `value` as a STEP Part 21 string literal (ISO 10303-21 §6.3.3):
+/// wrapped in apostrophes, with an embedded apostrophe doubled (`''`) and
+/// an embedded reverse solidus (backslash) doubled (`\\`).
+fn fmt_step_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        match ch {
+            '\'' => out.push_str("''"),
+            '\\' => out.push_str("\\\\"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 /// Accumulates Part 21 entity bodies in allocation order; the body at
 /// position `i` is `#(i + 1)`.
 #[derive(Default)]
@@ -417,7 +434,10 @@ impl Entities {
 /// Write `brep` as a STEP AP214 (`AUTOMOTIVE_DESIGN`) file.
 ///
 /// One `CLOSED_SHELL`/`MANIFOLD_SOLID_BREP` is emitted per shell, in shell
-/// order. Only entities reachable from a shell are written, in arena scan
+/// order, each named `PlumbSolid1`, `PlumbSolid2`, ... in that order (the
+/// name is shared by the shell and its solid; the shared `PRODUCT` keeps
+/// its existing `plumb 1` name). Other named entities are written with an
+/// empty name. Only entities reachable from a shell are written, in arena scan
 /// order, with deterministic entity numbers. The linear tolerance
 /// `tol.len` becomes the file's `DISTANCE_ACCURACY_VALUE` uncertainty
 /// (there is no per-file tolerance stored on the B-rep). Units are
@@ -638,8 +658,11 @@ pub fn write_step(brep: &Brep, tol: Tol, out: &mut impl Write) -> Result<(), Ste
             };
             faces.push(id);
         }
-        let closed_shell = entities.push(format!("CLOSED_SHELL('',({}))", fmt_refs(&faces)));
-        solid_ids.push(entities.push(format!("MANIFOLD_SOLID_BREP('',#{closed_shell})")));
+        // Deterministic product/solid name in shell (append) order; the
+        // shell and the solid wrapping it carry the same name.
+        let name = fmt_step_string(&format!("PlumbSolid{}", shell_index + 1));
+        let closed_shell = entities.push(format!("CLOSED_SHELL({name},({}))", fmt_refs(&faces)));
+        solid_ids.push(entities.push(format!("MANIFOLD_SOLID_BREP({name},#{closed_shell})")));
     }
 
     // Global placement, units and uncertainty context.
@@ -716,13 +739,90 @@ pub fn write_step(brep: &Brep, tol: Tol, out: &mut impl Write) -> Result<(), Ste
 mod tests {
     use super::*;
     use plumb_geom::Ellipse;
-    use plumb_math::Vec3;
-    use plumb_topo::{box_brep, cone_brep, cylinder_brep, sphere_brep, torus_brep};
+    use plumb_math::{Quat, Transform, Vec3};
+    use plumb_topo::{
+        CoedgeId, CurveId, EdgeId, FaceId, LoopId, SurfaceId, VertexId, box_brep, cone_brep,
+        cylinder_brep, sphere_brep, torus_brep, validate,
+    };
 
     fn write(brep: &Brep) -> Result<String, StepError> {
         let mut out = Vec::new();
         write_step(brep, Tol::STANDARD, &mut out)?;
         Ok(String::from_utf8(out).unwrap())
+    }
+
+    /// A two-shell B-rep: a 10x20x30 box at the origin plus a translated
+    /// 5x5x5 box, merged by appending the second box's arenas with every
+    /// typed index offset into the combined B-rep.
+    fn two_box_brep() -> Brep {
+        let mut combined = box_brep(Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let second =
+            box_brep(Vec3::new(5.0, 5.0, 5.0))
+                .unwrap()
+                .transformed(Transform::from_parts(
+                    Quat::IDENTITY,
+                    Vec3::new(100.0, 0.0, 0.0),
+                    1.0,
+                ));
+        let vertex_off = combined.vertices.len() as u32;
+        let edge_off = combined.edges.len() as u32;
+        let coedge_off = combined.coedges.len() as u32;
+        let loop_off = combined.loops.len() as u32;
+        let face_off = combined.faces.len() as u32;
+        let surface_off = combined.surfaces.len() as u32;
+        let curve_off = combined.curves.len() as u32;
+
+        combined.vertices.extend(second.vertices.iter().copied());
+        combined.surfaces.extend(second.surfaces.iter().cloned());
+        combined.curves.extend(second.curves.iter().cloned());
+        for edge in &second.edges {
+            combined.edges.push(plumb_topo::Edge {
+                curve: CurveId(edge.curve.0 + curve_off),
+                v0: VertexId(edge.v0.0 + vertex_off),
+                v1: VertexId(edge.v1.0 + vertex_off),
+                ..*edge
+            });
+        }
+        for coedge in &second.coedges {
+            combined.coedges.push(plumb_topo::Coedge {
+                edge: EdgeId(coedge.edge.0 + edge_off),
+                next: CoedgeId(coedge.next.0 + coedge_off),
+                prev: CoedgeId(coedge.prev.0 + coedge_off),
+                partner: coedge.partner.map(|id| CoedgeId(id.0 + coedge_off)),
+                ..*coedge
+            });
+        }
+        for loop_ in &second.loops {
+            combined.loops.push(plumb_topo::Loop {
+                coedges: loop_
+                    .coedges
+                    .iter()
+                    .map(|id| CoedgeId(id.0 + coedge_off))
+                    .collect(),
+            });
+        }
+        for face in &second.faces {
+            combined.faces.push(plumb_topo::Face {
+                surface: SurfaceId(face.surface.0 + surface_off),
+                loops: face
+                    .loops
+                    .iter()
+                    .map(|id| LoopId(id.0 + loop_off))
+                    .collect(),
+                ..*face
+            });
+        }
+        for shell in &second.shells {
+            combined.shells.push(plumb_topo::Shell {
+                faces: shell
+                    .faces
+                    .iter()
+                    .map(|id| FaceId(id.0 + face_off))
+                    .collect(),
+                ..*shell
+            });
+        }
+        combined
     }
 
     /// Every `#id` referenced on the right-hand side of an entity must be
@@ -790,6 +890,11 @@ mod tests {
         assert_eq!(text.matches("VERTEX_POINT(").count(), 8);
         assert!(text.contains("CLOSED_SHELL("));
         assert!(text.contains("MANIFOLD_SOLID_BREP("));
+        assert!(text.contains("CLOSED_SHELL('PlumbSolid1',"), "{text}");
+        assert!(
+            text.contains("MANIFOLD_SOLID_BREP('PlumbSolid1',"),
+            "{text}"
+        );
         assert!(text.contains("ADVANCED_BREP_SHAPE_REPRESENTATION("));
         assert!(text.contains("GLOBAL_UNCERTAINTY_ASSIGNED_MEASUREMENT"));
         assert!(text.contains("GLOBAL_UNIT_ASSIGNED_MEASUREMENT"));
@@ -874,6 +979,58 @@ mod tests {
         let err = write_step(&brep, Tol::new(0.0, 0.0), &mut out).unwrap_err();
         assert!(matches!(err, StepError::InvalidTolerance { .. }), "{err:?}");
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn two_solid_brep_names_each_solid_and_round_trips() {
+        let brep = two_box_brep();
+        assert_eq!(brep.shells.len(), 2);
+        let expected = validate(&brep).unwrap().mass.volume;
+        assert!(
+            (expected - 6125.0).abs() / 6125.0 < 1e-9,
+            "combined volume {expected} vs 6125"
+        );
+
+        let text = write(&brep).unwrap();
+        assert_eq!(
+            text.matches("MANIFOLD_SOLID_BREP('PlumbSolid").count(),
+            2,
+            "{text}"
+        );
+        assert!(
+            text.contains("MANIFOLD_SOLID_BREP('PlumbSolid1',"),
+            "{text}"
+        );
+        assert!(
+            text.contains("MANIFOLD_SOLID_BREP('PlumbSolid2',"),
+            "{text}"
+        );
+        assert!(text.contains("CLOSED_SHELL('PlumbSolid1',"), "{text}");
+        assert!(text.contains("CLOSED_SHELL('PlumbSolid2',"), "{text}");
+        // Names follow shell (append) order.
+        let first = text.find("MANIFOLD_SOLID_BREP('PlumbSolid1',").unwrap();
+        let second = text.find("MANIFOLD_SOLID_BREP('PlumbSolid2',").unwrap();
+        assert!(first < second, "{text}");
+        assert_references_resolve(&text);
+
+        let imported = crate::step_read::read_step(&text, Tol::STANDARD).unwrap();
+        assert_eq!(imported.shells.len(), 2);
+        let validation = validate(&imported).unwrap();
+        assert_eq!(validation.shells.len(), 2);
+        assert!(
+            (validation.mass.volume - expected).abs() / expected < 1e-9,
+            "round-trip volume {} vs {expected}",
+            validation.mass.volume
+        );
+    }
+
+    #[test]
+    fn step_string_escapes_apostrophes_and_backslashes() {
+        assert_eq!(fmt_step_string(""), "''");
+        assert_eq!(fmt_step_string("PlumbSolid1"), "'PlumbSolid1'");
+        // ISO 10303-21: `'` -> `''` and `\` -> `\\` inside the literal.
+        assert_eq!(fmt_step_string("a'b\\c"), "'a''b\\\\c'");
+        assert_eq!(fmt_step_string("'\\"), "'''\\\\'");
     }
 
     #[test]
