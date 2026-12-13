@@ -4463,13 +4463,11 @@ mod tests {
             // (see docs/C3.md blocker 3, fixed in mass.rs).
             | "sphere_union_box.step"
             | "box_minus_sphere.step" => C3Expected::Imports,
-            // Imports and validates (B-spline edges subdivided), but the
-            // cylindrical face is a seam-slit loop (seam connecting the
-            // spherical hole to the outer boundary) whose unwrapped
-            // parameter-space region the mass integrator misreads:
-            // volume/area disagree with OCCT by >1e-2 relative. Reader
-            // geometry is exact (chain points lie on both surfaces);
-            // this is the mass-integration slit-loop limitation.
+            // Imports and validates (B-spline edges subdivided). The
+            // cylindrical seam-slit loop is handled by mass integration
+            // (slit_split) and volume now matches at 5.7e-7, but total
+            // area still misses 1e-6 by ~1.3e-5 — entirely the spherical
+            // face's pole-slit excursions (docs/C3.md blocker 4).
             "cylinder_minus_sphere.step" => C3Expected::MassMismatch,
             other => panic!("no expected outcome recorded for C3 corpus file {other}"),
         }

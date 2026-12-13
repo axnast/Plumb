@@ -27,7 +27,7 @@ use std::fmt;
 use plumb_geom::{Curve, Surface};
 use plumb_math::{Vec2, Vec3};
 
-use crate::brep::{Brep, FaceId, LoopId};
+use crate::brep::{Brep, CoedgeId, FaceId, LoopId, VertexId};
 
 /// Volume, surface area and centroid of a solid.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -287,78 +287,90 @@ pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
         // Outer loop first, then holes: each loop is normalized to
         // counter-clockwise in parameter space and holes subtract.
         for (loop_index, &loop_id) in face.loops.iter().enumerate() {
-            let loop_sign = if loop_index == 0 { 1.0 } else { -1.0 };
-            let (samples, corner) = boundary_samples(brep, loop_id, surface)?;
-            let samples = with_pole_detour(samples, surface, corner);
-            // The boundary integral is orientation-sensitive while the region is
-            // not: normalize the loop to counter-clockwise in parameter space.
-            let signed_area: f64 = (0..samples.len())
-                .map(|i| samples[i].uv.cross(samples[(i + 1) % samples.len()].uv))
-                .sum();
-            let orientation = if signed_area < 0.0 { -1.0 } else { 1.0 };
-            // Expected traversal orientation in parameter space: an outer
-            // loop runs counter-clockwise seen from the face normal, so it
-            // is counter-clockwise in (u, v) exactly when the face agrees
-            // with the surface sense; a hole runs the other way. When the
-            // shoelace sign disagrees, the loop bounds the complementary
-            // region of the parameter domain (a sphere or torus segment
-            // wrapping the poles/seam, whose (u, v) loop winds around the
-            // excluded patch): the boundary integral then evaluates the
-            // excluded patch, and the face is the canonical domain minus
-            // it. Cylinder/cone regions are contractible in the strip, so
-            // a disagreement there cannot be a complement region.
-            let expected_orientation = if loop_index == 0 { sign } else { -sign };
-            // A loop whose parameter polygon already spans the whole
-            // canonical domain (a slit cycle on a closed surface, e.g. the
-            // torus primitive) has no complement to take, whatever its
-            // traversal convention.
-            let canon_uv_area = match surface {
-                crate::geom::SurfaceGeom::Sphere(_) => std::f64::consts::TAU * std::f64::consts::PI,
-                crate::geom::SurfaceGeom::Torus(_) => std::f64::consts::TAU * std::f64::consts::TAU,
-                _ => 0.0,
-            };
-            let complement = signed_area != 0.0
-                && orientation != expected_orientation
-                && signed_area.abs() * 0.5 < canon_uv_area * 0.999
-                && matches!(
-                    surface,
-                    crate::geom::SurfaceGeom::Sphere(_) | crate::geom::SurfaceGeom::Torus(_)
-                );
-            let u0 = samples
-                .iter()
-                .map(|sample| sample.uv.x)
-                .fold(f64::INFINITY, f64::min);
-            let mut face_area = 0.0;
-            let mut face_volume = 0.0;
-            let mut face_moment = Vec3::ZERO;
+            let face_loop_sign = if loop_index == 0 { 1.0 } else { -1.0 };
+            let ordered = ordered_coedges(brep, loop_id)?;
+            // A slit loop (outer walk + slit + hole walk in one loop, the
+            // shape OCCT writes for a holed cylindrical face) is split at
+            // its repeated junction vertex into two subloops, each sampled
+            // and integrated fresh; see `slit_split`.
+            let subloops = slit_split(brep, loop_id, &ordered, surface)
+                .unwrap_or_else(|| vec![(ordered, 1.0)]);
+            for (arc_coedges, arc_sign) in &subloops {
+                let loop_sign = face_loop_sign * arc_sign;
+                let (samples, corner) = boundary_samples(brep, arc_coedges, surface, loop_id)?;
+                let samples = with_pole_detour(samples, surface, corner);
+                // The boundary integral is orientation-sensitive while the region is
+                // not: normalize the loop to counter-clockwise in parameter space.
+                let signed_area = loop_signed_area(&samples);
+                let orientation = if signed_area < 0.0 { -1.0 } else { 1.0 };
+                // Expected traversal orientation in parameter space: an outer
+                // loop runs counter-clockwise seen from the face normal, so it
+                // is counter-clockwise in (u, v) exactly when the face agrees
+                // with the surface sense; a hole runs the other way. When the
+                // shoelace sign disagrees, the loop bounds the complementary
+                // region of the parameter domain (a sphere or torus segment
+                // wrapping the poles/seam, whose (u, v) loop winds around the
+                // excluded patch): the boundary integral then evaluates the
+                // excluded patch, and the face is the canonical domain minus
+                // it. Cylinder/cone regions are contractible in the strip, so
+                // a disagreement there cannot be a complement region.
+                let expected_orientation = if loop_index == 0 { sign } else { -sign };
+                // A loop whose parameter polygon already spans the whole
+                // canonical domain (a slit cycle on a closed surface, e.g. the
+                // torus primitive) has no complement to take, whatever its
+                // traversal convention.
+                let canon_uv_area = match surface {
+                    crate::geom::SurfaceGeom::Sphere(_) => {
+                        std::f64::consts::TAU * std::f64::consts::PI
+                    }
+                    crate::geom::SurfaceGeom::Torus(_) => {
+                        std::f64::consts::TAU * std::f64::consts::TAU
+                    }
+                    _ => 0.0,
+                };
+                let complement = signed_area != 0.0
+                    && orientation != expected_orientation
+                    && signed_area.abs() * 0.5 < canon_uv_area * 0.999
+                    && matches!(
+                        surface,
+                        crate::geom::SurfaceGeom::Sphere(_) | crate::geom::SurfaceGeom::Torus(_)
+                    );
+                let u0 = samples
+                    .iter()
+                    .map(|sample| sample.uv.x)
+                    .fold(f64::INFINITY, f64::min);
+                let mut face_area = 0.0;
+                let mut face_volume = 0.0;
+                let mut face_moment = Vec3::ZERO;
 
-            for sample in samples {
-                let v = sample.uv.y;
-                let measure = sample.dv_dt * sample.weight;
+                for sample in samples {
+                    let v = sample.uv.y;
+                    let measure = sample.dv_dt * sample.weight;
 
-                let origin = comp_origins[face_comp[face_index]];
-                let (h_volume, h_area, h_moment) =
-                    integrate_h(surface, sign, origin, u0, sample.uv.x, v);
-                face_volume += h_volume * measure / 3.0;
-                face_area += h_area * measure;
-                face_moment += h_moment * (measure * 0.25);
-            }
-            let comp = face_comp[face_index];
-            if complement {
-                // `orientation * face_*` is the excluded patch's integral
-                // (the loop normalized counter-clockwise); the face itself
-                // is the canonical domain minus that patch.
-                let origin = comp_origins[comp];
-                let (canon_volume, canon_moment, canon_area) =
-                    canonical_domain_integrals(surface, origin, sign, corner);
-                comp_volume[comp] += loop_sign * (canon_volume - orientation * face_volume);
-                comp_moment[comp] += (canon_moment - face_moment * orientation) * loop_sign;
-                area += loop_sign * (canon_area - face_area.abs());
-            } else {
-                comp_volume[comp] += loop_sign * orientation * face_volume;
-                comp_moment[comp] += face_moment * (loop_sign * orientation);
-                // The area is a region property: independent of the loop's orientation.
-                area += loop_sign * face_area.abs();
+                    let origin = comp_origins[face_comp[face_index]];
+                    let (h_volume, h_area, h_moment) =
+                        integrate_h(surface, sign, origin, u0, sample.uv.x, v);
+                    face_volume += h_volume * measure / 3.0;
+                    face_area += h_area * measure;
+                    face_moment += h_moment * (measure * 0.25);
+                }
+                let comp = face_comp[face_index];
+                if complement {
+                    // `orientation * face_*` is the excluded patch's integral
+                    // (the loop normalized counter-clockwise); the face itself
+                    // is the canonical domain minus that patch.
+                    let origin = comp_origins[comp];
+                    let (canon_volume, canon_moment, canon_area) =
+                        canonical_domain_integrals(surface, origin, sign, corner);
+                    comp_volume[comp] += loop_sign * (canon_volume - orientation * face_volume);
+                    comp_moment[comp] += (canon_moment - face_moment * orientation) * loop_sign;
+                    area += loop_sign * (canon_area - face_area.abs());
+                } else {
+                    comp_volume[comp] += loop_sign * orientation * face_volume;
+                    comp_moment[comp] += face_moment * (loop_sign * orientation);
+                    // The area is a region property: independent of the loop's orientation.
+                    area += loop_sign * face_area.abs();
+                }
             }
         }
     }
@@ -499,23 +511,152 @@ fn with_pole_detour(
     out
 }
 
-/// Gauss samples of one loop, in parameter space and unwrapped at seams.
-fn boundary_samples(
+/// Coedges of `loop_id` in traversal order, following `next` pointers.
+fn ordered_coedges(brep: &Brep, loop_id: LoopId) -> Result<Vec<CoedgeId>, MassError> {
+    let loop_ = brep.loop_(loop_id).ok_or(MassError::DanglingReference)?;
+    let first = *loop_
+        .coedges
+        .first()
+        .ok_or(MassError::OpenLoop { loop_: loop_id })?;
+    let mut ordered = Vec::with_capacity(loop_.coedges.len());
+    let mut current = first;
+    for _ in 0..loop_.coedges.len() {
+        ordered.push(current);
+        current = brep
+            .coedge(current)
+            .ok_or(MassError::DanglingReference)?
+            .next;
+    }
+    if current != first {
+        return Err(MassError::OpenLoop { loop_: loop_id });
+    }
+    Ok(ordered)
+}
+
+/// Shoelace sum of a sample polygon (twice its signed (u, v) area, the
+/// closing segment from the last sample back to the first included).
+fn loop_signed_area(samples: &[BoundarySample]) -> f64 {
+    (0..samples.len())
+        .map(|i| samples[i].uv.cross(samples[(i + 1) % samples.len()].uv))
+        .sum()
+}
+
+/// Minimum |shoelace sum| (twice the (u, v) area) a slit subloop must have
+/// to be accepted: 1e-12 in uv² units. Genuine subloops over supported
+/// geometry (features at least ~1e-3 in xyz) have areas many orders of
+/// magnitude larger, while degenerate out-and-back slit walks (a seam
+/// excursion to a pole, a full-circle edge alone) sit at rounding level.
+const SLIT_MIN_SIGNED_AREA: f64 = 1e-12;
+
+/// Start vertex of a coedge's traversal, or `None` on a dangling reference.
+fn coedge_start(brep: &Brep, coedge_id: CoedgeId) -> Option<VertexId> {
+    let coedge = brep.coedge(coedge_id)?;
+    let edge = brep.edge(coedge.edge)?;
+    Some(if coedge.sense { edge.v0 } else { edge.v1 })
+}
+
+/// Split a slit loop at its repeated junction vertex into two subloops.
+///
+/// Some writers (OCCT, in the C3 corpus) emit a face whose outer boundary
+/// and a hole are a *single* loop: the walk goes around the outer
+/// boundary, out along a slit to the hole, around the hole, and back
+/// along the slit (traversed out and back). The junction vertex where
+/// the slit meets the walk therefore appears twice in the loop's vertex
+/// sequence. Integrated as one loop in unwrapped (u, v) — where seam
+/// copies of the slit sit at different period offsets — the walk reads
+/// as outer+hole rather than outer−hole. Splitting at the repeated
+/// vertex into the two arcs between its occurrences gives an outer walk
+/// and a hole walk; resampled fresh, each integrates as the simple
+/// polygon it bounds, the slit segments cancelling within the arcs.
+///
+/// Returns `(arc coedges, sign)` pairs, the sign being `+1` for the outer
+/// walk and `-1` for a hole walk, inferred from orientation: the arc
+/// with the larger (u, v) area carries the outer orientation (an outer
+/// region always contains its hole), an arc running the other way is a
+/// hole. Arcs running the outer's way keep `+1` (a split of the outer
+/// walk itself at a seam vertex yields two such arcs). Guards: the
+/// repeated vertex must match exactly (same `VertexId`), both arcs need
+/// at least two coedges and nonzero (u, v) area, and sphere/torus faces
+/// are never split — their loops are handled by the complement-region
+/// logic in `mass_properties`, and the torus primitive's full-domain
+/// slit cycle must integrate as one loop. `None` falls back to the
+/// whole-loop path.
+fn slit_split(
     brep: &Brep,
     loop_id: LoopId,
+    ordered: &[CoedgeId],
     surface: &crate::geom::SurfaceGeom,
+) -> Option<Vec<(Vec<CoedgeId>, f64)>> {
+    if matches!(
+        surface,
+        crate::geom::SurfaceGeom::Sphere(_) | crate::geom::SurfaceGeom::Torus(_)
+    ) {
+        return None;
+    }
+    let count = ordered.len();
+    if count < 4 {
+        return None;
+    }
+    let mut starts: Vec<VertexId> = Vec::with_capacity(count);
+    for &coedge_id in ordered {
+        starts.push(coedge_start(brep, coedge_id)?);
+    }
+    for i in 0..count {
+        for j in i + 2..count {
+            if starts[j] != starts[i] || count - (j - i) < 2 {
+                continue;
+            }
+            let arc1: Vec<CoedgeId> = ordered[i..j].to_vec();
+            let mut arc2: Vec<CoedgeId> = ordered[j..].to_vec();
+            arc2.extend_from_slice(&ordered[..i]);
+            let Ok((samples1, _)) = boundary_samples(brep, &arc1, surface, loop_id) else {
+                continue;
+            };
+            let Ok((samples2, _)) = boundary_samples(brep, &arc2, surface, loop_id) else {
+                continue;
+            };
+            let area1 = loop_signed_area(&samples1);
+            let area2 = loop_signed_area(&samples2);
+            if area1.abs() <= SLIT_MIN_SIGNED_AREA || area2.abs() <= SLIT_MIN_SIGNED_AREA {
+                continue;
+            }
+            let orientation = |area: f64| if area < 0.0 { -1.0 } else { 1.0 };
+            let outer_orientation = if area1.abs() >= area2.abs() {
+                orientation(area1)
+            } else {
+                orientation(area2)
+            };
+            let arc_sign = |area: f64| {
+                if orientation(area) == outer_orientation {
+                    1.0
+                } else {
+                    -1.0
+                }
+            };
+            return Some(vec![(arc1, arc_sign(area1)), (arc2, arc_sign(area2))]);
+        }
+    }
+    None
+}
+
+/// Gauss samples of one loop (or one slit subloop: a closed coedge
+/// sequence in traversal order), in parameter space and unwrapped at
+/// seams, starting fresh at the sequence's first vertex.
+fn boundary_samples(
+    brep: &Brep,
+    coedges: &[CoedgeId],
+    surface: &crate::geom::SurfaceGeom,
+    loop_id: LoopId,
 ) -> Result<(Vec<BoundarySample>, Vec2), MassError> {
     const SEGMENTS: usize = 8;
-    let loop_ = brep.loop_(loop_id).ok_or(MassError::DanglingReference)?;
+    if coedges.is_empty() {
+        return Err(MassError::OpenLoop { loop_: loop_id });
+    }
     let mut samples = Vec::new();
     let mut corner_raw: Option<Vec2> = None;
     let mut previous_raw: Option<Vec2> = None;
     let mut previous_uv: Option<Vec2> = None;
-    let mut coedge_id = *loop_
-        .coedges
-        .first()
-        .ok_or(MassError::OpenLoop { loop_: loop_id })?;
-    for _ in 0..loop_.coedges.len() {
+    for &coedge_id in coedges {
         let coedge = brep.coedge(coedge_id).ok_or(MassError::DanglingReference)?;
         let edge = brep.edge(coedge.edge).ok_or(MassError::DanglingReference)?;
         let curve = brep.curve(edge.curve).ok_or(MassError::DanglingReference)?;
@@ -564,10 +705,6 @@ fn boundary_samples(
                 });
             }
         }
-        coedge_id = coedge.next;
-    }
-    if coedge_id != loop_.coedges[0] {
-        return Err(MassError::OpenLoop { loop_: loop_id });
     }
     // The loop's starting corner, period-shifted next to the first sample.
     let first_uv = samples
@@ -699,5 +836,235 @@ mod tests {
             mass.centroid.x
         );
         assert!(mass.centroid.y.abs() < 1e-8 && mass.centroid.z.abs() < 1e-8);
+    }
+
+    /// Hollow-looking closed solid for the slit-loop tests: a cylinder
+    /// (radius 4, height 6) whose lateral face has a rectangular hole in
+    /// (u, v) (`u ∈ [0.7, 1.9]`, `z ∈ [1.5, 3.5]`) plugged by a second
+    /// cylindrical patch, so the solid is exactly the full cylinder. The
+    /// lateral face is a *single* loop: outer rectangle, then a slit up
+    /// the `u = 0.7` generator, around the hole, and back down the slit
+    /// (the junction vertex at `z = 0` repeats). `rotated` starts that
+    /// same loop at the hole corner instead of at the junction.
+    /// Returns the B-rep and the lateral face's loop id.
+    fn slit_cylinder_brep(rotated: bool) -> (Brep, LoopId) {
+        use crate::brep::{BrepBuilder, VertexId};
+        use crate::geom::{CurveGeom, SurfaceGeom};
+        use plumb_geom::{Circle, Cylinder, Line, Plane};
+
+        let (radius, height) = (4.0_f64, 6.0_f64);
+        let (u1, u2, z1, z2) = (0.7_f64, 1.9_f64, 1.5_f64, 3.5_f64);
+        let cylinder = Cylinder::new(Vec3::ZERO, Vec3::Z, radius).expect("cylinder");
+        let point = |u: f64, z: f64| cylinder.radial(u) * radius + Vec3::new(0.0, 0.0, z);
+
+        let mut builder = BrepBuilder::new();
+        let junction = builder.add_vertex(point(u1, 0.0), TOL_LEN);
+        let top_junction = builder.add_vertex(point(u1, height), TOL_LEN);
+        let mut hole = |u: f64, z: f64| builder.add_vertex(point(u, z), TOL_LEN);
+        let (h1, h2, h3, h4): (VertexId, VertexId, VertexId, VertexId) =
+            (hole(u1, z1), hole(u2, z1), hole(u2, z2), hole(u1, z2));
+
+        let flat_circle = |builder: &mut BrepBuilder, z: f64| {
+            builder.add_curve(CurveGeom::Circle(
+                Circle::new(Vec3::new(0.0, 0.0, z), Vec3::Z, radius).expect("circle"),
+            ))
+        };
+        let generator = |builder: &mut BrepBuilder, from: Vec3| {
+            builder.add_curve(CurveGeom::Line(Line::new(from, Vec3::Z).expect("line")))
+        };
+        let bottom_curve = flat_circle(&mut builder, 0.0);
+        let top_curve = flat_circle(&mut builder, height);
+        let hole_bottom_curve = flat_circle(&mut builder, z1);
+        let hole_top_curve = flat_circle(&mut builder, z2);
+        let outer_generator = generator(&mut builder, point(u1, 0.0));
+        let hole_left = generator(&mut builder, point(u1, z1));
+        let hole_right = generator(&mut builder, point(u2, z1));
+
+        let turn = std::f64::consts::TAU;
+        let bottom_edge =
+            builder.add_edge(bottom_curve, junction, junction, u1, u1 + turn, TOL_LEN);
+        let outer_generator_edge = builder.add_edge(
+            outer_generator,
+            junction,
+            top_junction,
+            0.0,
+            height,
+            TOL_LEN,
+        );
+        let top_edge = builder.add_edge(
+            top_curve,
+            top_junction,
+            top_junction,
+            u1,
+            u1 + turn,
+            TOL_LEN,
+        );
+        // The slit is the lower part of the junction generator.
+        let slit_edge = builder.add_edge(outer_generator, junction, h1, 0.0, z1, TOL_LEN);
+        let hole_left_edge = builder.add_edge(hole_left, h1, h4, 0.0, z2 - z1, TOL_LEN);
+        let hole_top_edge = builder.add_edge(hole_top_curve, h4, h3, u1, u2, TOL_LEN);
+        let hole_right_edge = builder.add_edge(hole_right, h2, h3, 0.0, z2 - z1, TOL_LEN);
+        let hole_bottom_edge = builder.add_edge(hole_bottom_curve, h1, h2, u1, u2, TOL_LEN);
+
+        // Outer walk counter-clockwise in (u, v), then the slit out, the
+        // hole clockwise, and the slit back: one weakly simple loop.
+        let outer = [
+            (bottom_edge, true),
+            (outer_generator_edge, true),
+            (top_edge, false),
+            (outer_generator_edge, false),
+        ];
+        let hole_walk = [
+            (slit_edge, true),
+            (hole_left_edge, true),
+            (hole_top_edge, true),
+            (hole_right_edge, false),
+            (hole_bottom_edge, false),
+            (slit_edge, false),
+        ];
+        let lateral_uses: Vec<(crate::brep::EdgeId, bool)> = if rotated {
+            [
+                hole_walk[1],
+                hole_walk[2],
+                hole_walk[3],
+                hole_walk[4],
+                hole_walk[5],
+                outer[0],
+                outer[1],
+                outer[2],
+                outer[3],
+                hole_walk[0],
+            ]
+            .to_vec()
+        } else {
+            [outer.as_slice(), hole_walk.as_slice()].concat()
+        };
+        let lateral_loop = builder.add_loop(&lateral_uses);
+        // The plug patch: the same rectangle traversed counter-clockwise.
+        let patch_loop = builder.add_loop(&[
+            (hole_bottom_edge, true),
+            (hole_right_edge, true),
+            (hole_top_edge, false),
+            (hole_left_edge, false),
+        ]);
+        let bottom_loop = builder.add_loop(&[(bottom_edge, false)]);
+        let top_loop = builder.add_loop(&[(top_edge, true)]);
+
+        let lateral_surface = builder.add_surface(SurfaceGeom::Cylinder(cylinder));
+        let bottom_surface = builder.add_surface(SurfaceGeom::Plane(
+            Plane::from_normal(Vec3::ZERO, -Vec3::Z).expect("plane"),
+        ));
+        let top_surface = builder.add_surface(SurfaceGeom::Plane(
+            Plane::from_normal(Vec3::new(0.0, 0.0, height), Vec3::Z).expect("plane"),
+        ));
+        let lateral = builder.add_face(lateral_surface, true, &[lateral_loop], TOL_LEN);
+        let patch = builder.add_face(lateral_surface, true, &[patch_loop], TOL_LEN);
+        let bottom = builder.add_face(bottom_surface, true, &[bottom_loop], TOL_LEN);
+        let top = builder.add_face(top_surface, true, &[top_loop], TOL_LEN);
+        builder.add_shell(&[lateral, patch, bottom, top], true);
+        (builder.finish().expect("slit cylinder"), lateral_loop)
+    }
+
+    #[test]
+    fn slit_loop_cylindrical_face_mass_is_exact() {
+        // The hole in the lateral face is plugged by a co-surface patch,
+        // so the solid is the full cylinder: volume πr²h, area 2πrh + 2πr².
+        // Reading the slit loop as outer+hole instead of outer−hole
+        // (plus the plug) misses the volume by twice the hole patch's
+        // contribution, about 4% here.
+        let (brep, lateral_loop) = slit_cylinder_brep(false);
+        // The split path must actually engage on this loop (junction
+        // vertex repeated at positions 0 and 4), outer arc first.
+        let face = brep
+            .faces
+            .iter()
+            .find(|face| face.loops.contains(&lateral_loop))
+            .expect("lateral face");
+        let surface = brep.surface(face.surface).expect("surface");
+        let ordered = ordered_coedges(&brep, lateral_loop).expect("ordered");
+        let split = slit_split(&brep, lateral_loop, &ordered, surface).expect("slit split");
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].0.len(), 4, "outer walk");
+        assert_eq!(split[0].1, 1.0, "outer walk adds");
+        assert_eq!(split[1].0.len(), 6, "slit + hole walk");
+        assert_eq!(split[1].1, -1.0, "hole walk subtracts");
+
+        let mass = mass_properties(&brep).expect("mass");
+        let (radius, height) = (4.0_f64, 6.0_f64);
+        let expected_volume = std::f64::consts::PI * radius * radius * height;
+        let expected_area = 2.0 * std::f64::consts::PI * radius * height
+            + 2.0 * std::f64::consts::PI * radius * radius;
+        assert!(
+            (mass.volume - expected_volume).abs() / expected_volume < 1e-6,
+            "volume {} vs {expected_volume}",
+            mass.volume
+        );
+        assert!(
+            (mass.area - expected_area).abs() / expected_area < 1e-6,
+            "area {} vs {expected_area}",
+            mass.area
+        );
+        assert!(
+            mass.centroid.x.abs() < 1e-6
+                && mass.centroid.y.abs() < 1e-6
+                && (mass.centroid.z - height / 2.0).abs() < 1e-6,
+            "centroid {:?}",
+            mass.centroid
+        );
+    }
+
+    #[test]
+    fn slit_split_handles_occt_like_sequence_from_any_start() {
+        // Same slit loop as `slit_cylinder_brep`, but rotated so it starts
+        // at the hole corner `h1` (sequence: hole walk, slit back, outer
+        // walk, slit out). The repeated vertex is `h1` (positions 0 and
+        // 4); the split must yield the pure hole rectangle (4 coedges,
+        // hole sign) and the outer walk carrying both slit traversals
+        // (6 coedges, outer sign).
+        let (brep, lateral_loop) = slit_cylinder_brep(true);
+        let face = brep
+            .faces
+            .iter()
+            .find(|face| face.loops.contains(&lateral_loop))
+            .expect("lateral face");
+        let surface = brep.surface(face.surface).expect("surface");
+        let ordered = ordered_coedges(&brep, lateral_loop).expect("ordered");
+        assert_eq!(ordered.len(), 10);
+
+        let split = slit_split(&brep, lateral_loop, &ordered, surface).expect("slit split");
+        assert_eq!(split.len(), 2);
+        let (hole_arc, hole_sign) = &split[0];
+        let (outer_arc, outer_sign) = &split[1];
+        assert_eq!(hole_arc.len(), 4, "hole rectangle");
+        assert_eq!(*hole_sign, -1.0, "hole walk subtracts");
+        assert_eq!(outer_arc.len(), 6, "outer walk with both slit traversals");
+        assert_eq!(*outer_sign, 1.0, "outer walk adds");
+
+        // Orientation pairing from the walk order: hole runs clockwise
+        // in (u, v), outer counter-clockwise, and the outer's signed
+        // area dominates (it contains the hole).
+        let (hole_samples, _) =
+            boundary_samples(&brep, hole_arc, surface, lateral_loop).expect("hole samples");
+        let (outer_samples, _) =
+            boundary_samples(&brep, outer_arc, surface, lateral_loop).expect("outer samples");
+        let hole_area = loop_signed_area(&hole_samples);
+        let outer_area = loop_signed_area(&outer_samples);
+        assert!(hole_area < 0.0, "hole signed area {hole_area}");
+        assert!(outer_area > 0.0, "outer signed area {outer_area}");
+        assert!(outer_area.abs() > hole_area.abs());
+    }
+
+    #[test]
+    fn slit_split_ignores_plain_cylinder_loop() {
+        // The cylinder primitive's lateral loop revisits its seam
+        // vertices only consecutively (full-circle edges) and must not
+        // be split: the whole-loop path integrates it exactly (see the
+        // primitive mass tests).
+        let brep = crate::primitives::cylinder_brep(2.0, 5.0).expect("cylinder");
+        let face = &brep.faces[0];
+        let surface = brep.surface(face.surface).expect("surface");
+        let loop_id = face.loops[0];
+        let ordered = ordered_coedges(&brep, loop_id).expect("ordered");
+        assert!(slit_split(&brep, loop_id, &ordered, surface).is_none());
     }
 }
