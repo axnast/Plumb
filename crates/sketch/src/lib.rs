@@ -4,6 +4,11 @@
 //! model and residuals ([`constraints`]), and the Levenberg-Marquardt
 //! solver with Jacobian-rank DOF analysis ([`solver`]). Angle constraints
 //! and sketch regeneration are still to come.
+//!
+//! Line endpoint helpers [`trim_line_to`] / [`extend_line_to`] perform
+//! the geometric part of UI-level trim/extend edits on line entities
+//! only; picking the target point (and any re-coinciding of endpoints
+//! with neighbouring geometry) remains the caller's job.
 
 #![forbid(unsafe_code)]
 
@@ -19,6 +24,7 @@ pub use solver::{
 pub use wire::{Wire, WireError, WireSet, extract_wire, extract_wires, wire_area};
 
 use plumb_math::Vec2;
+use std::fmt;
 
 /// A 2D sketch entity, in sketch coordinates (millimetres).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,6 +136,152 @@ impl Sketch {
     }
 }
 
+/// Errors returned by [`trim_line_to`] and [`extend_line_to`]. On any
+/// error the sketch is left unchanged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TrimExtendError {
+    /// `line_idx` does not exist in the sketch.
+    DanglingEntity {
+        /// The offending entity index.
+        entity: usize,
+    },
+    /// The referenced entity is not a line (arcs are not trimmed or
+    /// extended by these helpers).
+    InvalidEntityKind {
+        /// The offending entity index.
+        entity: usize,
+    },
+    /// The operation would produce a zero-length line: `new_end`
+    /// coincides with the line's start, the projection of the target
+    /// onto the line lands on its start, or (for [`extend_line_to`])
+    /// the source line is already zero-length and has no direction
+    /// to project onto.
+    Degenerate {
+        /// The line entity that would become/stay zero-length.
+        entity: usize,
+    },
+    /// The new endpoint/target (or, for [`extend_line_to`], an
+    /// existing line endpoint) is not finite.
+    NonFinite {
+        /// The line entity involved.
+        entity: usize,
+    },
+}
+
+impl fmt::Display for TrimExtendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::DanglingEntity { entity } => {
+                write!(f, "trim/extend references missing entity {entity}")
+            }
+            Self::InvalidEntityKind { entity } => {
+                write!(
+                    f,
+                    "entity {entity} is not a line and cannot be trimmed/extended"
+                )
+            }
+            Self::Degenerate { entity } => {
+                write!(f, "trim/extend of entity {entity} would be degenerate")
+            }
+            Self::NonFinite { entity } => {
+                write!(f, "trim/extend of entity {entity} has a non-finite point")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TrimExtendError {}
+
+/// Move the `end` endpoint of the line at `line_idx` to `new_end`
+/// (the geometric core of a trim edit; the start is untouched).
+///
+/// `new_end` is used exactly as given: it is *not* projected onto the
+/// line and not clamped to the segment, so passing a point on the
+/// line shortens it along its direction while passing any other
+/// point re-aims the endpoint — choosing the on-line point (e.g. an
+/// intersection picked in the UI) is the caller's job. No other
+/// entity is adjusted, so endpoints coincident with this line's end
+/// are not carried along.
+///
+/// # Errors
+/// Returns [`TrimExtendError::DanglingEntity`] if `line_idx` is out of
+/// range, [`TrimExtendError::InvalidEntityKind`] if it is not a line,
+/// [`TrimExtendError::NonFinite`] if `new_end` (or the line's start)
+/// is not finite, and [`TrimExtendError::Degenerate`] if `new_end`
+/// coincides with the start. The sketch is unchanged on error.
+pub fn trim_line_to(
+    sketch: &mut Sketch,
+    line_idx: usize,
+    new_end: Vec2,
+) -> Result<(), TrimExtendError> {
+    let entity = sketch
+        .entities
+        .get_mut(line_idx)
+        .ok_or(TrimExtendError::DanglingEntity { entity: line_idx })?;
+    let Entity::Line { start, end } = entity else {
+        return Err(TrimExtendError::InvalidEntityKind { entity: line_idx });
+    };
+    if !new_end.is_finite() || !start.is_finite() {
+        return Err(TrimExtendError::NonFinite { entity: line_idx });
+    }
+    if new_end == *start {
+        return Err(TrimExtendError::Degenerate { entity: line_idx });
+    }
+    *end = new_end;
+    Ok(())
+}
+
+/// Extend (or otherwise reposition) the line at `line_idx` by
+/// projecting `target` onto the line's direction and setting its
+/// `end` to that projection: with `dir = end - start`, the new end
+/// is `start + dir * ((target - start) . dir / |dir|^2)`. The start
+/// and the line's direction are preserved; only the length along
+/// the direction changes. This is a pure projection — the result
+/// may be shorter than the current line, or lie on the opposite side
+/// of `start`, if the projection of `target` does; the caller picks
+/// a target projecting to the intended point. UI-level extend
+/// semantics (casting to a neighbouring entity, carrying coincident
+/// endpoints along) are the caller's job.
+///
+/// # Errors
+/// Returns [`TrimExtendError::DanglingEntity`] if `line_idx` is out of
+/// range, [`TrimExtendError::InvalidEntityKind`] if it is not a line,
+/// [`TrimExtendError::NonFinite`] if `target` or a line endpoint is
+/// not finite, and [`TrimExtendError::Degenerate`] if the current
+/// line is zero-length (no direction to project onto) or the
+/// projection lands exactly on `start`. The sketch is unchanged on
+/// error.
+pub fn extend_line_to(
+    sketch: &mut Sketch,
+    line_idx: usize,
+    target: Vec2,
+) -> Result<(), TrimExtendError> {
+    let entity = sketch
+        .entities
+        .get_mut(line_idx)
+        .ok_or(TrimExtendError::DanglingEntity { entity: line_idx })?;
+    let Entity::Line { start, end } = entity else {
+        return Err(TrimExtendError::InvalidEntityKind { entity: line_idx });
+    };
+    if !target.is_finite() || !start.is_finite() || !end.is_finite() {
+        return Err(TrimExtendError::NonFinite { entity: line_idx });
+    }
+    let dir = *end - *start;
+    let len_sq = dir.length_squared();
+    if len_sq <= 0.0 || !len_sq.is_finite() {
+        return Err(TrimExtendError::Degenerate { entity: line_idx });
+    }
+    let projected = *start + dir * ((target - *start).dot(dir) / len_sq);
+    if !projected.is_finite() {
+        return Err(TrimExtendError::NonFinite { entity: line_idx });
+    }
+    if projected == *start {
+        return Err(TrimExtendError::Degenerate { entity: line_idx });
+    }
+    *end = projected;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +311,116 @@ mod tests {
         };
         assert!(!entity.is_valid());
         assert!(entity.bounds().is_none());
+    }
+
+    fn line_entity(start: Vec2, end: Vec2) -> Entity {
+        Entity::Line { start, end }
+    }
+
+    #[test]
+    fn trim_line_to_moves_end_and_rejects_degenerate() {
+        let mut sketch = Sketch::new();
+        sketch.push(line_entity(Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0)));
+        sketch.push(Entity::Circle {
+            center: Vec2::ZERO,
+            radius: 1.0,
+        });
+
+        trim_line_to(&mut sketch, 0, Vec2::new(2.0, 0.0)).expect("trim along line");
+        assert_eq!(
+            sketch.entities[0],
+            line_entity(Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0))
+        );
+        // The endpoint is used exactly as given (no projection).
+        trim_line_to(&mut sketch, 0, Vec2::new(3.0, 1.0)).expect("trim re-aims end");
+        assert_eq!(
+            sketch.entities[0],
+            line_entity(Vec2::new(0.0, 0.0), Vec2::new(3.0, 1.0))
+        );
+
+        // Degenerate, non-finite, wrong-kind and dangling errors all
+        // leave the sketch unchanged.
+        let before = sketch.entities.clone();
+        assert_eq!(
+            trim_line_to(&mut sketch, 0, Vec2::new(0.0, 0.0)),
+            Err(TrimExtendError::Degenerate { entity: 0 })
+        );
+        assert_eq!(
+            trim_line_to(&mut sketch, 0, Vec2::new(f64::NAN, 0.0)),
+            Err(TrimExtendError::NonFinite { entity: 0 })
+        );
+        assert_eq!(
+            trim_line_to(&mut sketch, 1, Vec2::new(2.0, 0.0)),
+            Err(TrimExtendError::InvalidEntityKind { entity: 1 })
+        );
+        assert_eq!(
+            trim_line_to(&mut sketch, 99, Vec2::new(2.0, 0.0)),
+            Err(TrimExtendError::DanglingEntity { entity: 99 })
+        );
+        assert_eq!(sketch.entities, before);
+    }
+
+    #[test]
+    fn extend_line_to_projects_target_onto_direction() {
+        const COORD_TOL: f64 = 1e-12; // numeric-const: projected endpoint must match the exact projection
+        let mut sketch = Sketch::new();
+        sketch.push(line_entity(Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0))); // east
+        sketch.push(line_entity(Vec2::new(1.0, 1.0), Vec2::new(2.0, 2.0))); // diagonal y = x, shifted
+        sketch.push(line_entity(Vec2::new(1.0, 1.0), Vec2::new(1.0, 1.0))); // zero-length
+        sketch.push(Entity::Circle {
+            center: Vec2::ZERO,
+            radius: 1.0,
+        });
+
+        // Off-axis target projects onto the east line at (5, 0).
+        extend_line_to(&mut sketch, 0, Vec2::new(5.0, 3.0)).expect("extend east");
+        assert_eq!(
+            sketch.entities[0],
+            line_entity(Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0))
+        );
+        // Diagonal: target (5, 1) projects to (3, 3) on the line
+        // through (1, 1) with direction (1, 1).
+        extend_line_to(&mut sketch, 1, Vec2::new(5.0, 1.0)).expect("extend diagonal");
+        let Entity::Line { start, end } = sketch.entities[1] else {
+            panic!("expected line");
+        };
+        assert_eq!(start, Vec2::new(1.0, 1.0));
+        assert!(
+            (end - Vec2::new(3.0, 3.0)).length() < COORD_TOL,
+            "projected end {end:?}"
+        );
+
+        // Zero-length source line has no direction to project onto.
+        let before = sketch.entities.clone();
+        assert_eq!(
+            extend_line_to(&mut sketch, 2, Vec2::new(5.0, 5.0)),
+            Err(TrimExtendError::Degenerate { entity: 2 })
+        );
+        // Projection of (0, 4) onto the east line lands on its start.
+        assert_eq!(
+            extend_line_to(&mut sketch, 0, Vec2::new(0.0, 4.0)),
+            Err(TrimExtendError::Degenerate { entity: 0 })
+        );
+        assert_eq!(
+            extend_line_to(&mut sketch, 0, Vec2::new(f64::INFINITY, 0.0)),
+            Err(TrimExtendError::NonFinite { entity: 0 })
+        );
+        assert_eq!(
+            extend_line_to(&mut sketch, 3, Vec2::new(5.0, 0.0)),
+            Err(TrimExtendError::InvalidEntityKind { entity: 3 })
+        );
+        assert_eq!(
+            extend_line_to(&mut sketch, 99, Vec2::new(5.0, 0.0)),
+            Err(TrimExtendError::DanglingEntity { entity: 99 })
+        );
+        assert_eq!(sketch.entities, before);
+        for error in [
+            TrimExtendError::DanglingEntity { entity: 0 },
+            TrimExtendError::InvalidEntityKind { entity: 0 },
+            TrimExtendError::Degenerate { entity: 0 },
+            TrimExtendError::NonFinite { entity: 0 },
+        ] {
+            assert!(!format!("{error}").is_empty());
+        }
     }
 }

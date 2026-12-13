@@ -35,6 +35,7 @@
 //!
 //! All of [`Constraint::Coincident`], [`Constraint::Horizontal`],
 //! [`Constraint::Vertical`], [`Constraint::Distance`],
+//! [`Constraint::DistanceX`], [`Constraint::DistanceY`],
 //! [`Constraint::Radius`], [`Constraint::Angle`],
 //! [`Constraint::Parallel`], [`Constraint::Perpendicular`],
 //! [`Constraint::Equal`], [`Constraint::PointOnObject`] and
@@ -397,6 +398,30 @@ pub enum Constraint {
         point_b: PointRef,
         value: f64,
     },
+    /// Signed horizontal distance between two referenced points:
+    /// `b.x - a.x` equals `value`. Residual: `(b.x - a.x) - value`.
+    /// Unlike [`Constraint::Distance`], `value` is signed (any finite
+    /// value is accepted), so `b` may lie to the left of `a`.
+    DistanceX {
+        /// First point: entity plus which-point selector.
+        a: (usize, PointRef),
+        /// Second point: entity plus which-point selector.
+        b: (usize, PointRef),
+        /// Signed target `b.x - a.x`.
+        value: f64,
+    },
+    /// Signed vertical distance between two referenced points:
+    /// `b.y - a.y` equals `value`. Residual: `(b.y - a.y) - value`.
+    /// Unlike [`Constraint::Distance`], `value` is signed (any finite
+    /// value is accepted), so `b` may lie below `a`.
+    DistanceY {
+        /// First point: entity plus which-point selector.
+        a: (usize, PointRef),
+        /// Second point: entity plus which-point selector.
+        b: (usize, PointRef),
+        /// Signed target `b.y - a.y`.
+        value: f64,
+    },
     /// Radius of the referenced circle/arc equals `value`.
     /// Residual: `r - value`.
     Radius { entity: usize, value: f64 },
@@ -531,6 +556,8 @@ impl Constraint {
             Self::Horizontal(_)
             | Self::Vertical(_)
             | Self::Distance { .. }
+            | Self::DistanceX { .. }
+            | Self::DistanceY { .. }
             | Self::Radius { .. }
             | Self::Angle { .. }
             | Self::Parallel { .. }
@@ -567,8 +594,8 @@ impl Constraint {
     /// same kind: line/line, circle/circle or arc/arc, point-on-object
     /// needs a line, circle or arc as its object, symmetric needs a
     /// line axis / a point-entity-or-centre point axis), and dimensional
-    /// values are sane (finite; distance `>= 0`; radius `> 0`; angle
-    /// `|degrees| <= 180`).
+    /// values are sane (finite; distance `>= 0`; signed distance-x/y
+    /// finite with any sign; radius `> 0`; angle `|degrees| <= 180`).
     ///
     /// # Errors
     /// Returns the appropriate [`SolveError`] variant on the first problem.
@@ -602,6 +629,31 @@ impl Constraint {
                     return Err(SolveError::InvalidValue {
                         entity: entity_a,
                         constraint: "distance",
+                        value,
+                    });
+                }
+            }
+            Self::DistanceX { a, b, value } => {
+                // Mirrors `Distance` point validation; only the value
+                // check differs: signed offsets may be negative, so
+                // only finiteness is required.
+                check_point(sketch, a.0, a.1)?;
+                check_point(sketch, b.0, b.1)?;
+                if !value.is_finite() {
+                    return Err(SolveError::InvalidValue {
+                        entity: a.0,
+                        constraint: "distance-x",
+                        value,
+                    });
+                }
+            }
+            Self::DistanceY { a, b, value } => {
+                check_point(sketch, a.0, a.1)?;
+                check_point(sketch, b.0, b.1)?;
+                if !value.is_finite() {
+                    return Err(SolveError::InvalidValue {
+                        entity: a.0,
+                        constraint: "distance-y",
                         value,
                     });
                 }
@@ -778,6 +830,22 @@ impl Constraint {
                 let b = referenced_point(sketch, entity_b, point_b);
                 Ok(match (a, b) {
                     (Some(a), Some(b)) => vec![a.distance(b) - value],
+                    _ => Vec::new(),
+                })
+            }
+            Self::DistanceX { a, b, value } => {
+                let pa = referenced_point(sketch, a.0, a.1);
+                let pb = referenced_point(sketch, b.0, b.1);
+                Ok(match (pa, pb) {
+                    (Some(pa), Some(pb)) => vec![pb.x - pa.x - value],
+                    _ => Vec::new(),
+                })
+            }
+            Self::DistanceY { a, b, value } => {
+                let pa = referenced_point(sketch, a.0, a.1);
+                let pb = referenced_point(sketch, b.0, b.1);
+                Ok(match (pa, pb) {
+                    (Some(pa), Some(pb)) => vec![pb.y - pa.y - value],
                     _ => Vec::new(),
                 })
             }
@@ -1042,6 +1110,8 @@ impl Constraint {
                     _ => Vec::new(),
                 }
             }
+            Self::DistanceX { a, b, .. } => signed_axis_distance_row(sketch, params, a, b, true),
+            Self::DistanceY { a, b, .. } => signed_axis_distance_row(sketch, params, a, b, false),
             Self::Radius { entity, .. } => match entity_at_params(sketch, params, entity) {
                 Some((Entity::Circle { .. } | Entity::Arc { .. }, offset)) => {
                     vec![(offset + 2, 1.0)]
@@ -1653,6 +1723,44 @@ fn symmetric_row(
             }
             sparse_merge(pairs)
         }
+    }
+}
+
+/// Analytic Jacobian row for [`Constraint::DistanceX`] (`use_x`) /
+/// [`Constraint::DistanceY`]: the residual is `b - a` along one axis,
+/// so the row is the corresponding component derivatives of `b`
+/// (through [`point_value_and_derivs`]) minus those of `a`, merged by
+/// [`sparse_merge`] (points sharing parameters, e.g. both endpoints
+/// of one line or one arc, sum). Empty when either point reference is
+/// invalid at `params` or `params` has the wrong length; unlike
+/// `Distance` there is no coincident-point singularity, since the
+/// signed axis offset stays smooth at zero.
+fn signed_axis_distance_row(
+    sketch: &Sketch,
+    params: &[f64],
+    a: (usize, PointRef),
+    b: (usize, PointRef),
+    use_x: bool,
+) -> Vec<(usize, f64)> {
+    let project = |derivs: &[(usize, Vec2)]| {
+        if use_x {
+            x_derivs(derivs)
+        } else {
+            y_derivs(derivs)
+        }
+    };
+    let derivs_a = point_value_and_derivs(sketch, params, a.0, a.1);
+    let derivs_b = point_value_and_derivs(sketch, params, b.0, b.1);
+    match (derivs_a, derivs_b) {
+        (Some((_, derivs_a)), Some((_, derivs_b))) => {
+            let mut pairs: Vec<(usize, f64)> = project(&derivs_a)
+                .into_iter()
+                .map(|(i, v)| (i, -v))
+                .collect();
+            pairs.extend(project(&derivs_b));
+            sparse_merge(pairs)
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -2714,5 +2822,159 @@ mod tests {
         // Out-of-range row / wrong params length -> empty (zero) row.
         assert!(angle.jacobian_row(&sketch, &params, 5).is_empty());
         assert!(angle.jacobian_rows(&sketch, &[0.0; 3])[0].is_empty());
+    }
+
+    #[test]
+    fn distance_x_y_residuals_validation_and_jacobian_rows() {
+        const TOL: f64 = 1e-12; // numeric-const: residual/Jacobian spot-check agreement
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Point(Vec2::new(1.0, 3.0))); // 0: a, params 0..2
+        sketch.push(line(0.0, 0.0, 2.0, 5.0)); // 1: params 2..6, end at (2, 5)
+        sketch.push(Entity::Arc {
+            center: Vec2::new(10.0, 10.0),
+            radius: 2.0,
+            start_angle: 0.0,
+            end_angle: std::f64::consts::FRAC_PI_2,
+        }); // 2: params 6..11, start (12, 10), end (10, 12)
+        let params = sketch.params();
+
+        let dist_x = |a: (usize, PointRef), b: (usize, PointRef), value: f64| {
+            Constraint::DistanceX { a, b, value }
+        };
+        let dist_y = |a: (usize, PointRef), b: (usize, PointRef), value: f64| {
+            Constraint::DistanceY { a, b, value }
+        };
+        let residual = |constraint: Constraint| constraint.residual(&sketch).expect("ok");
+
+        // Signed residuals: (b.x - a.x) - value = (2 - 1) - 0.5,
+        // (b.y - a.y) - value = (5 - 3) - 3.
+        let r = residual(dist_x((0, PointRef::Start), (1, PointRef::End), 0.5));
+        assert_eq!(r.len(), 1);
+        assert!((r[0] - 0.5).abs() < TOL, "distance-x residual {r:?}");
+        let r = residual(dist_y((0, PointRef::Start), (1, PointRef::End), 3.0));
+        assert!((r[0] + 1.0).abs() < TOL, "distance-y residual {r:?}");
+        // Negative signed targets are valid and satisfied in reverse.
+        assert!(
+            dist_x((1, PointRef::End), (0, PointRef::Start), -1.0)
+                .validate(&sketch)
+                .is_ok()
+        );
+        let r = residual(dist_x((1, PointRef::End), (0, PointRef::Start), -1.0));
+        assert!(r[0].abs() < TOL, "reversed distance-x residual {r:?}");
+        let r = residual(dist_y((1, PointRef::End), (0, PointRef::Start), -2.0));
+        assert!(r[0].abs() < TOL, "reversed distance-y residual {r:?}");
+        assert_eq!(
+            dist_x((0, PointRef::Start), (1, PointRef::End), 0.0).residual_count(),
+            1
+        );
+        assert_eq!(
+            dist_y((0, PointRef::Start), (1, PointRef::End), 0.0).residual_count(),
+            1
+        );
+
+        // Validation mirrors Distance (check_point on both sides),
+        // except the signed value may be negative; non-finite is not.
+        for bad_ref in [
+            dist_x((0, PointRef::Center), (1, PointRef::End), 1.0),
+            dist_y((1, PointRef::Center), (0, PointRef::Start), 1.0),
+            dist_x((0, PointRef::Start), (1, PointRef::Center), 1.0),
+            dist_y((0, PointRef::End), (1, PointRef::End), 1.0),
+        ] {
+            assert!(
+                matches!(
+                    bad_ref.validate(&sketch),
+                    Err(SolveError::InvalidPointRef { .. })
+                ),
+                "{bad_ref:?} must be rejected"
+            );
+            assert!(matches!(
+                bad_ref.residual(&sketch),
+                Err(SolveError::InvalidPointRef { .. })
+            ));
+        }
+        assert!(matches!(
+            dist_x((0, PointRef::Center), (1, PointRef::End), 1.0).validate(&sketch),
+            Err(SolveError::InvalidPointRef {
+                entity: 0,
+                point_ref: PointRef::Center
+            })
+        ));
+        for constraint in [
+            dist_x((99, PointRef::Start), (1, PointRef::End), 1.0),
+            dist_y((0, PointRef::Start), (99, PointRef::Start), 1.0),
+        ] {
+            assert!(matches!(
+                constraint.validate(&sketch),
+                Err(SolveError::DanglingEntity { entity: 99 })
+            ));
+        }
+        for (constraint, expected_name) in [
+            (
+                dist_x((0, PointRef::Start), (1, PointRef::End), f64::NAN),
+                "distance-x",
+            ),
+            (
+                dist_x((0, PointRef::Start), (1, PointRef::End), f64::INFINITY),
+                "distance-x",
+            ),
+            (
+                dist_y((0, PointRef::Start), (1, PointRef::End), f64::NEG_INFINITY),
+                "distance-y",
+            ),
+        ] {
+            match constraint.validate(&sketch) {
+                Err(SolveError::InvalidValue {
+                    entity: 0,
+                    constraint: reported,
+                    ..
+                }) => assert_eq!(reported, expected_name),
+                other => panic!("expected InvalidValue for {constraint:?}, got {other:?}"),
+            }
+        }
+
+        // Jacobian rows: b-component minus a-component.
+        let assert_row = |constraint: Constraint, expected: &[(usize, f64)]| {
+            assert_eq!(constraint.residual_count(), 1, "{constraint:?}");
+            let row = constraint.jacobian_row(&sketch, &params, 0);
+            assert_eq!(row.len(), expected.len(), "{constraint:?} row {row:?}");
+            for ((index, value), (expected_index, expected_value)) in
+                row.iter().zip(expected.iter())
+            {
+                assert_eq!(index, expected_index, "{constraint:?}");
+                assert!(
+                    (value - expected_value).abs() < TOL,
+                    "{constraint:?} entry {index}: {value} vs {expected_value}"
+                );
+            }
+        };
+        assert_row(
+            dist_x((0, PointRef::Start), (1, PointRef::End), 0.0),
+            &[(0, -1.0), (4, 1.0)],
+        );
+        assert_row(
+            dist_y((0, PointRef::Start), (1, PointRef::End), 0.0),
+            &[(1, -1.0), (5, 1.0)],
+        );
+        // Arc endpoints through point_value_and_derivs: start x is
+        // cx + r (angle derivative 0 at angle 0), end x is cx + r*cos
+        // and its angle derivative is -r*sin(pi/2) = -2, so the b-a
+        // row is -1 on the radius param and -2 on the end angle;
+        // the centre-x entries cancel and drop out of the merge.
+        assert_row(
+            dist_x((2, PointRef::Start), (2, PointRef::End), 0.0),
+            &[(8, -1.0), (10, -2.0)],
+        );
+        // Same point on both sides: derivatives cancel, row is empty.
+        assert!(
+            dist_x((1, PointRef::End), (1, PointRef::End), 0.0)
+                .jacobian_row(&sketch, &params, 0)
+                .is_empty()
+        );
+        // Out-of-range row -> empty (zero) row.
+        assert!(
+            dist_y((0, PointRef::Start), (1, PointRef::End), 0.0)
+                .jacobian_row(&sketch, &params, 1)
+                .is_empty()
+        );
     }
 }

@@ -1283,6 +1283,30 @@ mod tests {
                 point_b: PointRef::Center,
                 value: 1.0,
             },
+            // Signed axis distances through every point-derivative
+            // kind (arc end/start, line ends, circle centres, point),
+            // including a negative target; the analytic-vs-numeric
+            // comparison below is their finite-difference check.
+            Constraint::DistanceX {
+                a: (4, PointRef::End),
+                b: (2, PointRef::Start),
+                value: 2.0,
+            },
+            Constraint::DistanceY {
+                a: (0, PointRef::Start),
+                b: (3, PointRef::Center),
+                value: -1.0,
+            },
+            Constraint::DistanceX {
+                a: (5, PointRef::Center),
+                b: (6, PointRef::Start),
+                value: 0.5,
+            },
+            Constraint::DistanceY {
+                a: (1, PointRef::End),
+                b: (6, PointRef::End),
+                value: 3.0,
+            },
             Constraint::Radius {
                 entity: 3,
                 value: 2.0,
@@ -1971,6 +1995,201 @@ mod tests {
             degrees_of_freedom_result(&sketch, &bad_point_axis),
             Err(SolveError::InvalidEntityKind { .. })
         ));
+    }
+
+    #[test]
+    fn distance_x_pins_rectangle_width_and_distance_y_height() {
+        const COORD_TOL: f64 = 1e-9; // numeric-const: solved coordinates must match the target rectangle
+        const RESIDUAL_TOL: f64 = 1e-12; // numeric-const: tighter than default solver tolerance, so coordinates land within COORD_TOL
+        use PointRef::{End, Start};
+        // Target: (0,0)-(10,0)-(10,6)-(0,6). Width comes only from a
+        // signed DistanceX (ordered end -> start, so the target is
+        // -10) and height only from a DistanceY; no Distance rows.
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.4, -0.3, 10.6, 0.5)); // bottom 0
+        sketch.push(line(9.5, 0.2, 10.4, 6.6)); // right 1
+        sketch.push(line(10.7, 5.5, -0.5, 6.4)); // top 2
+        sketch.push(line(0.3, 6.8, -0.4, -0.6)); // left 3
+        let constraints = vec![
+            Constraint::Coincident {
+                entity_a: 0,
+                point_a: End,
+                entity_b: 1,
+                point_b: Start,
+            },
+            Constraint::Coincident {
+                entity_a: 1,
+                point_a: End,
+                entity_b: 2,
+                point_b: Start,
+            },
+            Constraint::Coincident {
+                entity_a: 2,
+                point_a: End,
+                entity_b: 3,
+                point_b: Start,
+            },
+            Constraint::Coincident {
+                entity_a: 3,
+                point_a: End,
+                entity_b: 0,
+                point_b: Start,
+            },
+            Constraint::Horizontal(0),
+            Constraint::Horizontal(2),
+            Constraint::Vertical(1),
+            Constraint::Vertical(3),
+            // Width: start.x - end.x = -10 (signed, negative target).
+            Constraint::DistanceX {
+                a: (0, End),
+                b: (0, Start),
+                value: -10.0,
+            },
+            // Height: end.y - start.y = 6 along the right side.
+            Constraint::DistanceY {
+                a: (1, Start),
+                b: (1, End),
+                value: 6.0,
+            },
+            Constraint::Fix {
+                entity: 0,
+                point: Start,
+                x: 0.0,
+                y: 0.0,
+            },
+        ];
+        let options = SolverOptions {
+            tolerance: RESIDUAL_TOL,
+            ..SolverOptions::default()
+        };
+        let (solved, report) =
+            solve_with_options(&sketch, &constraints, &options).expect("distance-x/y rectangle");
+        assert!(report.converged);
+        assert!(
+            report.final_residual_norm < 1e-9, // numeric-const: solved residual must be at coordinate tolerance scale
+            "residual {}",
+            report.final_residual_norm
+        );
+        let expected = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(10.0, 6.0),
+            Vec2::new(0.0, 6.0),
+        ];
+        for (i, entity) in solved.entities.iter().enumerate() {
+            let Entity::Line { start, end } = entity else {
+                panic!("expected line {i}");
+            };
+            assert!(
+                close_point(*start, expected[i], COORD_TOL),
+                "line {i} start {start:?}"
+            );
+            assert!(
+                close_point(*end, expected[(i + 1) % 4], COORD_TOL),
+                "line {i} end {end:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn distance_x_y_validation_errors_and_dof() {
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.0, 0.0, 2.0, 3.0)); // 0
+        sketch.push(Entity::Point(Vec2::new(1.0, 1.0))); // 1
+
+        // Bad point references (mirroring Distance): Center on a line,
+        // End on a point entity.
+        for constraint in [
+            Constraint::DistanceX {
+                a: (0, PointRef::Center),
+                b: (0, PointRef::End),
+                value: 1.0,
+            },
+            Constraint::DistanceY {
+                a: (1, PointRef::Start),
+                b: (1, PointRef::End),
+                value: 1.0,
+            },
+        ] {
+            assert!(matches!(
+                solve(&sketch, &[constraint]),
+                Err(SolveError::InvalidPointRef { .. })
+            ));
+            assert_eq!(degrees_of_freedom(&sketch, &[constraint]), None);
+        }
+        // Dangling entities on either side.
+        for constraint in [
+            Constraint::DistanceX {
+                a: (99, PointRef::Start),
+                b: (0, PointRef::End),
+                value: 1.0,
+            },
+            Constraint::DistanceY {
+                a: (0, PointRef::Start),
+                b: (99, PointRef::Start),
+                value: 1.0,
+            },
+        ] {
+            assert!(matches!(
+                solve(&sketch, &[constraint]),
+                Err(SolveError::DanglingEntity { entity: 99 })
+            ));
+            assert!(matches!(
+                degrees_of_freedom_result(&sketch, &[constraint]),
+                Err(SolveError::DanglingEntity { entity: 99 })
+            ));
+        }
+        // Non-finite signed values are rejected; negative finite ones
+        // are accepted (signed offsets), unlike Distance.
+        for (constraint, reported) in [
+            (
+                Constraint::DistanceX {
+                    a: (0, PointRef::Start),
+                    b: (0, PointRef::End),
+                    value: f64::NAN,
+                },
+                "distance-x",
+            ),
+            (
+                Constraint::DistanceY {
+                    a: (0, PointRef::Start),
+                    b: (0, PointRef::End),
+                    value: f64::INFINITY,
+                },
+                "distance-y",
+            ),
+        ] {
+            assert!(matches!(
+                solve(&sketch, &[constraint]),
+                Err(SolveError::InvalidValue { entity: 0, constraint: c, .. }) if c == reported
+            ));
+        }
+        assert!(
+            Constraint::DistanceX {
+                a: (0, PointRef::Start),
+                b: (0, PointRef::End),
+                value: -2.0,
+            }
+            .validate(&sketch)
+            .is_ok()
+        );
+
+        // Each signed axis row removes exactly one DOF (line + point
+        // is 6 params): X -> 5, X+Y -> 4.
+        let both = [
+            Constraint::DistanceX {
+                a: (0, PointRef::Start),
+                b: (0, PointRef::End),
+                value: 2.0,
+            },
+            Constraint::DistanceY {
+                a: (0, PointRef::Start),
+                b: (0, PointRef::End),
+                value: 3.0,
+            },
+        ];
+        assert_eq!(degrees_of_freedom(&sketch, &both[..1]), Some(5));
+        assert_eq!(degrees_of_freedom(&sketch, &both), Some(4));
     }
 
     #[test]
