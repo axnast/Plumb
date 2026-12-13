@@ -313,100 +313,6 @@ fn inside_shifted(
     if boundary { None } else { Some(false) }
 }
 
-/// Re-cut an unwrapped chain polyline into the loop's period frame.
-///
-/// A chain that spans a full period (a closed seam circle) may be unwrapped
-/// from any starting angle; rotating the sequence so it starts at the loop's
-/// minimum in each periodic dimension (and shifting by whole periods) puts a
-/// copy in the loop frame for splitting, without disturbing point pairing in
-/// the stored chain (callers use the returned copy only).
-fn recut_to_loop(uv: &[Vec2], loop_uv: &[Vec2], periods: (Option<f64>, Option<f64>)) -> Vec<Vec2> {
-    let mut out: Vec<Vec2> = uv.to_vec();
-    for dim in 0..2 {
-        let period = match if dim == 0 { periods.0 } else { periods.1 } {
-            Some(period) => period,
-            None => continue,
-        };
-        let get = |p: &Vec2| if dim == 0 { p.x } else { p.y };
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for point in &out {
-            lo = lo.min(get(point));
-            hi = hi.max(get(point));
-        }
-        if hi - lo < period * 0.999 {
-            continue;
-        }
-        // The loop's own cut: its first sample's value in this dimension (the
-        // unwrapped loop starts there and spans one full period).
-        let loop_lo = get(&loop_uv[0]);
-        // Already in the loop frame (a full-period chord from one edge to
-        // the opposite, in either direction): rotating and shifting it by
-        // whole periods would move it out of the frame (a decreasing chord
-        // starting exactly at loop_lo + period shifts to
-        // [loop_lo - period, loop_lo]), where the non-periodic split
-        // cannot see it.
-        if lo >= loop_lo - UV_ROUNDOFF && hi <= loop_lo + period + UV_ROUNDOFF {
-            continue;
-        }
-        // Rotate at the seam crossing: just above the loop minimum for an
-        // increasing sequence, just below the loop maximum for a decreasing
-        // one. The tail shifts by one period in the direction of travel so
-        // the rotated sequence stays continuous.
-        let decreasing = get(&out[out.len() - 1]) < get(&out[0]);
-        let start = if decreasing {
-            // First point at or below the loop minimum, going down.
-            (0..out.len())
-                .find(|&i| get(&out[i]) < loop_lo)
-                .unwrap_or(0)
-        } else {
-            (0..out.len())
-                .min_by(|&a, &b| {
-                    (get(&out[a]) - loop_lo)
-                        .rem_euclid(period)
-                        .total_cmp(&(get(&out[b]) - loop_lo).rem_euclid(period))
-                })
-                .expect("non-empty chain")
-        };
-        let tail_shift = if decreasing { -period } else { period };
-        let mut rotated: Vec<Vec2> = Vec::with_capacity(out.len());
-        for k in 0..out.len() {
-            let index = (start + k) % out.len();
-            let mut point = out[index];
-            if k + start >= out.len() {
-                if dim == 0 {
-                    point.x += tail_shift;
-                } else {
-                    point.y += tail_shift;
-                }
-            }
-            rotated.push(point);
-        }
-        // Shift by whole periods so the start lands in [loop_lo, loop_lo+period).
-        let first = get(&rotated[0]);
-        let shift = loop_lo + (first - loop_lo).rem_euclid(period) - first;
-        for point in &mut rotated {
-            if dim == 0 {
-                point.x += shift;
-            } else {
-                point.y += shift;
-            }
-        }
-        out = rotated;
-    }
-    // Rotation can duplicate the seam point (the chain's two ends are the
-    // same physical point a period apart): drop consecutive duplicates.
-    let mut deduped: Vec<Vec2> = Vec::with_capacity(out.len());
-    for point in out {
-        if deduped
-            .last()
-            .is_none_or(|&prev: &Vec2| prev.distance(point) > UV_ROUNDOFF)
-        {
-            deduped.push(point);
-        }
-    }
-    deduped
-}
-
 /// Distance from `point` to a closed polyline, modulo the surface periods:
 /// the point is shifted by whole periods to the copy nearest each segment.
 fn distance_to_loop_periodic(
@@ -799,8 +705,8 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                         ub[last_b_idx] = closing_copy(first_b, last_b, periods_b);
                     }
                     let (mut xyz, mut ua, mut ub) = (xyz, ua, ub);
-                    absorb_loop_points(&mut xyz, &mut ua, &mut ub, a, true, tol);
-                    absorb_loop_points(&mut xyz, &mut ua, &mut ub, b, false, tol);
+                    absorb_loop_points(&mut xyz, &mut ua, &mut ub, a, true, tol, periods_b);
+                    absorb_loop_points(&mut xyz, &mut ua, &mut ub, b, false, tol, periods_a);
                     // Densify: insert the exact-surface midpoint of every
                     // segment (one level halves the chord angle, quartering
                     // the polygon area deficit) without re-tracing. Deeper
@@ -1229,6 +1135,7 @@ fn absorb_loop_points(
     face: &FaceData,
     is_a: bool,
     tol: Tol,
+    other_periods: (Option<f64>, Option<f64>),
 ) {
     if xyz.len() < 2 {
         return;
@@ -1323,18 +1230,33 @@ fn absorb_loop_points(
         return;
     }
     insertions.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)));
-    // Snap insertions that land on an existing chain point onto it.
+    // Snap insertions that land on an existing chain point onto it. The
+    // snap band is a quarter of the segment length, not just model
+    // tolerance: at a seam crossing the other face's loop sample of the
+    // same crossing sits a sample-spacing (a quarter marching step)
+    // from the chain endpoint along this face's loop, and inserting it
+    // as a new point creates a micro-segment between the two faces'
+    // samples of one crossing — used three-plus times at stitch.
+    // Snapping keeps the chain's existing (shared) xyz and only adopts
+    // the loop uv for this face; the xyz itself moves only within model
+    // tolerance.
     let mut pure: Vec<(usize, f64, Vec3, Vec2)> = Vec::new();
     for (k, t, point, luv) in insertions {
-        if t < 0.5 && point.distance(xyz[k]) <= tol.len {
-            xyz[k] = point;
+        let seg_len = xyz[k].distance(xyz[k + 1]);
+        let snap_band = seg_len * 0.25;
+        if t < 0.5 && point.distance(xyz[k]) <= snap_band.max(tol.len) {
+            if point.distance(xyz[k]) <= tol.len {
+                xyz[k] = point;
+            }
             if is_a {
                 uv_a[k] = luv;
             } else {
                 uv_b[k] = luv;
             }
-        } else if t >= 0.5 && point.distance(xyz[k + 1]) <= tol.len {
-            xyz[k + 1] = point;
+        } else if t >= 0.5 && point.distance(xyz[k + 1]) <= snap_band.max(tol.len) {
+            if point.distance(xyz[k + 1]) <= tol.len {
+                xyz[k + 1] = point;
+            }
             if is_a {
                 uv_a[k + 1] = luv;
             } else {
@@ -1366,10 +1288,15 @@ fn absorb_loop_points(
             new_xyz.push(point);
             if is_a {
                 new_a.push(luv);
-                new_b.push(uv_b[k].lerp(uv_b[k + 1], t));
+                // Wrap-aware: the other face's copies can sit a period apart.
+                new_b.push(
+                    uv_b[k] + plumb_geom::wrap_delta(uv_b[k + 1] - uv_b[k], other_periods) * t,
+                );
             } else {
                 new_b.push(luv);
-                new_a.push(uv_a[k].lerp(uv_a[k + 1], t));
+                new_a.push(
+                    uv_a[k] + plumb_geom::wrap_delta(uv_a[k + 1] - uv_a[k], other_periods) * t,
+                );
             }
         }
     }
@@ -1384,6 +1311,37 @@ struct Chain {
     uv: Vec<Vec2>,
     xyz: Vec<Vec3>,
     closed: bool,
+}
+
+/// Best whole-period shift bringing `[lo, hi]` closest to
+/// `[frame_min, frame_max]`: returns `(shift, excursion)`.
+fn best_frame_shift(lo: f64, hi: f64, frame_min: f64, frame_max: f64, period: f64) -> (f64, f64) {
+    let centre = (lo + hi) * 0.5;
+    let base_k = ((frame_min + frame_max) * 0.5 - centre) / period;
+    let mut best: Option<(f64, f64)> = None; // (excursion, shift)
+    for dk in -1..=1 {
+        let shift = (base_k.round() + dk as f64) * period;
+        let exc = (frame_min - (lo + shift))
+            .max((hi + shift) - frame_max)
+            .max(0.0);
+        if best.is_none_or(|(b, _)| exc < b) {
+            best = Some((exc, shift));
+        }
+    }
+    let (exc, shift) = best.expect("three candidates");
+    (shift, exc)
+}
+
+fn uv_get(p: Vec2, dim: usize) -> f64 {
+    if dim == 0 { p.x } else { p.y }
+}
+
+fn uv_set(p: &mut Vec2, dim: usize, value: f64) {
+    if dim == 0 {
+        p.x = value;
+    } else {
+        p.y = value;
+    }
 }
 
 fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
@@ -1847,11 +1805,62 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
         // has gap_uv of a full period, so both stay chords.
         let ends_coincide =
             gap_uv <= step_uv.max(tol.len) * 2.0 && gap_xyz <= step_xyz.max(tol.len) * 2.0;
-        let closed = uv.len() > 2
+        let mut closed = uv.len() > 2
             && (!(first_boundary && last_boundary) || ends_coincide)
             && !wraps_period(0, periods.0)
             && !wraps_period(1, periods.1)
             && (gap_uv <= step_uv.max(tol.len) * 4.0 || gap_xyz <= step_xyz.max(tol.len) * 4.0);
+        // A closed loop is only usable as an interior hole when, after the
+        // best whole-period shift per periodic dimension, it lies inside
+        // the loop frame. A loop straddling a seam (a torus has both
+        // periodic dimensions, and a rotated seam loop commonly crosses
+        // both) is torn in the frame: its points sit in two period copies
+        // and the hole/centroid tests run on a self-crossing polygon.
+        // Demote such loops to open chains; the open branch cuts them
+        // into in-frame sub-chains at the frame edges. Kept loops are
+        // shifted into the frame copy that contains them.
+        if closed {
+            let mut shifts = [0.0_f64; 2];
+            let mut demote = false;
+            for dim in 0..2 {
+                let period = match if dim == 0 { periods.0 } else { periods.1 } {
+                    Some(period) => period,
+                    None => continue,
+                };
+                let frame_min = face
+                    .loop_uv
+                    .iter()
+                    .map(|p| uv_get(*p, dim))
+                    .fold(f64::INFINITY, f64::min);
+                let frame_max = face
+                    .loop_uv
+                    .iter()
+                    .map(|p| uv_get(*p, dim))
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if frame_max - frame_min < period * 0.5 {
+                    continue;
+                }
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for point in &uv {
+                    lo = lo.min(uv_get(*point, dim));
+                    hi = hi.max(uv_get(*point, dim));
+                }
+                let (shift, exc) = best_frame_shift(lo, hi, frame_min, frame_max, period);
+                if exc > 0.05 {
+                    demote = true;
+                } else {
+                    shifts[dim] = shift;
+                }
+            }
+            if demote {
+                closed = false;
+            } else {
+                for point in &mut uv {
+                    point.x += shifts[0];
+                    point.y += shifts[1];
+                }
+            }
+        }
         chains.push(Chain { uv, xyz, closed });
     }
     chains
@@ -1874,8 +1883,17 @@ struct Region {
 
 impl Region {
     fn resolve(&self, point: Vec2) -> Vec3 {
+        // Tolerance-based, not float equality: at a seam crossing the arc
+        // endpoint uv and this face's loop-sample uv for the same crossing
+        // can differ by ~round-off (independent unwrapping paths), and
+        // exact matching then resolves one seam copy to the shared seam
+        // point and the other to this face's loop sample — different xyz
+        // for the same uv, breaking edge pairing. Known points are seeded
+        // seam-first where it matters, so the first within round-off
+        // (modulo whole periods) wins consistently for every copy.
+        let periods_early = self.surface.periods();
         for &(uv, xyz) in &self.known {
-            if uv == point {
+            if plumb_geom::wrap_delta(point - uv, periods_early).length() <= UV_ROUNDOFF {
                 return xyz;
             }
         }
@@ -2080,121 +2098,113 @@ fn keep(op: BooleanOp, from_first: bool, location: PointLocation) -> Option<bool
     }
 }
 
-/// Split a continuous-uv chain into sub-chains inside the loop frame
-/// (dim 0 period only): wherever the chain crosses the frame edge in u,
-/// cut it there and continue in the neighbouring period copy, so every
-/// sub-chain lies in the loop rectangle. Splitting the rectangle by a
-/// chain that exits through one seam edge and re-enters through the
-/// opposite edge mixes the patches on either side of the seam into single
-/// fragments; splitting by the in-frame sub-chains instead yields those
-/// patches as separate fragments, paired across the seam at stitch.
-/// Crossing points are exact lerps of the chain's own points.
-fn subchains_in_frame(
+/// Split a continuous-uv chain into sub-chains inside the loop frame along
+/// one periodic dimension: wherever the chain crosses the frame edge, cut
+/// it there and continue in the neighbouring period copy, so every
+/// sub-chain lies in the loop rectangle in that dimension. Splitting the
+/// rectangle by a chain that exits through one seam edge and re-enters
+/// through the opposite edge mixes the patches on either side of the seam
+/// into single fragments; splitting by the in-frame sub-chains instead
+/// yields those patches as separate fragments, paired across the seam at
+/// stitch. Crossing points are exact lerps of the chain's own points.
+fn subchains_in_dim(
     uv: &[Vec2],
     xyz: &[Vec3],
-    loop_uv: &[Vec2],
-    periods: (Option<f64>, Option<f64>),
+    frame_min: f64,
+    frame_max: f64,
+    period: f64,
+    dim: usize,
 ) -> Vec<(Vec<Vec2>, Vec<Vec3>)> {
-    let Some(period) = periods.0 else {
-        return vec![(uv.to_vec(), xyz.to_vec())];
-    };
     if uv.len() < 2 || xyz.len() != uv.len() {
         return vec![(uv.to_vec(), xyz.to_vec())];
     }
-    let frame_min = loop_uv.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
-    let frame_max = loop_uv
-        .iter()
-        .map(|p| p.x)
-        .fold(f64::NEG_INFINITY, f64::max);
+    let shifted = |point: Vec2, shift: f64| {
+        let mut out = point;
+        uv_set(&mut out, dim, uv_get(point, dim) + shift);
+        out
+    };
     // Chains that only excursion a trace-wiggle outside the frame (points
-    // hugging the seam edge, |u| ~ 1e-3) must stay whole: cutting at every
-    // wiggle creates sliver fragments along the seam whose edges deviate
-    // from the seam chord by more than the junction tolerance. Only
+    // hugging the seam edge) must stay whole: cutting at every wiggle
+    // creates sliver fragments along the seam whose edges deviate from
+    // the seam chord by more than the junction tolerance. Only
     // significant excursions (the chain genuinely wraps to the other side
-    // of the seam) are cut. Best constant period shift first.
+    // of the seam) are cut. Best constant period shift first. This
+    // alignment must run before the narrow-frame return below: a chain
+    // copy can sit a whole period outside a narrow frame (sphere
+    // octants, width period/4), and returning it unshifted leaves the
+    // arc disjoint from the loop so it never splits the face.
     {
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
         for p in uv {
-            lo = lo.min(p.x);
-            hi = hi.max(p.x);
+            lo = lo.min(uv_get(*p, dim));
+            hi = hi.max(uv_get(*p, dim));
         }
-        let mut best: Option<(f64, f64)> = None; // (excursion, shift)
-        let centre = (lo + hi) * 0.5;
-        let base_k = ((frame_min + frame_max) * 0.5 - centre) / period;
-        for dk in -1..=1 {
-            let shift = (base_k.round() + dk as f64) * period;
-            let exc = (frame_min - (lo + shift))
-                .max((hi + shift) - frame_max)
-                .max(0.0);
-            if best.is_none_or(|(b, _)| exc < b) {
-                best = Some((exc, shift));
-            }
-        }
-        if let Some((exc, shift)) = best {
-            if exc < 0.05 {
-                return vec![(
-                    uv.iter().map(|p| Vec2::new(p.x + shift, p.y)).collect(),
-                    xyz.to_vec(),
-                )];
-            }
+        let (shift, exc) = best_frame_shift(lo, hi, frame_min, frame_max, period);
+        if exc < 0.05 {
+            return vec![(
+                uv.iter().map(|&p| shifted(p, shift)).collect(),
+                xyz.to_vec(),
+            )];
         }
     }
-    // Narrow frames (e.g. sphere octants, width period/4) are not sub-chained
-    // at their frame edges, but the best-shift alignment above must still run
-    // first: a chain copy can sit a whole period outside a narrow frame
-    // (unwrapped trace drift), and returning it unshifted leaves the arc
-    // disjoint from the loop so it never splits the face.
+    // Narrow frames are not sub-chained at their frame edges.
     if frame_max - frame_min < period * 0.5 {
         return vec![(uv.to_vec(), xyz.to_vec())];
     }
     let mut shift = 0.0_f64;
-    while uv[0].x + shift < frame_min {
+    while uv_get(uv[0], dim) + shift < frame_min {
         shift += period;
     }
-    while uv[0].x + shift > frame_max {
+    while uv_get(uv[0], dim) + shift > frame_max {
         shift -= period;
     }
     let mut subs: Vec<(Vec<Vec2>, Vec<Vec3>)> = Vec::new();
-    let mut cur_uv: Vec<Vec2> = vec![Vec2::new(uv[0].x + shift, uv[0].y)];
+    let mut cur_uv: Vec<Vec2> = vec![shifted(uv[0], shift)];
     let mut cur_xyz: Vec<Vec3> = vec![xyz[0]];
     for i in 1..uv.len() {
-        let qx = uv[i].x + shift;
-        let inside = qx >= frame_min && qx <= frame_max;
+        let q = uv_get(uv[i], dim) + shift;
+        let inside = q >= frame_min && q <= frame_max;
         if inside {
-            cur_uv.push(Vec2::new(qx, uv[i].y));
+            cur_uv.push(shifted(uv[i], shift));
             cur_xyz.push(xyz[i]);
             continue;
         }
         // Segment from the last in-frame point crosses a frame edge.
         let prev = *cur_uv.last().expect("non-empty");
         let prev_xyz = *cur_xyz.last().expect("non-empty");
-        let boundary = if qx > frame_max { frame_max } else { frame_min };
-        let dx = qx - prev.x;
+        let boundary = if q > frame_max { frame_max } else { frame_min };
+        let dx = q - uv_get(prev, dim);
         if dx == 0.0
-            || (prev.x < frame_min && qx < frame_min)
-            || (prev.x > frame_max && qx > frame_max)
+            || (uv_get(prev, dim) < frame_min && q < frame_min)
+            || (uv_get(prev, dim) > frame_max && q > frame_max)
         {
             // Already outside on the same side (should not happen for
             // marching-step segments): keep the point as-is.
-            cur_uv.push(Vec2::new(qx, uv[i].y));
+            cur_uv.push(shifted(uv[i], shift));
             cur_xyz.push(xyz[i]);
             continue;
         }
-        let t = ((boundary - prev.x) / dx).clamp(0.0, 1.0);
-        let cross_uv = Vec2::new(boundary, prev.y + (uv[i].y - prev.y) * t);
+        let t = ((boundary - uv_get(prev, dim)) / dx).clamp(0.0, 1.0);
+        // Lerp the segment end (current shift applied only in this
+        // dimension) so the other coordinate interpolates between the
+        // chain's own consecutive points.
+        let end_uv = shifted(uv[i], shift);
+        let mut cross_uv = prev + (end_uv - prev) * t;
+        uv_set(&mut cross_uv, dim, boundary);
         let cross_xyz = prev_xyz.lerp(xyz[i], t);
         cur_uv.push(cross_uv);
         cur_xyz.push(cross_xyz);
         subs.push((std::mem::take(&mut cur_uv), std::mem::take(&mut cur_xyz)));
-        shift += if qx > frame_max { -period } else { period };
-        let opposite = if qx > frame_max {
-            cross_uv.x - period
-        } else {
-            cross_uv.x + period
-        };
-        cur_uv.push(Vec2::new(opposite, cross_uv.y));
+        shift += if q > frame_max { -period } else { period };
+        let mut opposite_uv = cross_uv;
+        uv_set(
+            &mut opposite_uv,
+            dim,
+            uv_get(cross_uv, dim) + if q > frame_max { -period } else { period },
+        );
+        cur_uv.push(opposite_uv);
         cur_xyz.push(cross_xyz);
-        cur_uv.push(Vec2::new(uv[i].x + shift, uv[i].y));
+        cur_uv.push(shifted(uv[i], shift));
         cur_xyz.push(xyz[i]);
     }
     if cur_uv.len() >= 2 {
@@ -2205,6 +2215,108 @@ fn subchains_in_frame(
     } else {
         subs
     }
+}
+
+/// Split a continuous-uv chain into sub-chains inside the loop frame in
+/// every periodic dimension (a torus has both), applying cuts per
+/// dimension in turn. If the chain closes on itself modulo the periods
+/// (its ends meet in xyz and in uv modulo whole periods) but the meeting
+/// point lies in the interior of the frame, the first and last sub-chains
+/// meet at that interior point: neither alone reaches the boundary at
+/// both ends, so join them (last, then first) into one seam-to-seam arc.
+/// When the meeting point lies on the frame edge the sub-chains already
+/// end on the boundary and are kept separate.
+fn frame_subchains(
+    uv: &[Vec2],
+    xyz: &[Vec3],
+    loop_uv: &[Vec2],
+    periods: (Option<f64>, Option<f64>),
+) -> Vec<(Vec<Vec2>, Vec<Vec3>)> {
+    if uv.len() < 2 || xyz.len() != uv.len() {
+        return vec![(uv.to_vec(), xyz.to_vec())];
+    }
+    let mut subs = vec![(uv.to_vec(), xyz.to_vec())];
+    for dim in 0..2 {
+        let period = match if dim == 0 { periods.0 } else { periods.1 } {
+            Some(period) => period,
+            None => continue,
+        };
+        let frame_min = loop_uv
+            .iter()
+            .map(|p| uv_get(*p, dim))
+            .fold(f64::INFINITY, f64::min);
+        let frame_max = loop_uv
+            .iter()
+            .map(|p| uv_get(*p, dim))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mut next = Vec::new();
+        for (sub_uv, sub_xyz) in &subs {
+            next.extend(subchains_in_dim(
+                sub_uv, sub_xyz, frame_min, frame_max, period, dim,
+            ));
+        }
+        subs = next;
+    }
+    // Join first/last sub-chains meeting at an interior point.
+    if subs.len() > 1 {
+        let closes = {
+            let gap_xyz = xyz[0].distance(*xyz.last().expect("non-empty"));
+            let gap_uv =
+                plumb_geom::wrap_delta(uv[0] - *uv.last().expect("non-empty"), periods).length();
+            let step_xyz = xyz[0]
+                .distance(xyz[1])
+                .max(xyz[xyz.len() - 1].distance(xyz[xyz.len() - 2]));
+            let step_uv = uv[0]
+                .distance(uv[1])
+                .max(uv[uv.len() - 1].distance(uv[uv.len() - 2]));
+            gap_xyz <= step_xyz.max(UV_ROUNDOFF) * 4.0 && gap_uv <= step_uv.max(UV_ROUNDOFF) * 4.0
+        };
+        if closes {
+            let first_start = subs[0].0[0];
+            let last_end = *subs.last().expect("non-empty").0.last().expect("non-empty");
+            if first_start.distance(last_end) <= 0.05 {
+                // Meeting point on the frame boundary? Then the sub-chains
+                // already end on the boundary; do not join (a joined arc
+                // would touch the boundary in its middle).
+                let on_boundary = [0_usize, 1].iter().any(|&dim| {
+                    let period = if dim == 0 { periods.0 } else { periods.1 };
+                    if period.is_none() {
+                        return false;
+                    }
+                    let frame_min = loop_uv
+                        .iter()
+                        .map(|p| uv_get(*p, dim))
+                        .fold(f64::INFINITY, f64::min);
+                    let frame_max = loop_uv
+                        .iter()
+                        .map(|p| uv_get(*p, dim))
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    (uv_get(first_start, dim) - frame_min).abs() <= UV_ROUNDOFF
+                        || (uv_get(first_start, dim) - frame_max).abs() <= UV_ROUNDOFF
+                });
+                if !on_boundary {
+                    let first = subs.remove(0);
+                    let last = subs.pop().expect("two subs");
+                    let mut merged_uv = last.0.clone();
+                    let mut merged_xyz = last.1.clone();
+                    // Skip the duplicate meeting point at the joint.
+                    merged_uv.extend(first.0.into_iter().skip(1));
+                    merged_xyz.extend(first.1.into_iter().skip(1));
+                    subs.push((merged_uv, merged_xyz));
+                }
+            }
+        }
+    }
+    subs
+}
+
+fn subchains_in_frame(
+    uv: &[Vec2],
+    xyz: &[Vec3],
+    loop_uv: &[Vec2],
+    periods: (Option<f64>, Option<f64>),
+) -> Vec<(Vec<Vec2>, Vec<Vec3>)> {
+    frame_subchains(uv, xyz, loop_uv, periods)
 }
 
 /// Run the boolean through the face arrangement.
@@ -2273,6 +2385,33 @@ pub(crate) fn boolean_arrangement(
                         .all(|&point| closest_on_loop(point, closed_uv).0 <= band)
                     {
                         return true;
+                    }
+                    // A chain whose ends meet (in xyz, and in uv modulo
+                    // whole periods) is a closed loop in disguise — e.g. a
+                    // seam loop demoted by `chains_for_face` because it
+                    // straddles the frame seam. It partitions the face
+                    // just like the closed loop does, so it is never an
+                    // inert slit, even though its (coincident) endpoints
+                    // lie in the interior and it crosses nothing.
+                    if chain.uv.len() >= 2 && chain.xyz.len() == chain.uv.len() {
+                        let n = chain.uv.len();
+                        let gap_xyz = chain.xyz[0].distance(*chain.xyz.last().expect("non-empty"));
+                        let gap_uv =
+                            plumb_geom::wrap_delta(chain.uv[0] - chain.uv[n - 1], periods).length();
+                        let step_xyz = chain.xyz[0]
+                            .distance(chain.xyz[1])
+                            .max(chain.xyz[n - 1].distance(chain.xyz[n - 2]));
+                        let step_uv = plumb_geom::wrap_delta(chain.uv[1] - chain.uv[0], periods)
+                            .length()
+                            .max(
+                                plumb_geom::wrap_delta(chain.uv[n - 1] - chain.uv[n - 2], periods)
+                                    .length(),
+                            );
+                        if gap_xyz <= step_xyz.max(tol.len) * 4.0
+                            && gap_uv <= step_uv.max(tol.len) * 4.0
+                        {
+                            return false;
+                        }
                     }
                     let ends = [chain.uv[0], *chain.uv.last().expect("non-empty")];
                     if ends.iter().any(|&point| {
@@ -2365,10 +2504,14 @@ pub(crate) fn boolean_arrangement(
                 regions.push(complement);
             }
         } else {
-            // Split by in-frame sub-chains (see subchains_in_frame): a
-            // continuous chain crossing the seam line would otherwise mix
+            // Split by in-frame sub-chains (see frame_subchains): a
+            // continuous chain crossing a seam line would otherwise mix
             // the patches on either side of the seam into one fragment.
-            // Full-period closed chains keep the recut-to-chord treatment.
+            // This also covers full-period chains: cutting at the frame
+            // edges (and joining the sub-chains that meet at an interior
+            // chain endpoint) yields seam-to-seam chords, where the old
+            // per-dimension recut rotation tore chains spanning a period
+            // in the other dimension as well.
             let periods = face.surface.periods();
             let band = tol.len * 10_000.0;
             let mut arcs: Vec<Vec<Vec2>> = Vec::new();
@@ -2381,26 +2524,8 @@ pub(crate) fn boolean_arrangement(
                 for sub in &subs {
                     known_arcs.push(sub.clone());
                 }
-                let span_x = chain
-                    .uv
-                    .iter()
-                    .map(|p| p.x)
-                    .fold(f64::NEG_INFINITY, f64::max)
-                    - chain.uv.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
-                let span_y = chain
-                    .uv
-                    .iter()
-                    .map(|p| p.y)
-                    .fold(f64::NEG_INFINITY, f64::max)
-                    - chain.uv.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
-                let full_period = (periods.0.is_some_and(|p| span_x >= p * 0.999))
-                    || (periods.1.is_some_and(|p| span_y >= p * 0.999));
-                if full_period {
-                    arcs.push(recut_to_loop(&chain.uv, &face.loop_uv, periods));
-                } else {
-                    for (sub_uv, _) in subs {
-                        arcs.push(sub_uv);
-                    }
+                for (sub_uv, _) in subs {
+                    arcs.push(sub_uv);
                 }
             }
             let mut pieces_uv = vec![face.loop_uv.clone()];
@@ -2482,21 +2607,30 @@ pub(crate) fn boolean_arrangement(
             }
             for uv in pieces_uv {
                 let mut region = base_region(face, uv);
-                // Seed with the face loop's own points: piece boundaries walk
-                // along loop samples, and without their exact (uv, xyz)
-                // pairs `resolve` snaps them to nearby chain endpoints
-                // within its snap band, duplicating vertices in the ring.
+                // Seed seam (arc) points first, then the face loop's own
+                // points: at a seam crossing the arc endpoint's uv
+                // coincides (within round-off) with a loop sample of this
+                // face, but the two samples (one per face) are different
+                // points along their respective curves. The shared seam
+                // endpoint xyz must win the first-match in `resolve`, or
+                // the neighbouring faces resolve the same crossing to
+                // different vertices a sample-spacing apart and the arc
+                // edges never pair. Loop points are still seeded: piece
+                // boundaries walk along loop samples, and without their
+                // exact (uv, xyz) pairs `resolve` snaps them to nearby
+                // chain endpoints within its snap band, duplicating
+                // vertices in the ring.
+                for (arc_uv, arc_xyz) in &known_arcs {
+                    for (uv, xyz) in arc_uv.iter().zip(arc_xyz.iter()) {
+                        region.known.push((*uv, *xyz));
+                    }
+                }
                 region.known.extend(
                     face.loop_uv
                         .iter()
                         .copied()
                         .zip(face.loop_xyz.iter().copied()),
                 );
-                for (arc_uv, arc_xyz) in &known_arcs {
-                    for (uv, xyz) in arc_uv.iter().zip(arc_xyz.iter()) {
-                        region.known.push((*uv, *xyz));
-                    }
-                }
                 regions.push(region);
             }
         }
@@ -2531,7 +2665,8 @@ pub(crate) fn boolean_arrangement(
                 };
                 location = locate_against(region.solid, probe, a, b, tol, &mut classifiers)?;
             }
-            let Some(flip) = keep(op, region.solid == 0, location) else {
+            let keep_decision = keep(op, region.solid == 0, location);
+            let Some(flip) = keep_decision else {
                 continue;
             };
             let mut vertices: Vec<Vec3> = region.uv.iter().map(|&p| region.resolve(p)).collect();
@@ -2680,80 +2815,6 @@ fn rotate_loop_to(loop_uv: &[Vec2], index: usize) -> Vec<Vec2> {
     (0..loop_uv.len())
         .map(|k| loop_uv[(index + k) % loop_uv.len()])
         .collect()
-}
-
-/// `recut_to_loop` applied to (uv, xyz) pairs: rotation and whole-period
-/// shifts are applied to uv in lockstep so pairing is preserved.
-fn recut_chain_pairs(
-    pairs: &[(Vec2, Vec3)],
-    loop_uv: &[Vec2],
-    periods: (Option<f64>, Option<f64>),
-) -> Vec<(Vec2, Vec3)> {
-    let mut out: Vec<(Vec2, Vec3)> = pairs.to_vec();
-    for dim in 0..2 {
-        let period = match if dim == 0 { periods.0 } else { periods.1 } {
-            Some(period) => period,
-            None => continue,
-        };
-        let get = |p: &Vec2| if dim == 0 { p.x } else { p.y };
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for (point, _) in &out {
-            lo = lo.min(get(point));
-            hi = hi.max(get(point));
-        }
-        if hi - lo < period * 0.999 {
-            continue;
-        }
-        let loop_lo = get(&loop_uv[0]);
-        let decreasing = get(&out[out.len() - 1].0) < get(&out[0].0);
-        let start = if decreasing {
-            (0..out.len())
-                .find(|&i| get(&out[i].0) < loop_lo)
-                .unwrap_or(0)
-        } else {
-            (0..out.len())
-                .min_by(|&a, &b| {
-                    (get(&out[a].0) - loop_lo)
-                        .rem_euclid(period)
-                        .total_cmp(&(get(&out[b].0) - loop_lo).rem_euclid(period))
-                })
-                .expect("non-empty chain")
-        };
-        let tail_shift = if decreasing { -period } else { period };
-        let mut rotated: Vec<(Vec2, Vec3)> = Vec::with_capacity(out.len());
-        for k in 0..out.len() {
-            let index = (start + k) % out.len();
-            let (mut point, xyz) = out[index];
-            if k + start >= out.len() {
-                if dim == 0 {
-                    point.x += tail_shift;
-                } else {
-                    point.y += tail_shift;
-                }
-            }
-            rotated.push((point, xyz));
-        }
-        let first = get(&rotated[0].0);
-        let shift = loop_lo + (first - loop_lo).rem_euclid(period) - first;
-        for (point, _) in &mut rotated {
-            if dim == 0 {
-                point.x += shift;
-            } else {
-                point.y += shift;
-            }
-        }
-        out = rotated;
-    }
-    let mut deduped: Vec<(Vec2, Vec3)> = Vec::with_capacity(out.len());
-    for pair in out {
-        if deduped
-            .last()
-            .is_none_or(|&(prev, _): &(Vec2, Vec3)| prev.distance(pair.0) > UV_ROUNDOFF)
-        {
-            deduped.push(pair);
-        }
-    }
-    deduped
 }
 
 /// One proper crossing between two uv polylines.
@@ -2917,82 +2978,80 @@ fn regions_from_loops_and_chords(
     let mut crossing_known: Vec<(Vec2, Vec3)> = Vec::new();
     let mut sub_arcs: Vec<Vec<(Vec2, Vec3)>> = Vec::new();
     let open_chains: Vec<&Chain> = chains.iter().filter(|chain| !chain.closed).collect();
-    for (chain_index, chain) in open_chains.iter().enumerate() {
-        let pairs_in: Vec<(Vec2, Vec3)> = chain
-            .uv
-            .iter()
-            .copied()
-            .zip(chain.xyz.iter().copied())
-            .collect();
-        let pairs = recut_chain_pairs(&pairs_in, &face.loop_uv, periods);
-        let uv_only: Vec<Vec2> = pairs.iter().map(|p| p.0).collect();
-        // Crossings with loops.
-        let mut my_crossings: Vec<(usize, f64, Vec2, Vec3)> = Vec::new();
-        for (loop_index, prep) in loops.iter().enumerate() {
-            let crossings = polyline_crossings(&uv_only, &prep.uv, true);
-            for crossing in &crossings {
-                let seg = crossing.seg_a;
-                let lerp_xyz = pairs[seg].1.lerp(pairs[seg + 1].1, crossing.t_a);
-                let eval_xyz = face.surface.eval(crossing.uv);
-                if lerp_xyz.distance(eval_xyz) > tol.len * 10_000.0 {
+    // Cut every open chain into in-frame sub-chains (both periodic
+    // dimensions; seam-crossing demoted loops arrive here as open chains).
+    // The per-dimension recut rotation tore chains spanning a period in
+    // more than one dimension.
+    let open_subs: Vec<Vec<Vec<(Vec2, Vec3)>>> = open_chains
+        .iter()
+        .map(|chain| {
+            frame_subchains(&chain.uv, &chain.xyz, &face.loop_uv, periods)
+                .into_iter()
+                .map(|(u, x)| u.into_iter().zip(x).collect())
+                .collect()
+        })
+        .collect();
+    for (chain_index, subs) in open_subs.iter().enumerate() {
+        for pairs in subs {
+            let uv_only: Vec<Vec2> = pairs.iter().map(|p| p.0).collect();
+            // Crossings with loops.
+            let mut my_crossings: Vec<(usize, f64, Vec2, Vec3)> = Vec::new();
+            for (loop_index, prep) in loops.iter().enumerate() {
+                let crossings = polyline_crossings(&uv_only, &prep.uv, true);
+                for crossing in &crossings {
+                    let seg = crossing.seg_a;
+                    let lerp_xyz = pairs[seg].1.lerp(pairs[seg + 1].1, crossing.t_a);
+                    let eval_xyz = face.surface.eval(crossing.uv);
+                    if lerp_xyz.distance(eval_xyz) > tol.len * 10_000.0 {
+                        return Err(unsupported());
+                    }
+                    my_crossings.push((seg, crossing.t_a, crossing.uv, eval_xyz));
+                    crossing_known.push((crossing.uv, eval_xyz));
+                    let _ = loop_index;
+                    let _ = crossing;
+                }
+            }
+            // Crossings with other open chains (split both at the crossing when
+            // the other chain is processed: record here only for this chain; the
+            // counterpart insertion happens when its turn comes, and endpoint
+            // insertion into the resulting boundary handles the T-junction).
+            for (other_index, other_subs) in open_subs.iter().enumerate() {
+                if other_index <= chain_index {
+                    continue;
+                }
+                for other_pairs in other_subs {
+                    let other_uv: Vec<Vec2> = other_pairs.iter().map(|p| p.0).collect();
+                    for crossing in polyline_crossings(&uv_only, &other_uv, false) {
+                        let seg = crossing.seg_a;
+                        let eval_xyz = face.surface.eval(crossing.uv);
+                        my_crossings.push((seg, crossing.t_a, crossing.uv, eval_xyz));
+                        crossing_known.push((crossing.uv, eval_xyz));
+                    }
+                }
+            }
+            // Separation: consecutive crossings (and endpoints) closer than
+            // tol.len along the chain would create sliver sub-arcs.
+            let mut sorted = my_crossings.clone();
+            sorted.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)));
+            let mut last_pos: Option<Vec2> = None;
+            for &(_seg, _t, uv, _) in &sorted {
+                if last_pos.is_some_and(|prev| prev.distance(uv) < tol.len) {
                     return Err(unsupported());
                 }
-                my_crossings.push((seg, crossing.t_a, crossing.uv, eval_xyz));
-                crossing_known.push((crossing.uv, eval_xyz));
-                let _ = loop_index;
-                let _ = crossing;
+                last_pos = Some(uv);
             }
+            sub_arcs.extend(split_chain_at(pairs, &my_crossings));
         }
-        // Crossings with other open chains (split both at the crossing when
-        // the other chain is processed: record here only for this chain; the
-        // counterpart insertion happens when its turn comes, and endpoint
-        // insertion into the resulting boundary handles the T-junction).
-        for (other_index, other) in open_chains.iter().enumerate() {
-            if other_index <= chain_index {
-                continue;
-            }
-            let other_pairs_in: Vec<(Vec2, Vec3)> = other
-                .uv
-                .iter()
-                .copied()
-                .zip(other.xyz.iter().copied())
-                .collect();
-            let other_pairs = recut_chain_pairs(&other_pairs_in, &face.loop_uv, periods);
-            let other_uv: Vec<Vec2> = other_pairs.iter().map(|p| p.0).collect();
-            for crossing in polyline_crossings(&uv_only, &other_uv, false) {
-                let seg = crossing.seg_a;
-                let eval_xyz = face.surface.eval(crossing.uv);
-                my_crossings.push((seg, crossing.t_a, crossing.uv, eval_xyz));
-                crossing_known.push((crossing.uv, eval_xyz));
-            }
-        }
-        // Separation: consecutive crossings (and endpoints) closer than
-        // tol.len along the chain would create sliver sub-arcs.
-        let mut sorted = my_crossings.clone();
-        sorted.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)));
-        let mut last_pos: Option<Vec2> = None;
-        for &(_seg, _t, uv, _) in &sorted {
-            if last_pos.is_some_and(|prev| prev.distance(uv) < tol.len) {
-                return Err(unsupported());
-            }
-            last_pos = Some(uv);
-        }
-        sub_arcs.extend(split_chain_at(&pairs, &my_crossings));
     }
     // Insert crossings into the closed loops (batch per loop).
     for prep in &mut loops {
         let mut inserts: Vec<(usize, f64, Vec2)> = Vec::new();
-        for chain in open_chains.iter() {
-            let pairs_in: Vec<(Vec2, Vec3)> = chain
-                .uv
-                .iter()
-                .copied()
-                .zip(chain.xyz.iter().copied())
-                .collect();
-            let pairs = recut_chain_pairs(&pairs_in, &face.loop_uv, periods);
-            let uv_only: Vec<Vec2> = pairs.iter().map(|p| p.0).collect();
-            for crossing in polyline_crossings(&uv_only, &prep.uv, true) {
-                inserts.push((crossing.seg_b, crossing.t_b, crossing.uv));
+        for subs in open_subs.iter() {
+            for pairs in subs {
+                let uv_only: Vec<Vec2> = pairs.iter().map(|p| p.0).collect();
+                for crossing in polyline_crossings(&uv_only, &prep.uv, true) {
+                    inserts.push((crossing.seg_b, crossing.t_b, crossing.uv));
+                }
             }
         }
         if !inserts.is_empty() {
