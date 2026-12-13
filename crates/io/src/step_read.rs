@@ -8,7 +8,14 @@
 //! surfaces. `EDGE_CURVE`s may also reference a `SURFACE_CURVE` or
 //! `SEAM_CURVE` wrapper (as OCCT writes for almost every edge): the
 //! wrapper's master curve (argument 1) is used and its pcurve list and
-//! curve-equality enumeration are ignored. A `VERTEX_LOOP` bound is
+//! curve-equality enumeration are ignored. `B_SPLINE_CURVE` /
+//! `B_SPLINE_CURVE_WITH_KNOTS` (optionally rational) and `HYPERBOLA`
+//! master curves — which OCCT writes for intersection edges — have no
+//! kernel curve type, so such an edge is subdivided into a chain of
+//! line edges between sampled points (recursive subdivision until the
+//! midpoint deviation is at most `tol.len / 4`, capped at 4096 segments
+//! per edge; endpoints are the original vertices, interior sample
+//! points become new welded vertices). A `VERTEX_LOOP` bound is
 //! handled two ways, determined by inspecting real OCCT output: beside
 //! an `EDGE_LOOP` bound it is dropped (a single-vertex loop bounds no
 //! area), and as the *sole* bound of a spherical face — OCCT's whole
@@ -693,6 +700,18 @@ fn refs_of(value: &Value, what: &str) -> Result<Vec<u32>, StepReadError> {
         .collect()
 }
 
+fn numbers_of(value: &Value, what: &str) -> Result<Vec<f64>, StepReadError> {
+    let Value::List(items) = value else {
+        return Err(invalid(format!("{what}: expected a list of numbers")));
+    };
+    items
+        .iter()
+        .map(|item| {
+            number_of(item).ok_or_else(|| invalid(format!("{what}: non-numeric list entry")))
+        })
+        .collect()
+}
+
 fn last_bool(args: &[Value], what: &str) -> Result<bool, StepReadError> {
     args.iter()
         .rev()
@@ -778,11 +797,280 @@ fn eccentric_range(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Maximum number of line segments a subdivided (B-spline/hyperbola)
+/// master curve may contribute to one edge. // numeric-const: cap on
+/// reader-synthesised segments per edge, keeping imports bounded.
+const MAX_SEGMENTS_PER_EDGE: usize = 4096;
+/// Coarse scan resolution used to invert a B-spline parameter.
+// numeric-const: inversion scan steps for sampled master curves.
+const INVERSION_SCAN_STEPS: usize = 512;
+/// Golden-section iterations refining a B-spline parameter inversion.
+// numeric-const: inversion refinement iterations.
+const INVERSION_REFINEMENT_STEPS: usize = 80;
+/// Maximum recursion depth when subdividing a sampled master curve.
+// numeric-const: subdivision recursion depth cap.
+const MAX_SUBDIVISION_DEPTH: usize = 40;
+
+/// A non-rational or rational B-spline curve in homogeneous coordinates:
+/// `control[i] = (w_i * P_i, w_i)` (`w_i = 1` when unweighted), with the
+/// fully expanded knot vector.
+#[derive(Clone, Debug)]
+struct BSplineCurve {
+    degree: usize,
+    knots: Vec<f64>,
+    control: Vec<[f64; 4]>,
+}
+
+impl BSplineCurve {
+    fn domain(&self) -> (f64, f64) {
+        // Callers validate `control.len() > degree`, so both knot
+        // indices are in range.
+        (self.knots[self.degree], self.knots[self.control.len()])
+    }
+
+    /// Evaluate by de Boor's algorithm in homogeneous coordinates.
+    fn eval(&self, t_raw: f64) -> Vec3 {
+        let (lo, hi) = self.domain();
+        let t = t_raw.clamp(lo, hi);
+        let n = self.control.len();
+        let degree = self.degree;
+        // Span k: largest index in [degree, n-1] with knots[k] <= t.
+        let mut span = n - 1;
+        if t < hi {
+            span = degree;
+            for k in degree..n {
+                if self.knots[k] <= t {
+                    span = k;
+                } else {
+                    break;
+                }
+            }
+        }
+        // d[offset] corresponds to control index (span - degree + offset).
+        let mut d: Vec<[f64; 4]> = (span - degree..=span)
+            .map(|index| self.control[index])
+            .collect();
+        for r in 1..=degree {
+            for j in (span - degree + r..=span).rev() {
+                let denom = self.knots[j + degree - r + 1] - self.knots[j];
+                let alpha = if denom == 0.0 {
+                    0.0
+                } else {
+                    (t - self.knots[j]) / denom
+                };
+                let offset = j - (span - degree);
+                let prev = d[offset - 1];
+                let cur = d[offset];
+                d[offset] = [
+                    prev[0] + alpha * (cur[0] - prev[0]),
+                    prev[1] + alpha * (cur[1] - prev[1]),
+                    prev[2] + alpha * (cur[2] - prev[2]),
+                    prev[3] + alpha * (cur[3] - prev[3]),
+                ];
+            }
+        }
+        let point = d[degree];
+        if point[3] == 0.0 {
+            Vec3::new(point[0], point[1], point[2])
+        } else {
+            Vec3::new(
+                point[0] / point[3],
+                point[1] / point[3],
+                point[2] / point[3],
+            )
+        }
+    }
+
+    /// Invert the curve at `point`: coarse scan over the domain plus
+    /// golden-section refinement of the squared-distance minimum.
+    fn param_of(&self, point: Vec3) -> f64 {
+        let (lo, hi) = self.domain();
+        let dist2 = |t: f64| self.eval(t).distance_squared(point);
+        let step = (hi - lo) / INVERSION_SCAN_STEPS as f64;
+        let mut best = 0_usize;
+        let mut best_dist = f64::INFINITY;
+        for index in 0..=INVERSION_SCAN_STEPS {
+            let d = dist2(lo + step * index as f64);
+            if d < best_dist {
+                best_dist = d;
+                best = index;
+            }
+        }
+        let mut a = lo + step * best.saturating_sub(1) as f64;
+        let mut b = lo + step * (best + 1).min(INVERSION_SCAN_STEPS) as f64;
+        // Golden-section search on [a, b].
+        const INV_PHI: f64 = 0.618_033_988_749_894_9; // numeric-const: 1/phi
+        let mut c = b - INV_PHI * (b - a);
+        let mut d = a + INV_PHI * (b - a);
+        let mut fc = dist2(c);
+        let mut fd = dist2(d);
+        for _ in 0..INVERSION_REFINEMENT_STEPS {
+            if fc < fd {
+                b = d;
+                d = c;
+                fd = fc;
+                c = b - INV_PHI * (b - a);
+                fc = dist2(c);
+            } else {
+                a = c;
+                c = d;
+                fc = fd;
+                d = a + INV_PHI * (b - a);
+                fd = dist2(d);
+            }
+        }
+        0.5 * (a + b)
+    }
+}
+
+/// A master curve with no kernel `CurveGeom` counterpart, imported by
+/// subdivision into line segments (see `Reader::sampled_edge_chain`).
+#[derive(Clone, Debug)]
+enum SampledCurve {
+    BSpline(Box<BSplineCurve>),
+    Hyperbola {
+        centre: Vec3,
+        x_axis: Vec3,
+        y_axis: Vec3,
+        semi_major: f64,
+        semi_minor: f64,
+    },
+}
+
+/// A `SampledCurve` prepared for one edge: hyperbola branch fixed from
+/// the edge endpoints (`point = centre + branch*a*cosh(t)*x + b*sinh(t)*y`
+/// on that branch).
+#[derive(Clone, Debug)]
+enum PreparedCurve {
+    BSpline(Box<BSplineCurve>),
+    Hyperbola {
+        centre: Vec3,
+        x_axis: Vec3,
+        y_axis: Vec3,
+        semi_major: f64,
+        semi_minor: f64,
+        branch: f64,
+    },
+}
+
+impl PreparedCurve {
+    fn eval(&self, t: f64) -> Vec3 {
+        match self {
+            Self::BSpline(curve) => curve.eval(t),
+            Self::Hyperbola {
+                centre,
+                x_axis,
+                y_axis,
+                semi_major,
+                semi_minor,
+                branch,
+            } => {
+                *centre
+                    + *x_axis * (*branch * semi_major * t.cosh())
+                    + *y_axis * (*semi_minor * t.sinh())
+            }
+        }
+    }
+
+    fn domain(&self) -> Option<(f64, f64)> {
+        match self {
+            Self::BSpline(curve) => Some(curve.domain()),
+            Self::Hyperbola { .. } => None,
+        }
+    }
+
+    fn param_of(&self, point: Vec3, what: &str) -> Result<f64, StepReadError> {
+        match self {
+            Self::BSpline(curve) => Ok(curve.param_of(point)),
+            Self::Hyperbola {
+                centre,
+                x_axis,
+                y_axis,
+                semi_major,
+                semi_minor,
+                branch,
+            } => {
+                let rel = point - *centre;
+                let u = rel.dot(*x_axis);
+                let v = rel.dot(*y_axis);
+                if !u.is_finite() || u * branch <= 0.0 {
+                    return Err(invalid(format!(
+                        "{what}: point is not on the hyperbola branch in use"
+                    )));
+                }
+                let _ = semi_major;
+                Ok((v / semi_minor).asinh())
+            }
+        }
+    }
+}
+
+/// Distance from `p` to the segment `a`--`b` (the sagitta estimate used
+/// by the subdivision criterion).
+fn point_segment_distance(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    if len2 == 0.0 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+/// Recursively subdivide the parameter interval `[ta, tb]` into sample
+/// points (appended to `out`, which must already hold `eval(ta)`),
+/// stopping when the midpoint deviation from the chord is at most
+/// `dev_tol`, the depth cap is hit, or this subtree's segment budget
+/// (`budget` leaves) is exhausted.
+#[allow(clippy::too_many_arguments)]
+fn subdivide_sampled(
+    curve: &PreparedCurve,
+    ta: f64,
+    pa: Vec3,
+    tb: f64,
+    pb: Vec3,
+    dev_tol: f64,
+    budget: usize,
+    depth: usize,
+    out: &mut Vec<Vec3>,
+) {
+    let tm = 0.5 * (ta + tb);
+    if budget <= 1 || depth >= MAX_SUBDIVISION_DEPTH || !(tm > ta && tm < tb) {
+        out.push(pb);
+        return;
+    }
+    let pm = curve.eval(tm);
+    if point_segment_distance(pm, pa, pb) <= dev_tol {
+        out.push(pb);
+        return;
+    }
+    let left = budget / 2;
+    subdivide_sampled(curve, ta, pa, tm, pm, dev_tol, left, depth + 1, out);
+    subdivide_sampled(
+        curve,
+        tm,
+        pm,
+        tb,
+        pb,
+        dev_tol,
+        budget - left,
+        depth + 1,
+        out,
+    );
+}
+
+/// Expanded oriented-edge uses: `(edge, sense)` pairs in traversal
+/// order and the traversal start point of each use.
+type OrientedUses = (Vec<(EdgeId, bool)>, Vec<Vec3>);
+
+#[derive(Clone, Debug)]
 struct EdgeInfo {
-    id: EdgeId,
-    p0: Vec3,
-    p1: Vec3,
+    /// Plumb edges from `p0` to `p1` in order: one for an analytic
+    /// curve, a chain of line segments for a subdivided master curve.
+    chain: Vec<EdgeId>,
+    /// Points along the edge from `p0` to `p1` inclusive, one per
+    /// chain vertex (`chain.len() + 1` entries).
+    points: Vec<Vec3>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -806,6 +1094,8 @@ struct Reader {
     /// Welded vertex points, parallel to `builder.brep().vertices`.
     welded: Vec<Vec3>,
     curves: HashMap<u32, (CurveId, CurveGeom)>,
+    /// Parsed B-spline/hyperbola master curves, by (unwrapped) entity id.
+    sampled_curves: HashMap<u32, SampledCurve>,
     surfaces: HashMap<u32, SurfaceId>,
     edges: HashMap<u32, EdgeInfo>,
     loops: HashMap<u32, LoopId>,
@@ -1036,6 +1326,342 @@ impl Reader {
         Ok((curve_id, geom))
     }
 
+    /// Unwrap `SURFACE_CURVE`/`SEAM_CURVE` wrappers to the master curve
+    /// entity id (the curve itself when unwrapped).
+    fn master_curve_ref(&self, id: u32, depth: usize) -> Result<u32, StepReadError> {
+        if depth > 32 {
+            return Err(invalid(format!(
+                "curve entity #{id}: SURFACE_CURVE/SEAM_CURVE wrapping is nested too deeply"
+            )));
+        }
+        let name = self.type_name(id)?;
+        if name == "SURFACE_CURVE" || name == "SEAM_CURVE" {
+            let (_, args) = self.args_for(id, &[&name])?;
+            let inner = ref_arg(&args, 1, &format!("{name} #{id}"))?;
+            self.master_curve_ref(inner, depth + 1)
+        } else {
+            Ok(id)
+        }
+    }
+
+    /// Parse a `B_SPLINE_CURVE_WITH_KNOTS`/`B_SPLINE_CURVE` entity (simple
+    /// or complex-entity form, optionally rational) into a `BSplineCurve`.
+    fn parse_bspline(
+        &mut self,
+        id: u32,
+        calls: &[(String, Vec<Value>)],
+    ) -> Result<BSplineCurve, StepReadError> {
+        let what = format!("B_SPLINE_CURVE #{id}");
+        let find = |name: &str| calls.iter().find(|(n, _)| n == name).map(|(_, a)| a);
+        let bspline_args = find("B_SPLINE_CURVE");
+        let knots_args = find("B_SPLINE_CURVE_WITH_KNOTS");
+        let rational_args = calls
+            .iter()
+            .find(|(n, _)| {
+                n == "RATIONAL_B_SPLINE_CURVE" || n == "RATIONAL_B_SPLINE_CURVE_WITH_KNOTS"
+            })
+            .map(|(_, a)| a);
+        // Degree and control points: a complex entity carries them in
+        // `B_SPLINE_CURVE(degree, controls, ...)`; a simple
+        // `B_SPLINE_CURVE_WITH_KNOTS('', degree, controls, ...)` carries
+        // them flattened at arguments 1 and 2.
+        let (degree_value, control_value): (&Value, &Value) = if let Some(args) = bspline_args {
+            match args.first() {
+                Some(Value::Number(_)) => (arg_at(args, 0, &what)?, arg_at(args, 1, &what)?),
+                Some(Value::Str(_)) => (arg_at(args, 1, &what)?, arg_at(args, 2, &what)?),
+                _ => return Err(invalid(format!("{what}: malformed B_SPLINE_CURVE"))),
+            }
+        } else if let Some(args) = knots_args {
+            (arg_at(args, 1, &what)?, arg_at(args, 2, &what)?)
+        } else {
+            return Err(invalid(format!("{what}: no B_SPLINE_CURVE component")));
+        };
+        let degree_f =
+            number_of(degree_value).ok_or_else(|| invalid(format!("{what}: missing degree")))?;
+        if !degree_f.is_finite() || degree_f < 1.0 || degree_f.fract() != 0.0 {
+            return Err(invalid(format!("{what}: invalid degree {degree_f}")));
+        }
+        let degree = degree_f as usize;
+        let control_refs = refs_of(control_value, &what)?;
+        let n = control_refs.len();
+        if n <= degree {
+            return Err(invalid(format!(
+                "{what}: {n} control points for degree {degree}"
+            )));
+        }
+        // Knot vector: from `B_SPLINE_CURVE_WITH_KNOTS` (complex form:
+        // `(multiplicities, knots, spec)`; flattened simple form:
+        // arguments 6 and 7), or uniform `0, 1, 2, ...` for a bare
+        // `B_SPLINE_CURVE`.
+        let knots: Vec<f64> = if let Some(args) = knots_args {
+            let (mult_value, knot_value) = if bspline_args.is_some() {
+                (arg_at(args, 0, &what)?, arg_at(args, 1, &what)?)
+            } else {
+                (arg_at(args, 6, &what)?, arg_at(args, 7, &what)?)
+            };
+            let multiplicities = numbers_of(mult_value, &what)?;
+            let distinct = numbers_of(knot_value, &what)?;
+            if multiplicities.len() != distinct.len() {
+                return Err(invalid(format!(
+                    "{what}: {} knot multiplicities for {} knots",
+                    multiplicities.len(),
+                    distinct.len()
+                )));
+            }
+            let mut expanded = Vec::new();
+            for (mult, knot) in multiplicities.iter().zip(&distinct) {
+                if !mult.is_finite() || mult.fract() != 0.0 || *mult < 1.0 || !knot.is_finite() {
+                    return Err(invalid(format!("{what}: invalid knot multiplicity")));
+                }
+                for _ in 0..*mult as usize {
+                    expanded.push(*knot);
+                }
+            }
+            expanded
+        } else {
+            (0..=(n + degree)).map(|i| i as f64).collect()
+        };
+        if knots.len() != n + degree + 1 {
+            return Err(invalid(format!(
+                "{what}: {} knots for {n} control points of degree {degree}",
+                knots.len()
+            )));
+        }
+        if knots.windows(2).any(|w| w[1] < w[0]) {
+            return Err(invalid(format!("{what}: knots are not non-decreasing")));
+        }
+        let weights: Vec<f64> = if let Some(args) = rational_args {
+            numbers_of(arg_at(args, 0, &what)?, &what)?
+        } else {
+            vec![1.0; n]
+        };
+        if weights.len() != n {
+            return Err(invalid(format!(
+                "{what}: {} weights for {n} control points",
+                weights.len()
+            )));
+        }
+        let mut control = Vec::with_capacity(n);
+        for (reference, weight) in control_refs.iter().zip(&weights) {
+            if !weight.is_finite() || *weight <= 0.0 {
+                return Err(invalid(format!("{what}: invalid weight {weight}")));
+            }
+            let point = self.point(*reference)?;
+            control.push([
+                point.x * weight,
+                point.y * weight,
+                point.z * weight,
+                *weight,
+            ]);
+        }
+        Ok(BSplineCurve {
+            degree,
+            knots,
+            control,
+        })
+    }
+
+    /// The parsed sampled master curve for entity `#id`, when it is a
+    /// B-spline or hyperbola; `None` for analytic/unsupported curves
+    /// (the analytic path then reports them as before).
+    fn sampled_curve(&mut self, id: u32) -> Result<Option<SampledCurve>, StepReadError> {
+        if let Some(existing) = self.sampled_curves.get(&id) {
+            return Ok(Some(existing.clone()));
+        }
+        let calls = self.entity(id)?.calls.clone();
+        let parsed = if calls.iter().any(|(name, _)| name == "HYPERBOLA") {
+            let (_, args) = self.args_for(id, &["HYPERBOLA"])?;
+            let what = format!("HYPERBOLA #{id}");
+            let placement_ref = ref_arg(&args, 1, &what)?;
+            let frame = self.placement(placement_ref)?;
+            // `HYPERBOLA('', placement, semi_major_axis, semi_minor_axis)`.
+            let semi_major = number_of(arg_at(&args, 2, &what)?)
+                .ok_or_else(|| invalid(format!("{what}: missing semi-major axis")))?;
+            let semi_minor = number_of(arg_at(&args, 3, &what)?)
+                .ok_or_else(|| invalid(format!("{what}: missing semi-minor axis")))?;
+            if !semi_major.is_finite()
+                || semi_major <= 0.0
+                || !semi_minor.is_finite()
+                || semi_minor <= 0.0
+            {
+                return Err(invalid(format!("{what}: invalid semi-axes")));
+            }
+            // STEP parametrisation on one branch:
+            // `centre + branch*a*cosh(t)*x + b*sinh(t)*y`.
+            Some(SampledCurve::Hyperbola {
+                centre: frame.location,
+                x_axis: frame.x,
+                y_axis: frame.y,
+                semi_major,
+                semi_minor,
+            })
+        } else if calls
+            .iter()
+            .any(|(name, _)| name == "B_SPLINE_CURVE_WITH_KNOTS" || name == "B_SPLINE_CURVE")
+        {
+            Some(SampledCurve::BSpline(Box::new(
+                self.parse_bspline(id, &calls)?,
+            )))
+        } else {
+            None
+        };
+        if let Some(parsed) = &parsed {
+            self.sampled_curves.insert(id, parsed.clone());
+        }
+        Ok(parsed)
+    }
+
+    /// The sampled master curve for `master_id` prepared for the edge
+    /// from `p0` to `p1` (hyperbola branch fixed by the endpoints).
+    fn prepared_sampled(
+        &mut self,
+        master_id: u32,
+        p0: Vec3,
+        p1: Vec3,
+        what: &str,
+    ) -> Result<Option<PreparedCurve>, StepReadError> {
+        let Some(raw) = self.sampled_curve(master_id)? else {
+            return Ok(None);
+        };
+        let prepared = match raw {
+            SampledCurve::BSpline(curve) => PreparedCurve::BSpline(curve),
+            SampledCurve::Hyperbola {
+                centre,
+                x_axis,
+                y_axis,
+                semi_major,
+                semi_minor,
+            } => {
+                let u0 = (p0 - centre).dot(x_axis);
+                let u1 = (p1 - centre).dot(x_axis);
+                if !u0.is_finite()
+                    || !u1.is_finite()
+                    || u0 == 0.0
+                    || u1 == 0.0
+                    || (u0 > 0.0) != (u1 > 0.0)
+                {
+                    return Err(invalid(format!(
+                        "{what}: endpoints are not on a single hyperbola branch"
+                    )));
+                }
+                PreparedCurve::Hyperbola {
+                    centre,
+                    x_axis,
+                    y_axis,
+                    semi_major,
+                    semi_minor,
+                    branch: if u0 > 0.0 { 1.0 } else { -1.0 },
+                }
+            }
+        };
+        Ok(Some(prepared))
+    }
+
+    /// Build an edge chain for a subdivided master curve: sample the
+    /// curve between the parameters of `p0` and `p1` by recursive
+    /// subdivision (midpoint deviation at most `tol.len / 4`, at most
+    /// [`MAX_SEGMENTS_PER_EDGE`] segments), then connect consecutive
+    /// sample points with line edges. Endpoints are the original edge
+    /// vertices exactly; interior points become new welded vertices.
+    #[allow(clippy::too_many_arguments)]
+    fn sampled_edge_chain(
+        &mut self,
+        what: &str,
+        curve: PreparedCurve,
+        v0: VertexId,
+        v1: VertexId,
+        p0: Vec3,
+        p1: Vec3,
+        same_sense: bool,
+    ) -> Result<EdgeInfo, StepReadError> {
+        let closed = v0 == v1;
+        let (ta, tb, descending) = if closed {
+            let Some((lo, hi)) = curve.domain() else {
+                return Err(invalid(format!(
+                    "{what}: closed edge on a curve without a bounded domain"
+                )));
+            };
+            (lo, hi, !same_sense)
+        } else {
+            let ta = curve.param_of(p0, what)?;
+            let tb = curve.param_of(p1, what)?;
+            (ta, tb, tb < ta)
+        };
+        let (lo_t, hi_t) = if descending { (tb, ta) } else { (ta, tb) };
+        if !lo_t.is_finite() || !hi_t.is_finite() || hi_t <= lo_t {
+            return Err(invalid(format!(
+                "{what}: degenerate parameter range {lo_t}..{hi_t}"
+            )));
+        }
+        // Sagitta budget: midpoint deviation at most tol.len/4.
+        let dev_tol = self.tol.len / 4.0;
+        let start = curve.eval(lo_t);
+        let mut points = vec![start];
+        subdivide_sampled(
+            &curve,
+            lo_t,
+            start,
+            hi_t,
+            curve.eval(hi_t),
+            dev_tol,
+            MAX_SEGMENTS_PER_EDGE,
+            0,
+            &mut points,
+        );
+        if descending {
+            points.reverse();
+        }
+        // Endpoints are the original vertices exactly.
+        points[0] = p0;
+        if let Some(last) = points.last_mut() {
+            *last = p1;
+        }
+        if points.len() < 2 {
+            return Err(invalid(format!(
+                "{what}: sampled curve produced no segments"
+            )));
+        }
+        let mut pairs: Vec<(VertexId, Vec3)> = vec![(v0, p0)];
+        for point in &points[1..points.len() - 1] {
+            let vertex = self.vertex_at(*point);
+            if pairs.last().is_some_and(|(last, _)| *last != vertex) {
+                pairs.push((vertex, *point));
+            }
+        }
+        if pairs.last().is_some_and(|(last, _)| *last != v1) {
+            pairs.push((v1, p1));
+        }
+        let mut chain = Vec::new();
+        let mut chain_points = vec![pairs[0].1];
+        for window in pairs.windows(2) {
+            let ((va, pa), (vb, pb)) = (window[0], window[1]);
+            let delta = pb - pa;
+            let len = delta.length();
+            if va == vb || len == 0.0 {
+                continue;
+            }
+            let direction = delta / len;
+            let curve_id = self.builder.add_curve(CurveGeom::Line(Line {
+                origin: pa,
+                direction,
+            }));
+            chain.push(
+                self.builder
+                    .add_edge(curve_id, va, vb, 0.0, len, self.tol.len),
+            );
+            chain_points.push(pb);
+        }
+        if chain.is_empty() {
+            return Err(invalid(format!(
+                "{what}: sampled curve produced no segments"
+            )));
+        }
+        Ok(EdgeInfo {
+            chain,
+            points: chain_points,
+        })
+    }
+
     fn surface(&mut self, id: u32) -> Result<SurfaceId, StepReadError> {
         if let Some(existing) = self.surfaces.get(&id) {
             return Ok(*existing);
@@ -1162,7 +1788,7 @@ impl Reader {
 
     fn edge(&mut self, id: u32) -> Result<EdgeInfo, StepReadError> {
         if let Some(existing) = self.edges.get(&id) {
-            return Ok(*existing);
+            return Ok(existing.clone());
         }
         let (_, args) = self.args_for(id, &["EDGE_CURVE"])?;
         let what = format!("EDGE_CURVE #{id}");
@@ -1177,6 +1803,16 @@ impl Reader {
         let v1 = self.vertex(end_ref)?;
         let p0 = self.welded[v0.index()];
         let p1 = self.welded[v1.index()];
+        // A B-spline/hyperbola master curve (possibly under a
+        // SURFACE_CURVE/SEAM_CURVE wrapper) becomes a chain of line
+        // edges; the chain is cached on this EDGE_CURVE so every loop
+        // using the edge shares the same segment edges.
+        let master_ref = self.master_curve_ref(curve_ref, 0)?;
+        if let Some(prepared) = self.prepared_sampled(master_ref, p0, p1, &what)? {
+            let info = self.sampled_edge_chain(&what, prepared, v0, v1, p0, p1, same_sense)?;
+            self.edges.insert(id, info.clone());
+            return Ok(info);
+        }
         let (curve_id, geom) = self.curve(curve_ref)?;
         let (t0, t1) = match geom {
             CurveGeom::Line(line) => {
@@ -1222,17 +1858,18 @@ impl Reader {
             .builder
             .add_edge(curve_id, v0, v1, t0, t1, self.tol.len);
         let info = EdgeInfo {
-            id: edge_id,
-            p0,
-            p1,
+            chain: vec![edge_id],
+            points: vec![p0, p1],
         };
-        self.edges.insert(id, info);
+        self.edges.insert(id, info.clone());
         Ok(info)
     }
 
-    /// An oriented edge use: the builder edge id, Plumb coedge sense and
-    /// the traversal start point (for loop area estimation).
-    fn oriented_edge(&mut self, id: u32) -> Result<(EdgeId, bool, Vec3), StepReadError> {
+    /// An oriented edge use expanded to Plumb uses: builder edge ids with
+    /// coedge senses (a subdivided edge contributes its whole chain,
+    /// reversed segment-by-segment when the orientation flips) and the
+    /// traversal start point of each use (for loop area estimation).
+    fn oriented_edge(&mut self, id: u32) -> Result<OrientedUses, StepReadError> {
         let (_, args) = self.args_for(id, &["ORIENTED_EDGE"])?;
         let what = format!("ORIENTED_EDGE #{id}");
         let orientation = last_bool(&args, &what)?;
@@ -1256,9 +1893,18 @@ impl Reader {
         // Orientation relates the traversal to the edge direction
         // (edge_start -> edge_end == Plumb v0 -> v1), which is exactly
         // the Plumb coedge sense; the EDGE_CURVE same_sense (relation
-        // to the curve parameter) is already encoded in (t0, t1).
-        let start = if orientation { info.p0 } else { info.p1 };
-        Ok((info.id, orientation, start))
+        // to the curve parameter) is already encoded in (t0, t1). A
+        // subdivided edge splices in its segment chain in traversal
+        // order, each segment flipped when the orientation flips.
+        if orientation {
+            let starts = info.points[..info.points.len() - 1].to_vec();
+            let uses = info.chain.iter().map(|edge| (*edge, true)).collect();
+            Ok((uses, starts))
+        } else {
+            let starts: Vec<Vec3> = info.points[1..].iter().rev().copied().collect();
+            let uses = info.chain.iter().rev().map(|edge| (*edge, false)).collect();
+            Ok((uses, starts))
+        }
     }
 
     /// The `(edge, sense)` uses of an `EDGE_LOOP` as listed, resolving
@@ -1279,9 +1925,9 @@ impl Reader {
         let mut uses = Vec::with_capacity(refs.len());
         let mut points = Vec::with_capacity(refs.len());
         for edge_ref in refs {
-            let (edge_id, sense, start) = self.oriented_edge(edge_ref)?;
-            uses.push((edge_id, sense));
-            points.push(start);
+            let (mut edge_uses, mut starts) = self.oriented_edge(edge_ref)?;
+            uses.append(&mut edge_uses);
+            points.append(&mut starts);
         }
         self.loop_uses.insert(id, uses.clone());
         self.loop_points.insert(id, points);
@@ -1604,7 +2250,9 @@ fn polygon_area(points: &[Vec3]) -> f64 {
 /// Read a STEP AP214 file (ISO-10303-21 text) for the analytic subset:
 /// plane, cylindrical, conical, spherical and toroidal surfaces, line
 /// and circle edges (bare, or wrapped in `SURFACE_CURVE`/`SEAM_CURVE`
-/// whose pcurves are ignored), closed manifold solids. A face whose
+/// whose pcurves are ignored), B-spline and hyperbola master edges
+/// (subdivided into line chains; see the module docs), closed manifold
+/// solids. A face whose
 /// sole bound is a `VERTEX_LOOP` must be a whole sphere and is expanded
 /// to eight octant faces; a `VERTEX_LOOP` beside an `EDGE_LOOP` bound is
 /// dropped. `tol.len` is used to weld
@@ -1631,6 +2279,7 @@ pub fn read_step(input: &str, tol: Tol) -> Result<Brep, StepReadError> {
         vertices: HashMap::new(),
         welded: Vec::new(),
         curves: HashMap::new(),
+        sampled_curves: HashMap::new(),
         surfaces: HashMap::new(),
         edges: HashMap::new(),
         loops: HashMap::new(),
@@ -2059,6 +2708,99 @@ mod tests {
     }
 
     #[test]
+    fn bspline_eval_matches_bezier_formulas() {
+        // Cubic Bezier segment: knots [0,0,0,0,1,1,1,1].
+        let cubic = BSplineCurve {
+            degree: 3,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            control: [
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 2.0, 0.0),
+                Vec3::new(3.0, 2.0, 0.0),
+                Vec3::new(4.0, 0.0, 0.0),
+            ]
+            .iter()
+            .map(|p| [p.x, p.y, p.z, 1.0])
+            .collect(),
+        };
+        // At t=0.25 Bernstein weights are (27,27,9,1)/64.
+        let expected = Vec3::new(
+            (27.0 * 0.0 + 27.0 * 1.0 + 9.0 * 3.0 + 1.0 * 4.0) / 64.0,
+            (27.0 * 0.0 + 27.0 * 2.0 + 9.0 * 2.0 + 1.0 * 0.0) / 64.0,
+            0.0,
+        );
+        let got = cubic.eval(0.25);
+        assert!(
+            (got - expected).length() < 1e-12,
+            "cubic eval {got:?} vs {expected:?}"
+        );
+        assert!((cubic.eval(0.0) - Vec3::new(0.0, 0.0, 0.0)).length() < 1e-12);
+        assert!((cubic.eval(1.0) - Vec3::new(4.0, 0.0, 0.0)).length() < 1e-12);
+        // Inversion recovers the parameter of an evaluated point.
+        let point = cubic.eval(0.37);
+        let recovered = cubic.param_of(point);
+        assert!(
+            (recovered - 0.37).abs() < 1e-6,
+            "param_of {recovered} vs 0.37"
+        );
+
+        // Rational quadratic Bezier, weights (1, 2, 1): at t=0.5 the
+        // point is (P0 + 4*P1 + P2) / 6 in homogeneous terms, i.e.
+        // (0.25*P0 + 1.0*P1 + 0.25*P2) / 1.5.
+        let rational = BSplineCurve {
+            degree: 2,
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            control: [
+                (Vec3::new(0.0, 0.0, 0.0), 1.0),
+                (Vec3::new(1.0, 1.0, 0.0), 2.0),
+                (Vec3::new(2.0, 0.0, 0.0), 1.0),
+            ]
+            .iter()
+            .map(|(p, w)| [p.x * w, p.y * w, p.z * w, *w])
+            .collect(),
+        };
+        let expected = Vec3::new(1.0, 2.0 / 3.0, 0.0);
+        let got = rational.eval(0.5);
+        assert!(
+            (got - expected).length() < 1e-12,
+            "rational eval {got:?} vs {expected:?}"
+        );
+    }
+
+    #[test]
+    fn hyperbola_param_inverts_eval() {
+        let curve = PreparedCurve::Hyperbola {
+            centre: Vec3::new(1.0, 2.0, 3.0),
+            x_axis: Vec3::Z,
+            y_axis: Vec3::X,
+            semi_major: 18.285_714_285_714,
+            semi_minor: 8.0,
+            branch: -1.0,
+        };
+        for t in [-0.8_f64, -0.17, 0.0, 0.42, 1.1] {
+            let point = curve.eval(t);
+            let recovered = curve.param_of(point, "HYPERBOLA test").unwrap();
+            assert!((recovered - t).abs() < 1e-12, "t {t} recovered {recovered}");
+            // The unused axis direction stays on the centre plane.
+            assert!((point.y - 2.0).abs() < 1e-12, "{point:?}");
+        }
+        // A point on the opposite branch is rejected.
+        let opposite = PreparedCurve::Hyperbola {
+            centre: Vec3::new(1.0, 2.0, 3.0),
+            x_axis: Vec3::Z,
+            y_axis: Vec3::X,
+            semi_major: 18.285_714_285_714,
+            semi_minor: 8.0,
+            branch: 1.0,
+        };
+        assert!(
+            opposite
+                .param_of(curve.eval(0.3), "HYPERBOLA test")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn truncated_input_is_an_error_not_a_panic() {
         let brep = box_brep(Vec3::new(20.0, 30.0, 40.0)).unwrap();
         let mut out = Vec::new();
@@ -2136,6 +2878,7 @@ mod tests {
 
     enum C3Expected {
         Imports,
+        #[allow(dead_code)] // kept for future corpus additions
         Unsupported(&'static str),
         /// Imports and validates, but the mass properties disagree with
         /// OCCT by more than 1e-2 relative: a documented blocker in
@@ -2166,14 +2909,23 @@ mod tests {
             | "rotated_torus.step"
             | "translated_cone.step"
             | "filleted_box.step"
-            | "chamfered_box.step" => C3Expected::Imports,
-            "cylinder_minus_sphere.step" => C3Expected::Unsupported("B_SPLINE_CURVE_WITH_KNOTS"),
-            "cone_intersect_box.step" => C3Expected::Unsupported("HYPERBOLA"),
-            "cone_minus_cylinder.step" => C3Expected::Unsupported("B_SPLINE_CURVE_WITH_KNOTS"),
+            | "chamfered_box.step"
+            // B-spline/hyperbola master edges, subdivided into line
+            // chains by the reader (see module docs).
+            | "cone_intersect_box.step"
+            | "cone_minus_cylinder.step" => C3Expected::Imports,
             // Spherical segment faces bounded by one full circle in a box
             // face: see docs/C3.md (mass-integration blocker, not a
             // reader entity gap).
             "sphere_union_box.step" | "box_minus_sphere.step" => C3Expected::MassMismatch,
+            // Imports and validates (B-spline edges subdivided), but the
+            // cylindrical face is a seam-slit loop (seam connecting the
+            // spherical hole to the outer boundary) whose unwrapped
+            // parameter-space region the mass integrator misreads:
+            // volume/area disagree with OCCT by >1e-2 relative. Reader
+            // geometry is exact (chain points lie on both surfaces);
+            // this is the mass-integration slit-loop limitation.
+            "cylinder_minus_sphere.step" => C3Expected::MassMismatch,
             other => panic!("no expected outcome recorded for C3 corpus file {other}"),
         }
     }
