@@ -79,31 +79,51 @@ const GAUSS: [(f64, f64); 8] = [
     (0.980_144_928_248_768_1, 0.050_614_268_145_188_1),
 ];
 
-/// Composite 8-point Gauss quadrature over `[from, to]`.
+/// The three `H` integrals of one boundary sample, evaluated together.
 ///
-/// Eight panels make a full trigonometric period exact to machine precision,
-/// which is what circular trims need.
-fn integrate<T>(from: f64, to: f64, mut integrand: impl FnMut(f64) -> T) -> T
-where
-    T: Default + Copy + std::ops::Add<T, Output = T> + std::ops::Mul<f64, Output = T>,
-{
+/// Composite 8-point Gauss quadrature over `[from, to]` at constant `v`
+/// (eight panels make a full trigonometric period exact to machine
+/// precision, which is what circular trims need; longer spans subdivide so
+/// panel width stays at most an eighth of a period, π/4). Returns
+/// `(∭ volume integrand, ∭ area integrand, ∭ moment integrand)`, i.e.
+/// `∫ sign·p·(rᵤ×rᵥ) ds`, `∫ |rᵤ×rᵥ| ds` and `∫ p·(sign·p·(rᵤ×rᵥ)) ds`
+/// with `p = r(s, v) − origin`.
+///
+/// The three integrals share the same panels, nodes and accumulation order
+/// they would have if evaluated separately, and each node's surface point
+/// and derivatives are computed once and reused, so fusing them is exact:
+/// every accumulator performs precisely the same floating-point operations
+/// in the same order as the separate quadrature loops did.
+fn integrate_h<S: Surface + ?Sized>(
+    surface: &S,
+    sign: f64,
+    origin: Vec3,
+    from: f64,
+    to: f64,
+    v: f64,
+) -> (f64, f64, Vec3) {
     if from == to || !(from.is_finite() && to.is_finite()) {
-        return T::default();
+        return (0.0, 0.0, Vec3::ZERO);
     }
-    // Eight panels make a full trigonometric period accurate; longer spans
-    // (loops winding more than one period in the parameter) subdivide so
-    // panel width stays at most an eighth of a period (π/4).
     const MAX_PANEL: f64 = std::f64::consts::FRAC_PI_4;
     let panels = (((to - from).abs() / MAX_PANEL).ceil() as usize).clamp(8, 256);
     let panel = (to - from) / panels as f64;
-    let mut sum = T::default();
+    let (mut volume, mut area, mut moment) = (0.0_f64, 0.0_f64, Vec3::ZERO);
     for index in 0..panels {
         let start = from + panel * index as f64;
         for &(node, weight) in &GAUSS {
-            sum = sum + integrand(start + panel * node) * (weight * panel);
+            let uv = Vec2::new(start + panel * node, v);
+            let p = surface.eval(uv) - origin;
+            let (ru, rv) = surface.d1(uv);
+            let cross = ru.cross(rv);
+            let signed_dot = sign * p.dot(cross);
+            let scaled_weight = weight * panel;
+            volume = volume + signed_dot * scaled_weight;
+            area = area + cross.length() * scaled_weight;
+            moment = moment + (p * signed_dot) * scaled_weight;
         }
     }
-    sum
+    (volume, area, moment)
 }
 
 /// `(du/dt, dv/dt)` of a point moving along `tangent` on the surface.
@@ -266,26 +286,10 @@ pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
                 let measure = sample.dv_dt * sample.weight;
 
                 let origin = comp_origins[face_comp[face_index]];
-                let h_volume: f64 = integrate(u0, sample.uv.x, |s| {
-                    let uv = Vec2::new(s, v);
-                    let p = surface.eval(uv) - origin;
-                    let (ru, rv) = surface.d1(uv);
-                    sign * p.dot(ru.cross(rv))
-                });
+                let (h_volume, h_area, h_moment) =
+                    integrate_h(surface, sign, origin, u0, sample.uv.x, v);
                 face_volume += h_volume * measure / 3.0;
-
-                let h_area: f64 = integrate(u0, sample.uv.x, |s| {
-                    let (ru, rv) = surface.d1(Vec2::new(s, v));
-                    ru.cross(rv).length()
-                });
                 face_area += h_area * measure;
-
-                let h_moment: Vec3 = integrate(u0, sample.uv.x, |s| {
-                    let uv = Vec2::new(s, v);
-                    let p = surface.eval(uv) - origin;
-                    let (ru, rv) = surface.d1(uv);
-                    p * (sign * p.dot(ru.cross(rv)))
-                });
                 face_moment += h_moment * (measure * 0.5);
             }
             let comp = face_comp[face_index];
