@@ -1,14 +1,17 @@
 //! Feature tree rebuild (Phase 7): apply a linear list of features to a
 //! sketch snapshot, in order, producing a single solid.
 //!
-//! The first feature must create the solid ([`Feature::ExtrudeSketch`] or
-//! [`Feature::RevolveSketch`]); every later feature must refine that solid
-//! in place ([`Feature::Fillet`] / [`Feature::Chamfer`]). There is no
-//! boolean/union feature in this slice, so a second solid-producing
-//! feature cannot be appended to fuse with (or replace) the first: it is
-//! rejected rather than silently discarding the current solid. Holes and
-//! multiple wires are likewise out of scope -- each sketch feature is
-//! limited to the single closed wire [`crate::sketch_features`] supports.
+//! The first feature must create the solid ([`Feature::ExtrudeSketch`],
+//! [`Feature::ExtrudeSketchHoles`] or [`Feature::RevolveSketch`]); every
+//! later feature must refine that solid in place ([`Feature::Fillet`] /
+//! [`Feature::Chamfer`]). There is no boolean/union feature in this slice,
+//! so a second solid-producing feature cannot be appended to fuse with
+//! (or replace) the first: it is rejected rather than silently discarding
+//! the current solid. [`Feature::ExtrudeSketch`] /
+//! [`Feature::RevolveSketch`] remain limited to the single closed wire
+//! [`crate::sketch_features`] supports; [`Feature::ExtrudeSketchHoles`]
+//! goes through `extrude_sketch_holes`, so a base sketch may carry holes
+//! (and disjoint outers) classified by `plumb_sketch::extract_wires`.
 //!
 //! # EdgeId stability (the caller's problem)
 //!
@@ -55,7 +58,8 @@
 //!   circular rim of an extruded circle sketch -- a plane cap meeting a
 //!   cylindrical face -- is therefore *not* filletable or chamferable in
 //!   this slice (the underlying ops reject it with `NonPlanarFace`); the
-//!   flange test covers extrusion, exact volume and determinism only.
+//!   flange and gear-with-bore tests cover extrusion, exact volume and
+//!   determinism only, with no fillet/chamfer on the cylindrical rim.
 //! * [`Feature::Chamfer`] carries a single `distance`, applied to both
 //!   faces adjacent to the edge (equal-leg chamfer).
 //! * Revolving a lone circle wire is unsupported, as in
@@ -69,18 +73,32 @@ use plumb_topo::{Brep, EdgeId, ValidateError, validate};
 
 use crate::chamfer::{ChamferError, chamfer_edge};
 use crate::fillet::{FilletError, fillet_edge};
-use crate::sketch_features::{SketchFeatureError, extrude_sketch, revolve_sketch};
+use crate::sketch_features::{
+    SketchFeatureError, extrude_sketch, extrude_sketch_holes, revolve_sketch,
+};
 
 /// One step of a feature tree.
 ///
 /// The first feature in a tree must be a solid-producing one
-/// ([`Feature::ExtrudeSketch`] / [`Feature::RevolveSketch`]); later
-/// features refine the current solid by edge id (see the module docs on
-/// [`EdgeId`] stability).
+/// ([`Feature::ExtrudeSketch`] / [`Feature::ExtrudeSketchHoles`] /
+/// [`Feature::RevolveSketch`]); later features refine the current solid
+/// by edge id (see the module docs on [`EdgeId`] stability).
 #[derive(Clone, Debug)]
 pub enum Feature {
     /// Extrude the sketch's single closed wire along +Z by `depth`.
     ExtrudeSketch {
+        /// The (typically solved) sketch snapshot to extrude.
+        sketch: Sketch,
+        /// Extrusion depth in millimetres; must be positive and finite.
+        depth: f64,
+    },
+    /// Extrude the sketch's wires (outers with holes, and any disjoint
+    /// outers) along +Z by `depth`, via
+    /// [`crate::sketch_features::extrude_sketch_holes`]: each hole is
+    /// subtracted with a through-extruded tool and the per-outer solids
+    /// are unioned. Solid-producing like [`Feature::ExtrudeSketch`], so
+    /// it is only valid as the base (first) feature.
+    ExtrudeSketchHoles {
         /// The (typically solved) sketch snapshot to extrude.
         sketch: Sketch,
         /// Extrusion depth in millimetres; must be positive and finite.
@@ -222,11 +240,11 @@ impl From<ChamferError> for FeatureTreeError {
 /// Rebuild `features` from scratch and return the resulting solid.
 ///
 /// Features are applied sequentially: the first must be
-/// [`Feature::ExtrudeSketch`] or [`Feature::RevolveSketch`], and each
-/// subsequent feature must be a [`Feature::Fillet`] /
-/// [`Feature::Chamfer`] naming an edge of the solid built so far (see the
-/// module docs for how those edge ids stay meaningful). The result is
-/// validated before being returned.
+/// [`Feature::ExtrudeSketch`], [`Feature::ExtrudeSketchHoles`] or
+/// [`Feature::RevolveSketch`], and each subsequent feature must be a
+/// [`Feature::Fillet`] / [`Feature::Chamfer`] naming an edge of the solid
+/// built so far (see the module docs for how those edge ids stay
+/// meaningful). The result is validated before being returned.
 ///
 /// Rebuilds are deterministic: the same `features` and `tol` produce a
 /// bit-identical mass volume on every call.
@@ -245,6 +263,7 @@ pub fn rebuild(features: &[Feature], tol: Tol) -> Result<Brep, FeatureTreeError>
     let (first, rest) = features.split_first().ok_or(FeatureTreeError::Empty)?;
     let mut solid = match first {
         Feature::ExtrudeSketch { sketch, depth } => extrude_sketch(sketch, *depth, tol)?,
+        Feature::ExtrudeSketchHoles { sketch, depth } => extrude_sketch_holes(sketch, *depth, tol)?,
         Feature::RevolveSketch { sketch } => revolve_sketch(sketch, tol)?,
         Feature::Fillet { .. } | Feature::Chamfer { .. } => {
             return Err(FeatureTreeError::MissingBaseFeature { index: 0 });
@@ -253,7 +272,9 @@ pub fn rebuild(features: &[Feature], tol: Tol) -> Result<Brep, FeatureTreeError>
     for (offset, feature) in rest.iter().enumerate() {
         let index = offset + 1;
         match feature {
-            Feature::ExtrudeSketch { .. } | Feature::RevolveSketch { .. } => {
+            Feature::ExtrudeSketch { .. }
+            | Feature::ExtrudeSketchHoles { .. }
+            | Feature::RevolveSketch { .. } => {
                 return Err(FeatureTreeError::UnexpectedSolidFeature { index });
             }
             Feature::Fillet { edge, radius } => {
@@ -272,7 +293,9 @@ pub fn rebuild(features: &[Feature], tol: Tol) -> Result<Brep, FeatureTreeError>
 mod tests {
     use super::*;
     use plumb_math::Vec2;
-    use plumb_sketch::{Constraint, Entity, PointRef, Wire, WireError, extract_wire, solve};
+    use plumb_sketch::{
+        Constraint, Entity, PointRef, Wire, WireError, extract_wire, extract_wires, solve,
+    };
     use plumb_topo::{CurveId, mass_properties};
     use std::f64::consts::PI;
 
@@ -538,6 +561,203 @@ mod tests {
         );
     }
 
+    /// Exact outline points of the 8-tooth trapezoid gear used below:
+    /// per tooth root (r=8) -> tip (r=11) -> tip -> root, closing back to
+    /// the next tooth's root. Simple / star-shaped by construction.
+    fn gear_points() -> Vec<Vec2> {
+        const TEETH: usize = 8;
+        const ROOT_RADIUS: f64 = 8.0;
+        const TIP_RADIUS: f64 = 11.0;
+        let pitch = std::f64::consts::TAU / TEETH as f64;
+        let mut points = Vec::new();
+        for tooth in 0..TEETH {
+            let base_angle = pitch * tooth as f64;
+            let polar =
+                |radius: f64, angle: f64| Vec2::new(radius * angle.cos(), radius * angle.sin());
+            points.push(polar(ROOT_RADIUS, base_angle));
+            points.push(polar(TIP_RADIUS, base_angle + pitch * 0.27));
+            points.push(polar(TIP_RADIUS, base_angle + pitch * 0.53));
+            points.push(polar(ROOT_RADIUS, base_angle + pitch * 0.8));
+        }
+        points
+    }
+
+    /// Gear sketch: `points.len()` line entities for the outline plus one
+    /// centre bore circle (r=3 at the origin) as the last entity.
+    fn gear_sketch(points: &[Vec2]) -> Sketch {
+        let mut sketch = Sketch::new();
+        for i in 0..points.len() {
+            sketch.push(Entity::Line {
+                start: points[i],
+                end: points[(i + 1) % points.len()],
+            });
+        }
+        sketch.push(Entity::Circle {
+            center: Vec2::ZERO,
+            radius: 3.0,
+        });
+        sketch
+    }
+
+    /// Analytic gear-blank volume: shoelace area of the tooth outline
+    /// (from the same points used to build the sketch) minus the bore
+    /// disk, times `depth`.
+    fn gear_expected_volume(points: &[Vec2], depth: f64) -> f64 {
+        let mut twice_area = 0.0;
+        for i in 0..points.len() {
+            twice_area += points[i].cross(points[(i + 1) % points.len()]);
+        }
+        ((twice_area * 0.5).abs() - PI * 9.0) * depth
+    }
+
+    #[test]
+    fn gear_with_bore_extrude_sketch_holes_matches_analytic_volume() {
+        // Reference gear: exact entities (no solver -- determinism is the
+        // point), bore classified as a hole by `extract_wires`, extruded
+        // via the holes path. No fillet/chamfer on the bore rim: that
+        // cylindrical face is non-planar and the edge ops reject it (see
+        // module docs).
+        let points = gear_points();
+        let sketch = gear_sketch(&points);
+        let set = extract_wires(&sketch, Tol::STANDARD.len).expect("gear wires extract");
+        assert_eq!(set.outers.len(), 1);
+        assert!(matches!(&set.outers[0], Wire::Polygon(pts) if pts.len() == points.len()));
+        assert_eq!(set.holes.len(), 1);
+        assert_eq!(set.holes[0].len(), 1);
+        assert!(matches!(
+            &set.holes[0][0],
+            Wire::Circle { center, radius }
+                if *center == Vec2::ZERO && *radius == 3.0
+        ));
+
+        let depth = 4.0;
+        let tree = vec![Feature::ExtrudeSketchHoles { sketch, depth }];
+        let first = rebuild(&tree, Tol::STANDARD).expect("gear rebuilds");
+        let second = rebuild(&tree, Tol::STANDARD).expect("gear rebuilds again");
+        assert_bit_identical(&first, &second);
+        assert_eq!(first.shells.len(), 1);
+
+        let expected = gear_expected_volume(&points, depth);
+        let actual = volume(&first);
+        // Not 1e-9: the hole tool is an analytic cylinder, but the result
+        // goes through the BSP boolean and its mass quadrature, which
+        // deviates ~1e-8 relative here -- the same bound the
+        // plate-with-circular-hole test in sketch_features uses.
+        assert!(
+            (actual - expected).abs() / expected < 1e-7, // numeric-const: analytic volume bound for boolean-combined solids
+            "volume {actual} vs analytic {expected}"
+        );
+    }
+
+    #[test]
+    fn gear_with_bore_resolved_from_perturbed_entities_matches_analytic_volume() {
+        // Same gear, but every line endpoint (and the bore) starts
+        // perturbed and is driven back by solved constraints: coincident
+        // tooth corners, each corner's radial distance from the bore
+        // centre (root 8 / tip 11), each outline chord length, the bore
+        // pinned at the origin with radius 3, and the first root corner
+        // fixed to remove the residual global-rotation freedom.
+        use PointRef::{Center, End, Start};
+        let points = gear_points();
+        let n = points.len();
+        let bore = n; // entity index of the bore circle in `gear_sketch`
+        let mut constraints = Vec::new();
+        for i in 0..n {
+            constraints.push(Constraint::Coincident {
+                entity_a: i,
+                point_a: End,
+                entity_b: (i + 1) % n,
+                point_b: Start,
+            });
+        }
+        for (i, point) in points.iter().enumerate() {
+            constraints.push(Constraint::Distance {
+                entity_a: bore,
+                point_a: Center,
+                entity_b: i,
+                point_b: Start,
+                value: point.length(),
+            });
+            constraints.push(Constraint::Distance {
+                entity_a: i,
+                point_a: Start,
+                entity_b: i,
+                point_b: End,
+                value: point.distance(points[(i + 1) % n]),
+            });
+        }
+        constraints.push(Constraint::Fix {
+            entity: bore,
+            point: Center,
+            x: 0.0,
+            y: 0.0,
+        });
+        constraints.push(Constraint::Radius {
+            entity: bore,
+            value: 3.0,
+        });
+        constraints.push(Constraint::Fix {
+            entity: 0,
+            point: Start,
+            x: points[0].x,
+            y: points[0].y,
+        });
+
+        let offset = |seed: usize| {
+            Vec2::new(
+                ((seed * 7 % 5) as f64 - 2.0) * 0.06,
+                ((seed * 11 % 3) as f64 - 1.0) * 0.05,
+            )
+        };
+        let mut perturbed = Sketch::new();
+        for i in 0..n {
+            perturbed.push(Entity::Line {
+                start: points[i] + offset(i),
+                end: points[(i + 1) % n] + offset(i + 37),
+            });
+        }
+        perturbed.push(Entity::Circle {
+            center: Vec2::new(0.25, -0.2),
+            radius: 3.35,
+        });
+
+        let (solved, report) = solve(&perturbed, &constraints).expect("gear solves");
+        assert!(report.converged && report.iterations > 0);
+        assert!(
+            report.final_residual_norm < 1e-9, // numeric-const: solved gear residual bound
+            "residual {}",
+            report.final_residual_norm
+        );
+        // Converged back onto the exact outline (bore entity last).
+        for (i, entity) in solved.entities[..n].iter().enumerate() {
+            let Entity::Line { start, .. } = entity else {
+                panic!("gear outline entities are lines");
+            };
+            assert!(
+                start.distance(points[i]) < 1e-6, // numeric-const: solved corner recovery bound
+                "corner {i}: solved {start:?} vs exact {:?}",
+                points[i]
+            );
+        }
+
+        let depth = 4.0;
+        let tree = vec![Feature::ExtrudeSketchHoles {
+            sketch: solved,
+            depth,
+        }];
+        // One rebuild here: bit-determinism of this feature is asserted
+        // in the exact-entity gear test above (each rebuild is a
+        // ~minute-scale BSP boolean in debug).
+        let first = rebuild(&tree, Tol::STANDARD).expect("solved gear rebuilds");
+
+        let expected = gear_expected_volume(&points, depth);
+        let actual = volume(&first);
+        assert!(
+            (actual - expected).abs() / expected < SOLVED_REL_TOL,
+            "volume {actual} vs analytic {expected}"
+        );
+    }
+
     #[test]
     fn chamfer_by_edge_id_removes_the_prism() {
         let sketch = rectangle_sketch(10.0, 4.0);
@@ -623,12 +843,29 @@ mod tests {
                 depth: 2.0,
             },
             Feature::ExtrudeSketch {
-                sketch: plate,
+                sketch: plate.clone(),
                 depth: 1.0,
             },
         ];
         assert_eq!(
             rebuild(&tree, Tol::STANDARD),
+            Err(FeatureTreeError::UnexpectedSolidFeature { index: 1 })
+        );
+
+        // ExtrudeSketchHoles is likewise base-only: neither after another
+        // base, nor does a holes-extrude base accept a second solid.
+        let holes_tree = vec![
+            Feature::ExtrudeSketchHoles {
+                sketch: plate.clone(),
+                depth: 2.0,
+            },
+            Feature::ExtrudeSketchHoles {
+                sketch: plate,
+                depth: 1.0,
+            },
+        ];
+        assert_eq!(
+            rebuild(&holes_tree, Tol::STANDARD),
             Err(FeatureTreeError::UnexpectedSolidFeature { index: 1 })
         );
     }
@@ -637,6 +874,17 @@ mod tests {
     fn feature_errors_propagate_and_invalid_results_pass_through() {
         // Sketch failure is nested under Sketch.
         let tree = vec![Feature::ExtrudeSketch {
+            sketch: Sketch::new(),
+            depth: 1.0,
+        }];
+        assert_eq!(
+            rebuild(&tree, Tol::STANDARD),
+            Err(FeatureTreeError::Sketch(SketchFeatureError::Wire(
+                WireError::Empty
+            )))
+        );
+        // ... and through the holes path too.
+        let tree = vec![Feature::ExtrudeSketchHoles {
             sketch: Sketch::new(),
             depth: 1.0,
         }];
