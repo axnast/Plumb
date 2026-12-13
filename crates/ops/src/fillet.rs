@@ -46,7 +46,15 @@
 //! trimmed vertex; it is then kept clipped to the perpendicular cap
 //! plane through that vertex and a flat cap piece closes the prism
 //! there (the multi-edge corner semantics documented on
-//! [`fillet_edges_variable`]). A planar piece in an adjacent face's
+//! [`fillet_edges_variable`]). The exception to that exception: at a
+//! trihedral corner where three mutually perpendicular edges are
+//! filleted at one equal radius, the third fillet instead closes the
+//! corner with a spherical patch (radius `r`, centred at distance `r`
+//! from all three corner planes, bounded by the three
+//! sphere/cylinder arcs); the prior cylinder at the vertex is clipped
+//! at the sphere-centre plane, the second fillet's flat cap and the
+//! beyond-cap strips are dropped, and the second cylinder keeps its
+//! end arc as the patch boundary. A planar piece in an adjacent face's
 //! plane at such a vertex -- a beyond-cap strip split off that face
 //! by the same previous fillet -- is likewise not a cap-determining
 //! endpoint face and is kept clipped to the beyond-cap side.
@@ -69,7 +77,9 @@
 
 use std::fmt;
 
-use plumb_geom::{Circle, Curve, CurveSamples, Cylinder, Ellipse, Line, Plane, Surface, Torus};
+use plumb_geom::{
+    Circle, Curve, CurveSamples, Cylinder, Ellipse, Line, Plane, Sphere, Surface, Torus,
+};
 use plumb_math::{Tol, Vec2, Vec3};
 use plumb_topo::{
     Brep, BrepBuilder, CurveGeom, EdgeId, FaceId, SurfaceGeom, SurfaceId, ValidateError, VertexId,
@@ -448,6 +458,64 @@ struct EndCap {
     /// True when no planar endpoint face determined the plane and the
     /// perpendicular fallback through the vertex was used instead.
     fallback: bool,
+}
+
+/// A spherical corner patch for the canonical trihedral corner: three
+/// mutually perpendicular edges filleted at one equal radius (the box
+/// corner). The sphere of that radius centred at `centre` (at distance
+/// `r` from all three corner planes) is tangent to all three fillet
+/// cylinders, and the patch is bounded by the three sphere/cylinder
+/// circles through the tangent points. Detected in the artificial-cap
+/// path of `fillet_edge`; every other corner keeps the flat cap.
+struct SphereCorner {
+    centre: Vec3,
+    /// Outward direction at the patch centre (sum of the three corner
+    /// plane outward normals, normalised).
+    outward: Vec3,
+    /// Cylinder endpoint face at the trimmed vertex, clipped to the
+    /// plane through `centre` perpendicular to its own axis.
+    prior_face: usize,
+    prior_keep_dir: Vec3,
+    /// Flat artificial-cap face(s) from the second fillet at this
+    /// corner, dropped so the sphere patch replaces them.
+    flat_cap_faces: Vec<usize>,
+    /// Sampled arc from the prior cylinder's tangent point to the third
+    /// tangent point (`centre + r * third_dir`), endpoints included.
+    prior_arc: Vec<Vec3>,
+    /// Patch boundary ring: current-cylinder arc, then the other two
+    /// sphere/cylinder arcs.
+    ring: Vec<Vec3>,
+    surface: Sphere,
+}
+
+/// Sample the minor arc on the sphere of radius `radius` about `centre`
+/// from unit direction `from` to unit direction `to` (slerp), endpoints
+/// included. These arcs lie on both the sphere and a fillet cylinder
+/// whose axis passes through `centre`, since that intersection is the
+/// circle in the plane through `centre` perpendicular to the axis.
+fn sphere_arc_points(
+    centre: Vec3,
+    from: Vec3,
+    to: Vec3,
+    radius: f64,
+    segments: usize,
+) -> Vec<Vec3> {
+    let dot = from.dot(to).clamp(-1.0, 1.0);
+    let angle = dot.acos();
+    let sin_angle = angle.sin();
+    let segments = segments.max(1);
+    (0..=segments)
+        .map(|k| {
+            let t = k as f64 / segments as f64;
+            let dir = if sin_angle.abs() <= f64::EPSILON {
+                // numeric-const: degenerate arc span guard (zero angle)
+                from
+            } else {
+                from * ((1.0 - t) * angle).sin() / sin_angle + to * (t * angle).sin() / sin_angle
+            };
+            centre + dir * radius
+        })
+        .collect()
 }
 
 /// Direction from the edge interior toward the side of `cap_normal`'s
@@ -2920,6 +2988,256 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
         tol,
     )?;
 
+    // Spherical corner detection (artificial-cap path only): this end is
+    // the third edge at a trihedral corner when a prior fillet cylinder
+    // meets the trimmed vertex (the artificial cap), a second prior
+    // fillet cylinder of the same radius passes through the sphere
+    // centre (the current cylinder centre-line point in the cap plane)
+    // along the third mutually perpendicular direction, and the pair
+    // was closed by a flat cap face in the plane through the centre
+    // perpendicular to that second axis. The three corner plane
+    // outward normals are then mutually perpendicular, the sphere
+    // centre is at distance `radius` from each, and the patch vertices
+    // are the two current tangent points plus `centre + r * n_third`.
+    // Any failed check returns `None` and the end keeps its flat cap.
+    let detect_sphere_corner = |artificial: bool,
+                                flags: &[bool],
+                                cap: &EndCap,
+                                t_first: Vec3,
+                                t_second: Vec3,
+                                chain: &[Vec3]|
+     -> Option<SphereCorner> {
+        if !artificial || reflex {
+            return None;
+        }
+        let ortho_tol = 1e-6; // numeric-const: trihedral orthogonality tolerance (unit dot)
+        let centre =
+            axis_plane_point(centre_start, axis, cap.plane_point, cap.plane_normal, tol).ok()?;
+        let third_dir = cap.plane_normal;
+        if first.normal.dot(second.normal).abs() > ortho_tol
+            || first.normal.dot(third_dir).abs() > ortho_tol
+            || second.normal.dot(third_dir).abs() > ortho_tol
+        {
+            return None;
+        }
+        let third_point = centre + third_dir * radius;
+        if (t_first - (centre + first.normal * radius)).length() > tol.len * 4.0
+            || (t_second - (centre + second.normal * radius)).length() > tol.len * 4.0
+        {
+            return None;
+        }
+        // The one prior fillet cylinder at this trimmed vertex.
+        let mut prior: Option<(usize, Vec3)> = None;
+        for (index, face) in brep.faces.iter().enumerate() {
+            if !flags[index] || index == first.index || index == second.index {
+                continue;
+            }
+            let Some(SurfaceGeom::Cylinder(cylinder)) = brep.surface(face.surface) else {
+                continue;
+            };
+            if (cylinder.radius - radius).abs() > tol.len * 4.0 {
+                continue;
+            }
+            let cyl_axis = cylinder.axis.normalized()?;
+            if cyl_axis.dot(axis).abs() > ortho_tol {
+                continue;
+            }
+            let rel = centre - cylinder.origin;
+            if (rel - cyl_axis * rel.dot(cyl_axis)).length() > tol.len * 4.0 {
+                continue;
+            }
+            if prior.is_some() {
+                return None;
+            }
+            prior = Some((index, cyl_axis));
+        }
+        let (prior_face, prior_axis) = prior?;
+        // `axis_t` is the tangent point on the adjacent face whose
+        // normal is parallel to the prior cylinder's axis; the prior
+        // cylinder's sphere arc instead joins `other_t` to the third
+        // point (both directions are perpendicular to its axis), and
+        // the second cylinder's arc joins `axis_t` to the third point.
+        let (axis_t, other_t, other_dir) = if prior_axis.dot(first.normal).abs() >= 1.0 - ortho_tol
+        {
+            (t_first, t_second, second.normal)
+        } else if prior_axis.dot(second.normal).abs() >= 1.0 - ortho_tol {
+            (t_second, t_first, first.normal)
+        } else {
+            return None;
+        };
+        // The second prior cylinder: same radius, axis through the
+        // centre along the remaining direction, and its outline passes
+        // through the third tangent point and the other tangent point
+        // (its end arc is the sphere/cylinder circle there).
+        let mut second_cylinder: Option<(usize, Vec3)> = None;
+        for (index, face) in brep.faces.iter().enumerate() {
+            if index == prior_face
+                || index == first.index
+                || index == second.index
+                || face.loops.len() != 1
+            {
+                continue;
+            }
+            let Some(SurfaceGeom::Cylinder(cylinder)) = brep.surface(face.surface) else {
+                continue;
+            };
+            if (cylinder.radius - radius).abs() > tol.len * 4.0 {
+                continue;
+            }
+            let cyl_axis = cylinder.axis.normalized()?;
+            if cyl_axis.dot(axis).abs() > ortho_tol || cyl_axis.dot(prior_axis).abs() > ortho_tol {
+                continue;
+            }
+            let rel = centre - cylinder.origin;
+            if (rel - cyl_axis * rel.dot(cyl_axis)).length() > tol.len * 4.0 {
+                continue;
+            }
+            let outline = loop_outline(brep, face.loops[0], tol).ok()?;
+            if !outline
+                .iter()
+                .any(|point| point.distance(third_point) <= tol.len * 4.0)
+                || !outline
+                    .iter()
+                    .any(|point| point.distance(axis_t) <= tol.len * 4.0)
+            {
+                continue;
+            }
+            if second_cylinder.is_some() {
+                return None;
+            }
+            second_cylinder = Some((index, cyl_axis));
+        }
+        let (second_face, second_axis) = second_cylinder?;
+        if second_axis.dot(other_dir).abs() < 1.0 - ortho_tol {
+            return None;
+        }
+        // The flat cap closing the first two fillets at this corner:
+        // planar, in the plane through the centre perpendicular to the
+        // second cylinder's axis, through both remaining tangent points.
+        let mut flat_cap_faces: Vec<usize> = Vec::new();
+        for (index, face) in brep.faces.iter().enumerate() {
+            if index == prior_face
+                || index == second_face
+                || index == first.index
+                || index == second.index
+                || face.loops.len() != 1
+            {
+                continue;
+            }
+            let Some(plane) = brep.surface(face.surface).and_then(SurfaceGeom::as_plane) else {
+                continue;
+            };
+            let plane_normal = plane.normal();
+            if plane_normal.dot(second_axis).abs() < 1.0 - ortho_tol {
+                continue;
+            }
+            if (plane.origin - centre).dot(plane_normal).abs() > tol.len * 4.0 {
+                continue;
+            }
+            let outline = loop_outline(brep, face.loops[0], tol).ok()?;
+            if outline
+                .iter()
+                .any(|point| point.distance(third_point) <= tol.len * 4.0)
+                && outline
+                    .iter()
+                    .any(|point| point.distance(axis_t) <= tol.len * 4.0)
+            {
+                flat_cap_faces.push(index);
+            }
+        }
+        if flat_cap_faces.is_empty() {
+            return None;
+        }
+        // The prior cylinder clipped at the centre plane must close
+        // exactly on the two sphere-arc endpoints.
+        let prior_outline = loop_outline(brep, brep.faces[prior_face].loops[0], tol).ok()?;
+        let centroid = prior_outline
+            .iter()
+            .fold(Vec3::ZERO, |sum, point| sum + *point)
+            / prior_outline.len() as f64;
+        let signed = (centroid - centre).dot(prior_axis);
+        if signed.abs() <= tol.len {
+            return None;
+        }
+        let prior_keep_dir = if signed >= 0.0 {
+            prior_axis
+        } else {
+            -prior_axis
+        };
+        let clipped = dedupe_ring(&clip_keep(&prior_outline, centre, prior_keep_dir), tol);
+        if clipped.len() < 3 {
+            return None;
+        }
+        let nearest_index = |points: &[Vec3], target: Vec3| {
+            points
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| a.distance(target).total_cmp(&b.distance(target)))
+                .map(|(index, point)| (index, point.distance(target)))
+        };
+        let (prior_index, prior_distance) = nearest_index(&clipped, other_t)?;
+        let (third_index, third_distance) = nearest_index(&clipped, third_point)?;
+        if prior_distance > tol.len * 4.0 || third_distance > tol.len * 4.0 {
+            return None;
+        }
+        let count = clipped.len();
+        if (prior_index + 1) % count != third_index && (third_index + 1) % count != prior_index {
+            return None;
+        }
+        let prior_arc = sphere_arc_points(centre, other_dir, third_dir, radius, segments);
+        let arc_second_third =
+            sphere_arc_points(centre, second.normal, third_dir, radius, segments);
+        let arc_third_first = sphere_arc_points(centre, third_dir, first.normal, radius, segments);
+        let mut ring: Vec<Vec3> = chain.to_vec();
+        ring.extend(arc_second_third.iter().skip(1).copied());
+        ring.extend(
+            arc_third_first
+                .iter()
+                .skip(1)
+                .take(arc_third_first.len().saturating_sub(2))
+                .copied(),
+        );
+        let outward = (first.normal + second.normal + third_dir).normalized()?;
+        // Frame: pole along `first - second` (perpendicular to the patch
+        // centre direction), so the patch stays far from both poles and
+        // the azimuth seam; `(e1, e2, axis)` right-handed.
+        let pole = (first.normal - second.normal).normalized()?;
+        let e1 = (outward - pole * outward.dot(pole)).normalized()?;
+        let e2 = pole.cross(e1);
+        Some(SphereCorner {
+            centre,
+            outward,
+            prior_face,
+            prior_keep_dir,
+            flat_cap_faces,
+            prior_arc,
+            ring,
+            surface: Sphere {
+                center: centre,
+                radius,
+                e1,
+                e2,
+                axis: pole,
+            },
+        })
+    };
+    let start_sphere = detect_sphere_corner(
+        start_artificial,
+        &at_start,
+        &start_cap,
+        t1_start,
+        t2_start,
+        &chain_start,
+    );
+    let end_sphere = detect_sphere_corner(
+        end_artificial,
+        &at_end,
+        &end_cap,
+        t1_end,
+        t2_end,
+        &chain_end,
+    );
+
     let tool = removal_tool(
         start,
         end,
@@ -3088,7 +3406,14 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
                 (start_artificial, tangent_point, start, true),
                 (end_artificial, tangent_end, end, false),
             ] {
-                if !artificial {
+                // At a spherical corner the sphere patch replaces the
+                // beyond-cap strip of this adjacent face.
+                let sphere_here = if is_start {
+                    start_sphere.is_some()
+                } else {
+                    end_sphere.is_some()
+                };
+                if !artificial || sphere_here {
                     continue;
                 }
                 let cap = if is_start { &start_cap } else { &end_cap };
@@ -3122,6 +3447,71 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
                 return Err(FilletError::DegenerateEdge);
             }
             let is_start = at_start[index];
+            // At a spherical corner: the prior cylinder is clipped at
+            // the sphere-centre plane perpendicular to its axis, with
+            // the closing chord replaced by the sampled sphere/cylinder
+            // arc; an adjacent-coplanar strip piece is dropped (the
+            // sphere patch replaces it).
+            let sphere_here = if is_start { &start_sphere } else { &end_sphere };
+            if let Some(sphere) = sphere_here {
+                if index == sphere.prior_face {
+                    let outline = loop_outline(brep, face.loops[0], tol)?;
+                    let clipped = dedupe_ring(
+                        &clip_keep(&outline, sphere.centre, sphere.prior_keep_dir),
+                        tol,
+                    );
+                    let nearest_index = |target: Vec3| {
+                        clipped
+                            .iter()
+                            .enumerate()
+                            .min_by(|(_, a), (_, b)| {
+                                a.distance(target).total_cmp(&b.distance(target))
+                            })
+                            .map(|(position, _)| position)
+                    };
+                    let arc_start = sphere
+                        .prior_arc
+                        .first()
+                        .copied()
+                        .ok_or(FilletError::DegenerateEdge)?;
+                    let arc_end = sphere
+                        .prior_arc
+                        .last()
+                        .copied()
+                        .ok_or(FilletError::DegenerateEdge)?;
+                    let i_start = nearest_index(arc_start).ok_or(FilletError::DegenerateEdge)?;
+                    let i_end = nearest_index(arc_end).ok_or(FilletError::DegenerateEdge)?;
+                    let count = clipped.len();
+                    let interior: Vec<Vec3> = sphere
+                        .prior_arc
+                        .iter()
+                        .skip(1)
+                        .take(sphere.prior_arc.len().saturating_sub(2))
+                        .copied()
+                        .collect();
+                    let (predecessor, ordered_interior): (usize, Vec<Vec3>) =
+                        if (i_start + 1) % count == i_end {
+                            (i_start, interior)
+                        } else {
+                            let mut reversed = interior;
+                            reversed.reverse();
+                            (i_end, reversed)
+                        };
+                    let mut verts: Vec<Vec3> =
+                        Vec::with_capacity(clipped.len() + ordered_interior.len());
+                    for (position, &point) in clipped.iter().enumerate() {
+                        verts.push(point);
+                        if position == predecessor {
+                            verts.extend(ordered_interior.iter().copied());
+                        }
+                    }
+                    push_piece(&mut pieces, make_piece(verts, Vec::new()));
+                    continue;
+                }
+                if adjacent_coplanar(&surface) {
+                    continue;
+                }
+            }
             let (cap, vertex_point) = if is_start {
                 (&start_cap, start)
             } else {
@@ -3168,8 +3558,17 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
                 push_piece(&mut pieces, make_piece(cut, holes));
             }
         } else {
-            let outline = loop_outline(brep, face.loops[0], tol)?;
-            push_piece(&mut pieces, make_piece(outline, holes));
+            // The flat cap from the second fillet at a spherical corner
+            // is replaced by the sphere patch below.
+            let dropped_sphere_cap = [&start_sphere, &end_sphere].iter().any(|sphere| {
+                sphere
+                    .as_ref()
+                    .is_some_and(|sphere| sphere.flat_cap_faces.contains(&index))
+            });
+            if !dropped_sphere_cap {
+                let outline = loop_outline(brep, face.loops[0], tol)?;
+                push_piece(&mut pieces, make_piece(outline, holes));
+            }
         }
     }
 
@@ -3183,7 +3582,14 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
         (start_artificial, &chain_start, start, true),
         (end_artificial, &chain_end, end, false),
     ] {
-        if !artificial {
+        // At a spherical corner the sphere patch (below) closes the
+        // prism instead of this flat cap piece.
+        let sphere_here = if is_start {
+            start_sphere.is_some()
+        } else {
+            end_sphere.is_some()
+        };
+        if !artificial || sphere_here {
             continue;
         }
         let outward = if is_start {
@@ -3250,7 +3656,35 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
         return Err(FilletError::DegenerateEdge);
     }
 
-    let result = stitch(pieces, tol, &[brep, &tool]).map_err(map_boolean)?;
+    // Spherical corner patches (see `SphereCorner`): sampled arc
+    // boundaries shared with the three cylinders, on an exact Sphere
+    // surface carried by a third stitch source (surface ids in order).
+    let mut sphere_corners: Vec<SphereCorner> = Vec::new();
+    if let Some(sphere) = start_sphere {
+        sphere_corners.push(sphere);
+    }
+    if let Some(sphere) = end_sphere {
+        sphere_corners.push(sphere);
+    }
+    let mut sphere_builder = BrepBuilder::new();
+    for corner in &sphere_corners {
+        sphere_builder.add_surface(SurfaceGeom::Sphere(corner.surface));
+    }
+    let sphere_brep = sphere_builder
+        .finish()
+        .map_err(|_| FilletError::DegenerateEdge)?;
+    for (sphere_index, corner) in sphere_corners.iter().enumerate() {
+        let mut verts = corner.ring.clone();
+        if newell_normal(&verts).dot(corner.outward) < 0.0 {
+            verts.reverse();
+        }
+        let mut polygon = Polygon::new(verts, corner.outward).ok_or(FilletError::DegenerateEdge)?;
+        polygon.surface = Some((2, SurfaceId(sphere_index as u32)));
+        polygon.same_sense = Some(true);
+        pieces.push(polygon);
+    }
+
+    let result = stitch(pieces, tol, &[brep, &tool, &sphere_brep]).map_err(map_boolean)?;
     validate(&result).map_err(FilletError::InvalidResult)?;
     Ok(result)
 }
@@ -4074,15 +4508,21 @@ pub fn fillet_edges(
 /// see its docs for id capture, relocation and error rules.
 ///
 /// Corner semantics, honestly: this is strictly sequential
-/// application of [`fillet_edge`] — there is no shared corner patch
-/// beyond what consecutive endpoint caps produce. When two filleted
-/// edges share a corner, the second fillet runs on the edge trimmed
-/// back along its line by the first, and where the first fillet's
-/// cylindrical face meets the trimmed vertex the second fillet's cap
-/// is the plane through that vertex perpendicular to the edge: the
-/// result keeps a flat cap face in that plane and the adjacent faces
-/// retain their strips beyond it, rather than intersecting the two
-/// fillet cylinders along a corner curve. A planar piece in an
+/// application of [`fillet_edge`]. When two filleted edges share a
+/// corner, the second fillet runs on the edge trimmed back along its
+/// line by the first, and where the first fillet's cylindrical face
+/// meets the trimmed vertex the second fillet's cap is the plane
+/// through that vertex perpendicular to the edge: the result keeps a
+/// flat cap face in that plane and the adjacent faces retain their
+/// strips beyond it, rather than intersecting the two fillet cylinders
+/// along a corner curve. The one shared corner patch is the canonical
+/// trihedral corner: when a third fillet at the same corner completes
+/// three mutually perpendicular edges at one equal radius (the box
+/// corner), that step replaces the two flat caps and beyond-cap strips
+/// with a spherical patch of that radius centred at distance `r` from
+/// all three corner planes, bounded by the arcs where the sphere meets
+/// the three fillet cylinders; a two-edge corner (or unequal/non-right
+/// radii or angles) keeps the flat cap. A planar piece in an
 /// adjacent face's plane at the trimmed vertex (a beyond-cap strip
 /// of that face from the previous fillet) is kept clipped beyond
 /// the cap plane the same way, rather than determining the cap.
@@ -5392,22 +5832,22 @@ mod tests {
     #[test]
     fn fillet_edges_all_twelve_box_edges() {
         // All twelve edges of a 4x4x4 box at r=0.4 through
-        // `fillet_edges`, in input-id order. There is no spherical
-        // corner patch in this sequential model: shared corners are
-        // the flat artificial caps documented on
-        // `fillet_edges_variable`, so the exact analytic volume (box
-        // minus twelve edge prisms plus corner overlaps, with the
-        // cylinder-cylinder corner curves a true twelve-edge fillet
-        // would need) is not asserted. Instead: every step validates,
-        // the sequential single-edge reference trajectory strictly
-        // decreases, the multi-edge result equals that reference
-        // (consistency check, labelled as such -- same operations,
-        // both orders of relocation), and the final volume lies
-        // strictly between the disjoint-prism lower bound
-        // `64 - 12 * single_loss` (twelve full-length prisms would
-        // double-count the corner overlaps the sequential caps
-        // retain, so the true total removes less) and the
-        // single-edge volume `64 - single_loss`.
+        // `fillet_edges`, in input-id order. Each corner completes as
+        // a spherical patch (see `SphereCorner`), so the result is the
+        // Minkowski rounded box: inner cube of side `4 - 2r` plus a
+        // radius-`r` ball, with exact volume
+        // `a^3 + 6 a^2 r + 3 pi a r^2 + (4/3) pi r^3` for `a = 4 - 2r`
+        // (central cube, six face slabs, twelve quarter-cylinder edge
+        // regions of length `a`, eight octant-sphere corners). Before
+        // spherical corners the flat-cap sequential result here was
+        // 62.57155655702518 (recorded baseline); the spherical patches
+        // remove the extra cylinder material at each corner, landing
+        // strictly below it on the analytic value. Also asserted (as
+        // before): every reference step validates and strictly
+        // decreases, the multi-edge result equals the sequential
+        // single-edge reference, and the volume lies strictly between
+        // the disjoint-prism lower bound `64 - 12 * single_loss` and
+        // the single-edge volume `64 - single_loss`.
         let brep = box_brep(Vec3::splat(4.0)).expect("box");
         let radius = 0.4;
         let ids: Vec<EdgeId> = (0..brep.edges.len() as u32).map(EdgeId).collect();
@@ -5462,6 +5902,89 @@ mod tests {
             result.faces.len() >= 18, // numeric-const: face-count sanity bound (6 box faces + 12 fillets expected)
             "twelve fillets must leave at least 18 faces, got {}",
             result.faces.len()
+        );
+        let sphere_faces = result
+            .faces
+            .iter()
+            .filter(|face| {
+                matches!(
+                    result.surfaces[face.surface.index()],
+                    SurfaceGeom::Sphere(_)
+                )
+            })
+            .count();
+        assert!(
+            sphere_faces >= 8, // numeric-const: one spherical patch per box corner
+            "all-twelve fillet must produce >= 8 Sphere faces, got {sphere_faces}"
+        );
+        let inner = 4.0 - 2.0 * radius;
+        let analytic = inner.powi(3)
+            + 6.0 * inner * inner * radius
+            + 3.0 * std::f64::consts::PI * inner * radius * radius
+            + 4.0 / 3.0 * std::f64::consts::PI * radius.powi(3);
+        assert!(
+            (actual - analytic).abs() / analytic < 1e-4, // numeric-const: analytic rounded-box volume bound (relative)
+            "spherical-corner volume {actual} vs analytic {analytic}"
+        );
+        let flat_cap_baseline = 62.571_556_557_025_18; // numeric-const: recorded pre-sphere flat-cap volume for this box/radius
+        assert!(
+            actual < flat_cap_baseline,
+            "spherical corners must remove more than the flat caps: {actual} !< {flat_cap_baseline}"
+        );
+    }
+
+    #[test]
+    fn fillet_edges_three_edge_box_corner_is_spherical() {
+        // The three edges at corner (-2, -2, -2) of a 4x4x4 box at
+        // r=0.4: the third fillet closes the corner with one sphere
+        // patch centred at distance r from all three faces. The
+        // flat-cap sequence for the same three edges (recorded before
+        // spherical corners) had volume 63.61542239138144 and no
+        // Sphere surface; a two-edge corner keeps its flat cap (no
+        // sphere is asserted there -- see the n=2 prefix implicitly by
+        // the count staying at one only after the third edge).
+        let brep = box_brep(Vec3::splat(4.0)).expect("box");
+        let corner = Vec3::new(-2.0, -2.0, -2.0);
+        let edges: Vec<EdgeId> = [
+            Vec3::new(2.0, -2.0, -2.0),
+            Vec3::new(-2.0, 2.0, -2.0),
+            Vec3::new(-2.0, -2.0, 2.0),
+        ]
+        .iter()
+        .map(|&far| find_edge_between(&brep, corner, far))
+        .collect();
+        let radius = 0.4;
+        let two = fillet_edges(&brep, &edges[..2], radius, Tol::STANDARD).expect("two-edge corner");
+        validate(&two).expect("two-edge result must validate");
+        let two_spheres = two
+            .surfaces
+            .iter()
+            .filter(|surface| matches!(surface, SurfaceGeom::Sphere(_)))
+            .count();
+        assert_eq!(two_spheres, 0, "two-edge corner keeps the flat cap");
+
+        let result = fillet_edges(&brep, &edges, radius, Tol::STANDARD).expect("three-edge corner");
+        validate(&result).expect("result must validate");
+        let spheres: Vec<_> = result
+            .surfaces
+            .iter()
+            .filter_map(|surface| match surface {
+                SurfaceGeom::Sphere(sphere) => Some(*sphere),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(spheres.len(), 1, "exactly one spherical corner patch");
+        assert!(
+            spheres[0].center.distance(Vec3::new(-1.6, -1.6, -1.6)) < 1e-6, // numeric-const: sphere centre agreement (model tolerance)
+            "sphere centre {:?} must be at distance r from all three faces",
+            spheres[0].center
+        );
+        assert!((spheres[0].radius - radius).abs() < 1e-6); // numeric-const: sphere radius agreement (model tolerance)
+        let flat_cap_baseline = 63.615_422_391_381_44; // numeric-const: recorded pre-sphere flat-cap volume for these three edges
+        assert!(
+            volume(&result) < flat_cap_baseline,
+            "spherical corner must remove more than the flat caps: {} !< {flat_cap_baseline}",
+            volume(&result)
         );
     }
 
