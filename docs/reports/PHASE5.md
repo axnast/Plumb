@@ -211,6 +211,36 @@ re-run on the current HEAD has been done yet.
   sub-chains, iterative T-junctions: fixes most rotated cylinder/sphere
   cases and C1/001175; the remaining long seam-line junctions are listed
   under Not done yet above.
+- **Seam join threshold (`252df4f`).** `local_step_uv` measured raw uv
+  distance, so a seam-copy segment spanning a whole period inflated the
+  join threshold by orders of magnitude and glued unrelated seam pieces
+  (C1/000263 root cause; stitch went from 539 overused / 962 sense-clash
+  edges to zero).
+- **Junction polish + complement mass (`13b6cb0`, `16fd5cb`).** Endpoint
+  unification polishes canonical junction points onto all incident
+  surfaces (loop-sample canonicals move only a hair), removing the
+  sliver-inset volume deficits (C1/000467: −3.7e-5 → −1.6e-9); mass
+  integration evaluates sphere/torus complement regions when a loop
+  winds the excluded patch, and seam-slit loops are split at repeated
+  vertices. The same investigation corrected the first-moment factor
+  from ½ to ¼.
+
+### Gate-failure subset re-run (129 cases, current HEAD binary)
+
+All 129 cases that failed the full run above were re-run
+(`eval/corpus/gatefails.jsonl` → `gatefails-rerun.jsonl`): **110 pass**
+(volume within 1e-6 of the recorded OCC reference), **11 volume
+mismatches** (C1/000226 1.6e-4, 001270 5.0e-3, 001162 2.2e-5, 000686
+2.0e-5, 001307 6.6e-6, 001691 5.3e-6, 000299 1.6e-6, 000274 3.0e-6,
+000622 1.9e-6, 001091 1.3e-6, 001379 2.0e-6) and **8 errors**
+(C1/000253 sense clash on disjoint cone–cone, 000314 degenerate edge,
+000790 unsupported region, 001870 degenerate edge, 001090/000178/000778
+invalid stitch, 001546 empty result vs oracle 20.35). If no case outside
+the subset regressed, this projects to ≈1981/2000 (99.05%) — above the
+99% criterion but with no margin, so the remaining classes (rotated
+torus periodic chains, long seam-line junctions, interior seam-crossing
+snapping) are being closed before the decisive full re-run. Torus work
+in progress at the time of writing has C1/000314 passing in its worktree.
 
 ### Verdict
 
