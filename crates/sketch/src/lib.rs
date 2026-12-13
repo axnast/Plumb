@@ -145,8 +145,8 @@ pub enum TrimExtendError {
         /// The offending entity index.
         entity: usize,
     },
-    /// The referenced entity is not a line (arcs are not trimmed or
-    /// extended by these helpers).
+    /// The referenced entity is not of the kind the helper needs
+    /// (line helpers need a line; arc helpers need an arc).
     InvalidEntityKind {
         /// The offending entity index.
         entity: usize,
@@ -279,6 +279,120 @@ pub fn extend_line_to(
         return Err(TrimExtendError::Degenerate { entity: line_idx });
     }
     *end = projected;
+    Ok(())
+}
+
+/// Set the start angle of the arc at `arc_idx` to `angle` (the
+/// geometric core of an arc trim edit; the end is untouched).
+///
+/// Angles are used exactly as given (radians, directed sweep
+/// `end_angle - start_angle` as stored): the resulting sweep must be
+/// non-zero. No other entity is adjusted, so endpoints coincident
+/// with this arc's start are not carried along.
+///
+/// # Errors
+/// [`TrimExtendError::DanglingEntity`] if `arc_idx` is out of range,
+/// [`TrimExtendError::InvalidEntityKind`] if it is not an arc,
+/// [`TrimExtendError::NonFinite`] if `angle` or the arc centre is not
+/// finite, and [`TrimExtendError::Degenerate`] if the resulting sweep
+/// is zero. The sketch is unchanged on error.
+pub fn trim_arc_start_to(
+    sketch: &mut Sketch,
+    arc_idx: usize,
+    angle: f64,
+) -> Result<(), TrimExtendError> {
+    let entity = sketch
+        .entities
+        .get_mut(arc_idx)
+        .ok_or(TrimExtendError::DanglingEntity { entity: arc_idx })?;
+    let Entity::Arc {
+        center,
+        start_angle,
+        end_angle,
+        ..
+    } = entity
+    else {
+        return Err(TrimExtendError::InvalidEntityKind { entity: arc_idx });
+    };
+    if !angle.is_finite() || !center.is_finite() || !end_angle.is_finite() {
+        return Err(TrimExtendError::NonFinite { entity: arc_idx });
+    }
+    if *end_angle - angle == 0.0 {
+        return Err(TrimExtendError::Degenerate { entity: arc_idx });
+    }
+    *start_angle = angle;
+    Ok(())
+}
+
+/// Set the end angle of the arc at `arc_idx` to `angle`; the start is
+/// untouched. See [`trim_arc_start_to`] for semantics and errors.
+pub fn trim_arc_end_to(
+    sketch: &mut Sketch,
+    arc_idx: usize,
+    angle: f64,
+) -> Result<(), TrimExtendError> {
+    let entity = sketch
+        .entities
+        .get_mut(arc_idx)
+        .ok_or(TrimExtendError::DanglingEntity { entity: arc_idx })?;
+    let Entity::Arc {
+        center,
+        start_angle,
+        end_angle,
+        ..
+    } = entity
+    else {
+        return Err(TrimExtendError::InvalidEntityKind { entity: arc_idx });
+    };
+    if !angle.is_finite() || !center.is_finite() || !start_angle.is_finite() {
+        return Err(TrimExtendError::NonFinite { entity: arc_idx });
+    }
+    if angle - *start_angle == 0.0 {
+        return Err(TrimExtendError::Degenerate { entity: arc_idx });
+    }
+    *end_angle = angle;
+    Ok(())
+}
+
+/// Extend/trim the arc at `arc_idx` so its end lies at the angle of
+/// `target` seen from the arc centre (`atan2` principal value, used
+/// exactly as given — the caller picks the representative closest to
+/// the intended sweep). The start is untouched.
+///
+/// # Errors
+/// As [`trim_arc_start_to`], plus
+/// [`TrimExtendError::Degenerate`] if `target` coincides with the
+/// centre (no angle) or the resulting sweep is zero.
+pub fn extend_arc_end_to(
+    sketch: &mut Sketch,
+    arc_idx: usize,
+    target: Vec2,
+) -> Result<(), TrimExtendError> {
+    let entity = sketch
+        .entities
+        .get_mut(arc_idx)
+        .ok_or(TrimExtendError::DanglingEntity { entity: arc_idx })?;
+    let Entity::Arc {
+        center,
+        start_angle,
+        end_angle,
+        ..
+    } = entity
+    else {
+        return Err(TrimExtendError::InvalidEntityKind { entity: arc_idx });
+    };
+    if !target.is_finite() || !center.is_finite() || !start_angle.is_finite() {
+        return Err(TrimExtendError::NonFinite { entity: arc_idx });
+    }
+    let rel = target - *center;
+    if rel.length_squared() == 0.0 {
+        return Err(TrimExtendError::Degenerate { entity: arc_idx });
+    }
+    let angle = rel.y.atan2(rel.x);
+    if angle - *start_angle == 0.0 {
+        return Err(TrimExtendError::Degenerate { entity: arc_idx });
+    }
+    *end_angle = angle;
     Ok(())
 }
 
@@ -422,5 +536,67 @@ mod tests {
         ] {
             assert!(!format!("{error}").is_empty());
         }
+    }
+
+    fn arc_entity(center: Vec2, radius: f64, start: f64, end: f64) -> Entity {
+        Entity::Arc {
+            center,
+            radius,
+            start_angle: start,
+            end_angle: end,
+        }
+    }
+
+    #[test]
+    fn trim_arc_angles_move_and_reject_degenerate() {
+        let mut sketch = Sketch::new();
+        sketch.push(arc_entity(Vec2::new(1.0, 1.0), 2.0, 0.0, 1.5));
+        sketch.push(line_entity(Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0)));
+        trim_arc_start_to(&mut sketch, 0, 0.25).expect("trim start");
+        trim_arc_end_to(&mut sketch, 0, 2.0).expect("trim end");
+        let Entity::Arc {
+            start_angle,
+            end_angle,
+            ..
+        } = sketch.entities[0]
+        else {
+            panic!("arc expected");
+        };
+        assert_eq!((start_angle, end_angle), (0.25, 2.0));
+        // Zero sweep, centre target, wrong kind, dangling, non-finite:
+        // all errors leave the sketch unchanged.
+        let before = sketch.entities.clone();
+        assert_eq!(
+            trim_arc_end_to(&mut sketch, 0, 0.25),
+            Err(TrimExtendError::Degenerate { entity: 0 })
+        );
+        assert_eq!(
+            extend_arc_end_to(&mut sketch, 0, Vec2::new(1.0, 1.0)),
+            Err(TrimExtendError::Degenerate { entity: 0 })
+        );
+        assert_eq!(
+            trim_arc_start_to(&mut sketch, 1, 0.0),
+            Err(TrimExtendError::InvalidEntityKind { entity: 1 })
+        );
+        assert_eq!(
+            trim_arc_end_to(&mut sketch, 9, 0.0),
+            Err(TrimExtendError::DanglingEntity { entity: 9 })
+        );
+        assert_eq!(
+            extend_arc_end_to(&mut sketch, 0, Vec2::new(f64::NAN, 0.0)),
+            Err(TrimExtendError::NonFinite { entity: 0 })
+        );
+        assert_eq!(sketch.entities, before);
+    }
+
+    #[test]
+    fn extend_arc_end_to_point_angle() {
+        let mut sketch = Sketch::new();
+        sketch.push(arc_entity(Vec2::ZERO, 3.0, 0.0, 0.5));
+        extend_arc_end_to(&mut sketch, 0, Vec2::new(0.0, 3.0)).expect("extend to +y");
+        let Entity::Arc { end_angle, .. } = sketch.entities[0] else {
+            panic!("arc expected");
+        };
+        assert!((end_angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12); // numeric-const: principal atan2 axis angle
     }
 }
