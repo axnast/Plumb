@@ -534,13 +534,14 @@ fn revolve_hole_tool(outer: &Wire, hole: &Wire, tol: Tol) -> Result<Brep, Sketch
 ///
 /// Limits, beyond those of [`revolve_wire`] and the boolean kernel:
 ///
-/// * Hole classification is [`extract_wires`]'s: wires that touch or
-///   cross their outer (rather than nest strictly inside it) have no
-///   well-defined containment depth, so a *touching* bore hole (a hole
-///   profile sharing an edge with the outer profile, the usual tube
-///   profile) is classified by sample-point position, not intent, and
-///   may not arrive here as a hole at all. Model such tubes as a single
-///   simple (C-shaped) polygon profile instead.
+/// * Hole classification is [`extract_wires`]'s. A *touching* bore
+///   profile (a bore rectangle sharing a full edge segment with the
+///   outer profile, drawn once per rectangle) merges into a single
+///   outer wire — the C-shaped tube profile — and revolves directly,
+///   with no hole tool. A shared edge drawn only once, a point-only
+///   touch, or crossing wires still surface as
+///   `SketchFeatureError::Wire` (`BranchingWire`); strictly interior
+///   holes are unaffected.
 /// * The axial extension of a polygon hole moves only its extreme
 ///   vertices; for non-convex holes that can self-intersect, which is
 ///   reported as a [`SketchFeatureError::Revolve`] error rather than
@@ -1013,6 +1014,50 @@ mod tests {
         let plain = revolve_sketch(&sketch, Tol::STANDARD).expect("plain revolve");
         let holed = revolve_sketch_holes(&sketch, Tol::STANDARD).expect("holes revolve");
         assert_eq!(mass(&plain).volume, mass(&holed).volume);
+    }
+
+    #[test]
+    fn touching_bore_profile_revolves_as_merged_c_profile() {
+        // Outer rectangle (2,0)-(12,20) with a bore rectangle
+        // (5,0)-(9,11) sharing the bottom edge segment x in [5,9]
+        // (drawn once per rectangle): extract_wires merges them into
+        // the single C-shaped tube profile.
+        let mut sketch = Sketch::new();
+        push_rect(&mut sketch, 2.0, 0.0, 12.0, 20.0);
+        push_rect(&mut sketch, 5.0, 0.0, 9.0, 11.0);
+        let brep = revolve_sketch_holes(&sketch, Tol::STANDARD).expect("touching bore revolve");
+        let merged = [
+            (2.0, 0.0),
+            (5.0, 0.0),
+            (5.0, 11.0),
+            (9.0, 11.0),
+            (9.0, 0.0),
+            (12.0, 0.0),
+            (12.0, 20.0),
+            (2.0, 20.0),
+        ];
+        assert_volume_rel(&brep, polygon_pappus_volume(&merged));
+        // And it equals revolving the equivalent single C-polygon.
+        let mut c_sketch = Sketch::new();
+        for w in merged.windows(2) {
+            c_sketch.push(line(w[0].0, w[0].1, w[1].0, w[1].1));
+        }
+        c_sketch.push(line(2.0, 20.0, 2.0, 0.0));
+        let direct = revolve_sketch(&c_sketch, Tol::STANDARD).expect("C-profile revolve");
+        assert_eq!(mass(&brep).volume, mass(&direct).volume);
+    }
+
+    #[test]
+    fn touching_bore_profile_extrudes_as_merged_c_profile() {
+        let mut sketch = Sketch::new();
+        push_rect(&mut sketch, 2.0, 0.0, 12.0, 20.0);
+        push_rect(&mut sketch, 5.0, 0.0, 9.0, 11.0);
+        let depth = 3.0;
+        let brep =
+            extrude_sketch_holes(&sketch, depth, Tol::STANDARD).expect("touching bore extrude");
+        // Merged profile area: outer 10x20 minus bore 4x11.
+        let expected = (10.0 * 20.0 - 4.0 * 11.0) * depth;
+        assert_volume_rel(&brep, expected);
     }
 
     #[test]
