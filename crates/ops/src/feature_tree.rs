@@ -2,16 +2,18 @@
 //! sketch snapshot, in order, producing a single solid.
 //!
 //! The first feature must create the solid ([`Feature::ExtrudeSketch`],
-//! [`Feature::ExtrudeSketchHoles`] or [`Feature::RevolveSketch`]); every
-//! later feature must refine that solid in place ([`Feature::Fillet`] /
-//! [`Feature::Chamfer`]). There is no boolean/union feature in this slice,
-//! so a second solid-producing feature cannot be appended to fuse with
-//! (or replace) the first: it is rejected rather than silently discarding
-//! the current solid. [`Feature::ExtrudeSketch`] /
-//! [`Feature::RevolveSketch`] remain limited to the single closed wire
-//! [`crate::sketch_features`] supports; [`Feature::ExtrudeSketchHoles`]
-//! goes through `extrude_sketch_holes`, so a base sketch may carry holes
-//! (and disjoint outers) classified by `plumb_sketch::extract_wires`.
+//! [`Feature::ExtrudeSketchHoles`], [`Feature::RevolveSketch`] or
+//! [`Feature::RevolveSketchHoles`]); every later feature must refine
+//! that solid in place ([`Feature::Fillet`] / [`Feature::Chamfer`]).
+//! There is no boolean/union feature in this slice, so a second
+//! solid-producing feature cannot be appended to fuse with (or replace)
+//! the first: it is rejected rather than silently discarding the current
+//! solid. [`Feature::ExtrudeSketch`] / [`Feature::RevolveSketch`] remain
+//! limited to the single closed wire [`crate::sketch_features`]
+//! supports; [`Feature::ExtrudeSketchHoles`] /
+//! [`Feature::RevolveSketchHoles`] go through `extrude_sketch_holes` /
+//! `revolve_sketch_holes`, so a base sketch may carry holes (and
+//! disjoint outers) classified by `plumb_sketch::extract_wires`.
 //!
 //! # EdgeId stability (the caller's problem)
 //!
@@ -53,17 +55,23 @@
 //! * The stored [`Sketch`] is rebuilt as-is; [`rebuild`] does not solve
 //!   constraints. Callers solve first (if they use constraints) and store
 //!   the solved snapshot here.
-//! * Fillets and chamfers are planar-faced only: both faces adjacent to
-//!   the edge must be planar (and, for chamfer, the solid convex). A
-//!   circular rim of an extruded circle sketch -- a plane cap meeting a
-//!   cylindrical face -- is therefore *not* filletable or chamferable in
-//!   this slice (the underlying ops reject it with `NonPlanarFace`); the
-//!   flange and gear-with-bore tests cover extrusion, exact volume and
-//!   determinism only, with no fillet/chamfer on the cylindrical rim.
+//! * Straight-edge fillets/chamfers require both faces adjacent to the
+//!   edge to be planar (and, for chamfer, the solid convex). In
+//!   addition, both underlying ops support a full circular rim edge
+//!   between one planar cap and one coaxial cylindrical/conical face
+//!   whose axis is perpendicular to the cap (see `fillet.rs` /
+//!   `chamfer.rs`): the `rim_fillet_feature_...` test below verifies
+//!   this through the tree by filleting the top rim of an extruded
+//!   circle sketch. Rim shapes outside that configuration keep the
+//!   underlying errors (`NonPlanarFace` / `NonConvex`).
 //! * [`Feature::Chamfer`] carries a single `distance`, applied to both
-//!   faces adjacent to the edge (equal-leg chamfer).
-//! * Revolving a lone circle wire is unsupported, as in
-//!   [`crate::revolve_sketch`].
+//!   faces adjacent to the edge (equal-leg chamfer; on a supported rim,
+//!   the same leg along the cap and along the lateral face).
+//! * Revolving a lone circle wire is unsupported by
+//!   [`Feature::RevolveSketch`] (as in [`crate::revolve_sketch`]), but
+//!   [`Feature::RevolveSketchHoles`] supports circle wires: each circle
+//!   becomes the analytic torus obtained by revolving its disk about
+//!   the sketch Y axis (see [`crate::sketch_features::revolve_sketch_holes`]).
 
 use std::fmt;
 
@@ -74,15 +82,16 @@ use plumb_topo::{Brep, EdgeId, ValidateError, validate};
 use crate::chamfer::{ChamferError, chamfer_edge};
 use crate::fillet::{FilletError, fillet_edge};
 use crate::sketch_features::{
-    SketchFeatureError, extrude_sketch, extrude_sketch_holes, revolve_sketch,
+    SketchFeatureError, extrude_sketch, extrude_sketch_holes, revolve_sketch, revolve_sketch_holes,
 };
 
 /// One step of a feature tree.
 ///
 /// The first feature in a tree must be a solid-producing one
 /// ([`Feature::ExtrudeSketch`] / [`Feature::ExtrudeSketchHoles`] /
-/// [`Feature::RevolveSketch`]); later features refine the current solid
-/// by edge id (see the module docs on [`EdgeId`] stability).
+/// [`Feature::RevolveSketch`] / [`Feature::RevolveSketchHoles`]); later
+/// features refine the current solid by edge id (see the module docs on
+/// [`EdgeId`] stability).
 #[derive(Clone, Debug)]
 pub enum Feature {
     /// Extrude the sketch's single closed wire along +Z by `depth`.
@@ -107,6 +116,17 @@ pub enum Feature {
     /// Revolve the sketch's single closed (polygon) wire a full turn
     /// about the sketch Y axis.
     RevolveSketch {
+        /// The (typically solved) sketch snapshot to revolve.
+        sketch: Sketch,
+    },
+    /// Revolve the sketch's wires (outers with holes, and any disjoint
+    /// outers) a full turn about the sketch Y axis, via
+    /// [`crate::sketch_features::revolve_sketch_holes`]: each hole is
+    /// subtracted with its own revolved tool and the per-outer solids
+    /// are unioned; circle wires become analytic tori. Solid-producing
+    /// like [`Feature::RevolveSketch`], so it is only valid as the base
+    /// (first) feature.
+    RevolveSketchHoles {
         /// The (typically solved) sketch snapshot to revolve.
         sketch: Sketch,
     },
@@ -240,8 +260,9 @@ impl From<ChamferError> for FeatureTreeError {
 /// Rebuild `features` from scratch and return the resulting solid.
 ///
 /// Features are applied sequentially: the first must be
-/// [`Feature::ExtrudeSketch`], [`Feature::ExtrudeSketchHoles`] or
-/// [`Feature::RevolveSketch`], and each subsequent feature must be a
+/// [`Feature::ExtrudeSketch`], [`Feature::ExtrudeSketchHoles`],
+/// [`Feature::RevolveSketch`] or [`Feature::RevolveSketchHoles`], and
+/// each subsequent feature must be a
 /// [`Feature::Fillet`] / [`Feature::Chamfer`] naming an edge of the solid
 /// built so far (see the module docs for how those edge ids stay
 /// meaningful). The result is validated before being returned.
@@ -265,6 +286,7 @@ pub fn rebuild(features: &[Feature], tol: Tol) -> Result<Brep, FeatureTreeError>
         Feature::ExtrudeSketch { sketch, depth } => extrude_sketch(sketch, *depth, tol)?,
         Feature::ExtrudeSketchHoles { sketch, depth } => extrude_sketch_holes(sketch, *depth, tol)?,
         Feature::RevolveSketch { sketch } => revolve_sketch(sketch, tol)?,
+        Feature::RevolveSketchHoles { sketch } => revolve_sketch_holes(sketch, tol)?,
         Feature::Fillet { .. } | Feature::Chamfer { .. } => {
             return Err(FeatureTreeError::MissingBaseFeature { index: 0 });
         }
@@ -274,7 +296,8 @@ pub fn rebuild(features: &[Feature], tol: Tol) -> Result<Brep, FeatureTreeError>
         match feature {
             Feature::ExtrudeSketch { .. }
             | Feature::ExtrudeSketchHoles { .. }
-            | Feature::RevolveSketch { .. } => {
+            | Feature::RevolveSketch { .. }
+            | Feature::RevolveSketchHoles { .. } => {
                 return Err(FeatureTreeError::UnexpectedSolidFeature { index });
             }
             Feature::Fillet { edge, radius } => {
@@ -292,11 +315,11 @@ pub fn rebuild(features: &[Feature], tol: Tol) -> Result<Brep, FeatureTreeError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plumb_math::Vec2;
+    use plumb_math::{Vec2, Vec3};
     use plumb_sketch::{
         Constraint, Entity, PointRef, Wire, WireError, extract_wire, extract_wires, solve,
     };
-    use plumb_topo::{CurveId, mass_properties};
+    use plumb_topo::{CurveGeom, CurveId, mass_properties};
     use std::f64::consts::PI;
 
     const ANALYTIC_REL_TOL: f64 = 1e-12; // numeric-const: analytic quadrature bound
@@ -340,6 +363,36 @@ mod tests {
             }
         }
         panic!("long edge at y={y}, z={z} not found");
+    }
+
+    /// Full-circle rim edge whose curve circle has the given centre and
+    /// radius -- the geometric search a caller uses to capture the top
+    /// rim of an extruded circle sketch from a rebuilt prefix solid.
+    fn find_rim_edge(brep: &Brep, centre: Vec3, radius: f64) -> EdgeId {
+        for (index, edge) in brep.edges.iter().enumerate() {
+            if let CurveGeom::Circle(circle) = brep.curves[edge.curve.index()]
+                && circle.center.distance(centre) < SEARCH_TOL
+                && (circle.radius - radius).abs() < SEARCH_TOL
+            {
+                return EdgeId(index as u32);
+            }
+        }
+        panic!("rim edge centre {centre:?} radius {radius} not found");
+    }
+
+    /// Donut sketch: outer circle r=4 with a coaxial r=2 hole, both at
+    /// `cx=10` on the sketch x axis.
+    fn donut_sketch() -> Sketch {
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Circle {
+            center: Vec2::new(10.0, 0.0),
+            radius: 4.0,
+        });
+        sketch.push(Entity::Circle {
+            center: Vec2::new(10.0, 0.0),
+            radius: 2.0,
+        });
+        sketch
     }
 
     /// Fully constrained 40 x 25 rectangle constraints (anchored at the
@@ -485,11 +538,10 @@ mod tests {
 
     #[test]
     fn flange_circle_extrude_has_exact_volume_and_deterministic_rebuild() {
-        // Flange slice: circle sketch extruded to a cylinder. A chamfer
-        // or fillet on the top rim is *not* attempted: the rim meets the
-        // non-planar cylindrical face, and both edge ops in this slice
-        // are planar-only (they reject it with NonPlanarFace). See the
-        // module docs.
+        // Flange slice: circle sketch extruded to a cylinder. (A rim
+        // fillet on this same geometry is exercised separately in
+        // `rim_fillet_feature_...` below; both underlying edge ops
+        // support the coaxial cylinder/plane rim -- see module docs.)
         let mut sketch = Sketch::new();
         sketch.push(Entity::Circle {
             center: Vec2::new(3.0, -2.0),
@@ -506,6 +558,45 @@ mod tests {
         assert!(
             (actual - expected).abs() / expected < ANALYTIC_REL_TOL,
             "volume {actual} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn rim_fillet_feature_on_extruded_circle_sketch_removes_material() {
+        // Verifies the module-docs claim about rim support through the
+        // tree: the top rim of an extruded circle sketch (planar cap
+        // meeting the coaxial cylindrical face) is filletable via
+        // `Feature::Fillet`. The rim edge id is captured geometrically
+        // from a rebuild of the prefix tree, exactly as a caller must.
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Circle {
+            center: Vec2::new(3.0, -2.0),
+            radius: 5.0,
+        });
+        let depth = 4.0;
+        let base = || Feature::ExtrudeSketch {
+            sketch: sketch.clone(),
+            depth,
+        };
+        let base_solid = rebuild(&[base()], Tol::STANDARD).expect("base cylinder rebuilds");
+        let base_volume = volume(&base_solid);
+        let rim_edge = find_rim_edge(&base_solid, Vec3::new(3.0, -2.0, depth), 5.0);
+
+        let tree = vec![
+            base(),
+            Feature::Fillet {
+                edge: rim_edge,
+                radius: 1.0,
+            },
+        ];
+        let first = rebuild(&tree, Tol::STANDARD).expect("rim fillet rebuilds");
+        validate(&first).expect("rim-filleted solid validates");
+        let second = rebuild(&tree, Tol::STANDARD).expect("rim fillet rebuilds again");
+        assert_bit_identical(&first, &second);
+        assert!(
+            volume(&first) < base_volume,
+            "rim fillet must remove material: {} vs base {base_volume}",
+            volume(&first)
         );
     }
 
@@ -614,9 +705,10 @@ mod tests {
     fn gear_with_bore_extrude_sketch_holes_matches_analytic_volume() {
         // Reference gear: exact entities (no solver -- determinism is the
         // point), bore classified as a hole by `extract_wires`, extruded
-        // via the holes path. No fillet/chamfer on the bore rim: that
-        // cylindrical face is non-planar and the edge ops reject it (see
-        // module docs).
+        // via the holes path. No fillet/chamfer on the bore rim is
+        // attempted here (this test is about extrusion volume); rim
+        // edge features are covered by `rim_fillet_feature_...` below
+        // and in `fillet.rs` / `chamfer.rs`.
         let points = gear_points();
         let sketch = gear_sketch(&points);
         let set = extract_wires(&sketch, Tol::STANDARD.len).expect("gear wires extract");
@@ -810,6 +902,49 @@ mod tests {
     }
 
     #[test]
+    fn donut_revolve_sketch_holes_matches_analytic_volume_deterministically() {
+        // Donut: outer circle (10, 0) r=4 with coaxial r=2 hole, via
+        // `RevolveSketchHoles` -- torus(10, 4) minus torus(10, 2) as
+        // solids, volume 2*pi^2 * 10 * (16 - 4) = 240*pi^2.
+        let tree = vec![Feature::RevolveSketchHoles {
+            sketch: donut_sketch(),
+        }];
+        // Same tolerance the donut test in `sketch_features` uses: the
+        // loosest valid tolerance keeps the torus boolean fast (and
+        // validates); `Tol::STANDARD` is not needed here.
+        let tol = Tol::new(1e-5, plumb_math::TOL_ANG); // numeric-const: loosest valid tolerance keeps the torus boolean fast
+        let first = rebuild(&tree, tol).expect("donut rebuilds");
+        let second = rebuild(&tree, tol).expect("donut rebuilds again");
+        assert_bit_identical(&first, &second);
+        let expected = 240.0 * PI * PI;
+        let actual = volume(&first);
+        assert!(
+            (actual - expected).abs() / expected < 1e-6, // numeric-const: analytic volume bound for boolean-combined torus solids
+            "volume {actual} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn revolve_sketch_holes_as_non_first_feature_is_rejected() {
+        // `RevolveSketchHoles` is solid-producing and base-only, like
+        // `RevolveSketch`: appended after another base feature it is
+        // rejected rather than fused.
+        let tree = vec![
+            Feature::ExtrudeSketch {
+                sketch: rectangle_sketch(4.0, 3.0),
+                depth: 2.0,
+            },
+            Feature::RevolveSketchHoles {
+                sketch: donut_sketch(),
+            },
+        ];
+        assert_eq!(
+            rebuild(&tree, Tol::STANDARD),
+            Err(FeatureTreeError::UnexpectedSolidFeature { index: 1 })
+        );
+    }
+
+    #[test]
     fn malformed_trees_are_rejected() {
         assert_eq!(rebuild(&[], Tol::STANDARD), Err(FeatureTreeError::Empty));
 
@@ -883,10 +1018,19 @@ mod tests {
                 WireError::Empty
             )))
         );
-        // ... and through the holes path too.
+        // ... and through the holes paths too.
         let tree = vec![Feature::ExtrudeSketchHoles {
             sketch: Sketch::new(),
             depth: 1.0,
+        }];
+        assert_eq!(
+            rebuild(&tree, Tol::STANDARD),
+            Err(FeatureTreeError::Sketch(SketchFeatureError::Wire(
+                WireError::Empty
+            )))
+        );
+        let tree = vec![Feature::RevolveSketchHoles {
+            sketch: Sketch::new(),
         }];
         assert_eq!(
             rebuild(&tree, Tol::STANDARD),
