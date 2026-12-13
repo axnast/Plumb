@@ -141,9 +141,9 @@ fn integrate_h<S: Surface + ?Sized>(
             let cross = ru.cross(rv);
             let signed_dot = sign * p.dot(cross);
             let scaled_weight = weight * panel;
-            volume = volume + signed_dot * scaled_weight;
-            area = area + cross.length() * scaled_weight;
-            moment = moment + (p * signed_dot) * scaled_weight;
+            volume += signed_dot * scaled_weight;
+            area += cross.length() * scaled_weight;
+            moment += (p * signed_dot) * scaled_weight;
         }
     }
     (volume, area, moment)

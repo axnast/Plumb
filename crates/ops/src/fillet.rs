@@ -778,7 +778,7 @@ fn removal_tool(
     let volume = plumb_topo::mass_properties(&tool)
         .map(|mass| mass.volume)
         .unwrap_or(0.0);
-    if !(volume > 0.0) {
+    if volume.partial_cmp(&(0.0)) != Some(std::cmp::Ordering::Greater) {
         return Err(FilletError::DegenerateEdge);
     }
     Ok(tool)
@@ -1192,7 +1192,9 @@ fn fillet_rim_edge(
     // Scope checks: outside them the straight path's error (the
     // lateral face is not planar) is preserved.
     let rim_radius = circle.radius;
-    if !(rim_radius > tol.len) || edge_ref.v0 != edge_ref.v1 {
+    if (rim_radius.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater))
+        || edge_ref.v0 != edge_ref.v1
+    {
         return Err(scope_fail(lat_index));
     }
     let span = (edge_ref.t1 - edge_ref.t0).abs();
@@ -1348,7 +1350,9 @@ fn fillet_rim_edge(
     let lat_centre = circle.center + a_out * (lat_tangent_point - circle.center).dot(a_out);
     let cap_tangent_distance = (cap_tangent_point - rim_point).dot(inward_cap);
     let lat_tangent_distance = (lat_tangent_point - rim_point).dot(inward_lat);
-    if !(cap_tangent_distance > tol.len) || !(lat_tangent_distance > tol.len) {
+    if (cap_tangent_distance.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater))
+        || (lat_tangent_distance.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater))
+    {
         return Err(FilletError::DegenerateEdge);
     }
 
@@ -1422,7 +1426,9 @@ fn fillet_rim_edge(
         seam_sub.insert(this_edge, sub);
     }
     if let Some(extent) = cap_seam_extent {
-        if !(extent > cap_tangent_distance + tol.len) {
+        if extent.partial_cmp(&(cap_tangent_distance + tol.len))
+            != Some(std::cmp::Ordering::Greater)
+        {
             return Err(FilletError::RadiusTooLarge { radius });
         }
     } else {
@@ -1477,7 +1483,9 @@ fn fillet_rim_edge(
                 }
             }
         }
-        if !(cap_tangent_radius > lo + tol.len) || !(cap_tangent_radius < hi - tol.len) {
+        if (cap_tangent_radius.partial_cmp(&(lo + tol.len)) != Some(std::cmp::Ordering::Greater))
+            || (cap_tangent_radius.partial_cmp(&(hi - tol.len)) != Some(std::cmp::Ordering::Less))
+        {
             return Err(FilletError::RadiusTooLarge { radius });
         }
     }
@@ -1512,7 +1520,7 @@ fn fillet_rim_edge(
         .normalized()
         .ok_or(FilletError::DegenerateEdge)?;
     let sweep = sweep_dot.acos();
-    if !(sweep > tol.ang) {
+    if sweep.partial_cmp(&(tol.ang)) != Some(std::cmp::Ordering::Greater) {
         return Err(FilletError::DegenerateEdge);
     }
     let meridian_circle = Circle {
@@ -1680,7 +1688,7 @@ fn fillet_rim_edge(
                             return Err(FilletError::DegenerateEdge);
                         }
                     }
-                    if !(t1 - t0 > tol.len) {
+                    if (t1 - t0).partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater) {
                         return Err(FilletError::DegenerateEdge);
                     }
                     let curve_id = builder.add_curve(curve_geom);
@@ -1840,12 +1848,16 @@ pub fn fillet_arc_edge(
     // Scope checks: identical to the full-rim path except that the arc
     // endpoints are distinct and the span is partial.
     let rim_radius = circle.radius;
-    if !(rim_radius > tol.len) || edge_ref.v0 == edge_ref.v1 {
+    if (rim_radius.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater))
+        || edge_ref.v0 == edge_ref.v1
+    {
         return Err(scope_fail(lat_index));
     }
     let span = edge_ref.t1 - edge_ref.t0;
     let full_circle_tol = 1e-6; // numeric-const: full-circle span tolerance (rad)
-    if !(span > tol.ang) || span >= std::f64::consts::TAU - full_circle_tol {
+    if (span.partial_cmp(&(tol.ang)) != Some(std::cmp::Ordering::Greater))
+        || span >= std::f64::consts::TAU - full_circle_tol
+    {
         return Err(FilletError::DegenerateEdge);
     }
     let end_points = [
@@ -1989,14 +2001,16 @@ pub fn fillet_arc_edge(
     ];
     let lat_tangent_point0 = arc_centres[0] - lat_out * (s * radius);
     let lat_tangent_radius = (lat_tangent_point0 - circle.center).dot(e_r[0]);
-    if !(lat_tangent_radius > tol.len) {
+    if lat_tangent_radius.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater) {
         return Err(FilletError::RadiusTooLarge { radius });
     }
     let lat_centre = circle.center + a_out * (lat_tangent_point0 - circle.center).dot(a_out);
     let lat_pts = [lat_tangent_point0, lat_centre + e_r[1] * lat_tangent_radius];
     let cap_tangent_distance = (cap_pts[0] - end_points[0]).dot(inward_cap);
     let lat_tangent_distance = (lat_pts[0] - end_points[0]).dot(inward_lat);
-    if !(cap_tangent_distance > tol.len) || !(lat_tangent_distance > tol.len) {
+    if (cap_tangent_distance.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater))
+        || (lat_tangent_distance.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater))
+    {
         return Err(FilletError::DegenerateEdge);
     }
 
@@ -2132,7 +2146,8 @@ pub fn fillet_arc_edge(
             let to_tangent_len = to_tangent.length();
             let dir = to_tangent.normalized().ok_or(FilletError::DegenerateEdge)?;
             let extent = (other_point - end_points[end_idx]).dot(dir);
-            if !(extent > to_tangent_len + tol.len) {
+            if extent.partial_cmp(&(to_tangent_len + tol.len)) != Some(std::cmp::Ordering::Greater)
+            {
                 return Err(FilletError::RadiusTooLarge { radius });
             }
             sub_map.insert((this_edge.0, vertex.0), sub);
@@ -2158,7 +2173,7 @@ pub fn fillet_arc_edge(
             .normalized()
             .ok_or(FilletError::DegenerateEdge)?;
         let sweep = dot.acos();
-        if !(sweep > tol.ang) {
+        if sweep.partial_cmp(&(tol.ang)) != Some(std::cmp::Ordering::Greater) {
             return Err(FilletError::DegenerateEdge);
         }
         let circle_m = Circle {
@@ -2376,7 +2391,7 @@ pub fn fillet_arc_edge(
                             return Err(FilletError::DegenerateEdge);
                         }
                     }
-                    if !(t1 - t0 > tol.len) {
+                    if (t1 - t0).partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater) {
                         return Err(FilletError::DegenerateEdge);
                     }
                     let curve_id = builder.add_curve(curve_geom);
@@ -2582,7 +2597,7 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
         .normalized()
         .ok_or(FilletError::DegenerateEdge)?;
     let length = start.distance(end);
-    if !(length > tol.len) {
+    if length.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater) {
         return Err(FilletError::DegenerateEdge);
     }
 
@@ -2654,7 +2669,7 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     // distance |r / tan(phi/2)| from the edge along its face.
     let normal_sum = first_face.normal + second_face.normal;
     let sum_length_squared = normal_sum.length_squared();
-    if !(sum_length_squared > tol.ang) {
+    if sum_length_squared.partial_cmp(&(tol.ang)) != Some(std::cmp::Ordering::Greater) {
         return Err(FilletError::DegenerateEdge);
     }
     let centre_offset =
@@ -2866,7 +2881,7 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
         };
         let outline2d: Vec<Vec2> = face.outline.iter().map(|&p| project(p)).collect();
         let tangent_length = (*t_start - start).dot(face.inward);
-        if !(tangent_length > tol.len) {
+        if tangent_length.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater) {
             return Err(FilletError::DegenerateEdge);
         }
         for point in [t_start, t_end] {
@@ -3954,7 +3969,7 @@ pub fn fillet_edge_variable(
         .normalized()
         .ok_or(FilletError::DegenerateEdge)?;
     let length = start.distance(end);
-    if !(length > tol.len) {
+    if length.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater) {
         return Err(FilletError::DegenerateEdge);
     }
 
@@ -4010,7 +4025,7 @@ pub fn fillet_edge_variable(
     };
     let normal_sum = first_face.normal + second_face.normal;
     let sum_length_squared = normal_sum.length_squared();
-    if !(sum_length_squared > tol.ang) {
+    if sum_length_squared.partial_cmp(&(tol.ang)) != Some(std::cmp::Ordering::Greater) {
         return Err(FilletError::DegenerateEdge);
     }
     let centre_offset =
@@ -4128,7 +4143,7 @@ pub fn fillet_edge_variable(
         };
         let outline2d: Vec<Vec2> = face.outline.iter().map(|&p| project(p)).collect();
         let endpoint_tangent = (*chain.first().expect("nonempty") - start).dot(face.inward);
-        if !(endpoint_tangent > tol.len) {
+        if endpoint_tangent.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater) {
             return Err(FilletError::DegenerateEdge);
         }
         for (point_index, point) in chain.iter().enumerate() {
@@ -4175,9 +4190,8 @@ pub fn fillet_edge_variable(
     let mut seg_arc_start: Vec<Vec<Vec3>> = Vec::with_capacity(segments);
     let mut seg_arc_end: Vec<Vec<Vec3>> = Vec::with_capacity(segments);
     for index in 0..segments {
-        let count = arc_segment_count(sweep, seg_radius[index], tol)
-            .min(VARIABLE_ARC_SEGMENTS_MAX)
-            .max(1);
+        let count =
+            arc_segment_count(sweep, seg_radius[index], tol).clamp(1, VARIABLE_ARC_SEGMENTS_MAX);
         seg_arc_start.push(arc_points(
             seg_centre_start[index],
             seg_radius[index],
@@ -4428,7 +4442,7 @@ fn locate_fillet_target(brep: &Brep, target: &FilletTarget, tol: Tol) -> Option<
     // Trimmed match: a straight subsegment of the original edge, as a
     // previous fillet at a shared corner leaves behind.
     let length = a.distance(b);
-    if !(length > window) {
+    if length.partial_cmp(&(window)) != Some(std::cmp::Ordering::Greater) {
         return None;
     }
     let axis = (b - a).normalized()?;
@@ -4451,7 +4465,7 @@ fn locate_fillet_target(brep: &Brep, target: &FilletTarget, tol: Tol) -> Option<
             continue;
         }
         let span = (sq - sp).abs();
-        if !(span > tol.len) {
+        if span.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater) {
             continue;
         }
         // Longest remaining segment wins; perpendicular error breaks ties.
@@ -6212,10 +6226,9 @@ mod tests {
         let bottom_arc = builder.add_edge(bottom_curve, vb0, vb1, -half, half, tol.len);
         let top_arc = builder.add_edge(top_curve_soc, vt0, vt1, -half, half, tol.len);
         let line = |builder: &mut BrepBuilder, from: Vec3, to: Vec3| {
-            let curve = builder.add_curve(CurveGeom::Line(
+            builder.add_curve(CurveGeom::Line(
                 Line::new(from, to - from).expect("nondegenerate line"),
-            ));
-            curve
+            ))
         };
         let diam_bottom_curve = line(&mut builder, b0, b1);
         let diam_top_curve = line(&mut builder, t0, t1);

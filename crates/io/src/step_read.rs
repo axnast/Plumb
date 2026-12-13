@@ -372,11 +372,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, StepReadError> {
                 let start_line = line;
                 let mut name = String::new();
                 while let Some(&d) = chars.get(i) {
-                    if d.is_ascii_alphanumeric() || d == '_' {
-                        name.push(d);
-                        i += 1;
-                    } else if d == '-'
-                        && chars.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric())
+                    if d.is_ascii_alphanumeric()
+                        || d == '_'
+                        || (d == '-' && chars.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric()))
                     {
                         name.push(d);
                         i += 1;
@@ -869,12 +867,9 @@ fn de_boor_homogeneous(knots: &[f64], degree: usize, control: &[[f64; 4]], t_raw
     let mut span = n - 1;
     if t < hi {
         span = degree;
-        for k in degree..n {
-            if knots[k] <= t {
-                span = k;
-            } else {
-                break;
-            }
+        let upto = knots[degree..n].iter().take_while(|&&v| v <= t).count();
+        if upto > 0 {
+            span = degree + upto - 1;
         }
     }
     // d[offset] corresponds to control index (span - degree + offset).
@@ -5377,7 +5372,6 @@ mod tests {
 
     enum C3Expected {
         Imports,
-        MassMismatch,
         #[allow(dead_code)] // kept for future corpus additions
         Unsupported(&'static str),
     }
@@ -5521,19 +5515,6 @@ mod tests {
                 }
                 (C3Expected::Unsupported(want), other) => {
                     panic!("{file}: expected Unsupported containing {want:?}, got {other:?}")
-                }
-                (C3Expected::MassMismatch, Ok(brep)) => {
-                    // Documented limitation: imports and validates, but the
-                    // mass integrator misreads this loop shape (see the
-                    // table comment). Asserting validity keeps the gap
-                    // visible instead of silently skipping the file.
-                    validate(&brep).unwrap_or_else(|errors| {
-                        panic!("{file}: imported B-rep invalid: {errors:?}")
-                    });
-                    eprintln!("{file}: known mass-integration limitation (see docs/C3.md)");
-                }
-                (C3Expected::MassMismatch, Err(error)) => {
-                    panic!("{file}: expected import with mass mismatch, got {error}")
                 }
             }
         }

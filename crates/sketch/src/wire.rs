@@ -760,7 +760,7 @@ struct Segment {
 /// clamped to [`MIN_ARC_SEGMENTS`]..=[`MAX_ARC_SEGMENTS`].
 fn arc_segment_count(sweep_abs: f64, radius: f64, tol: f64) -> usize {
     let step = 2.0 * (1.0 - tol / radius).clamp(-1.0, 1.0).acos();
-    if !(step > 0.0) || !step.is_finite() {
+    if (step.partial_cmp(&(0.0)) != Some(std::cmp::Ordering::Greater)) || !step.is_finite() {
         // `tol` is below f64 resolution at this radius: use the cap.
         return MAX_ARC_SEGMENTS;
     }

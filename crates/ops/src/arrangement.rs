@@ -1822,8 +1822,8 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
         if closed {
             let mut shifts = [0.0_f64; 2];
             let mut demote = false;
-            for dim in 0..2 {
-                let period = match if dim == 0 { periods.0 } else { periods.1 } {
+            for (dim, period_opt) in [(0_usize, periods.0), (1_usize, periods.1)] {
+                let period = match period_opt {
                     Some(period) => period,
                     None => continue,
                 };
@@ -1938,11 +1938,8 @@ impl Region {
                 // delta is ~1e-16 with an arbitrary sign (the recut shifted
                 // it by whole periods), and must not lose to a neighbour a
                 // marching step away on the preferred side.
-                if value - lo <= RESOLVE_SNAP && d > UV_ROUNDOFF {
-                    wrong_side = true;
-                } else if hi - value <= RESOLVE_SNAP && d < -UV_ROUNDOFF {
-                    wrong_side = true;
-                }
+                wrong_side |= (value - lo <= RESOLVE_SNAP && d > UV_ROUNDOFF)
+                    || (hi - value <= RESOLVE_SNAP && d < -UV_ROUNDOFF);
             }
             if best_any.is_none_or(|(current, _)| distance < current) {
                 best_any = Some((distance, xyz));
@@ -1956,7 +1953,7 @@ impl Region {
         // farther correct-side candidate over an exact copy remaps a vertex
         // onto its neighbour, duplicating that neighbour in the ring
         // (A-B-A pattern) and leaving the edge overused at stitch.
-        return match (best_side, best_any) {
+        match (best_side, best_any) {
             (Some((side_dist, side_xyz)), Some((any_dist, any_xyz))) => {
                 if side_dist <= any_dist * 4.0 + UV_ROUNDOFF {
                     side_xyz
@@ -1967,7 +1964,7 @@ impl Region {
             (_, Some((_, any_xyz))) => any_xyz,
             (Some((_, side_xyz)), None) => side_xyz,
             (None, None) => self.surface.eval(point),
-        };
+        }
     }
 
     fn contains(&self, point: Vec2) -> bool {
@@ -3206,11 +3203,8 @@ fn regions_from_loops_and_chords(
         if !outer_inserts.is_empty() {
             let (new_outer, indices) = insert_points_into_loop(&region.uv, &outer_inserts);
             region.uv = new_outer;
-            let mut order = 0_usize;
-            for entry in located.iter().filter(|entry| entry.0 == -1) {
-                let _ = entry;
+            for (order, _) in located.iter().filter(|entry| entry.0 == -1).enumerate() {
                 outer_idx.push(indices[order]);
-                order += 1;
             }
         }
         // Hole endpoint insertions, batched per hole so segment indices

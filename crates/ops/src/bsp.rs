@@ -1015,7 +1015,7 @@ fn ring_uses(
             None => {
                 let p0 = points[key.0 as usize];
                 let p1 = points[key.1 as usize];
-                let line = Line::new(p0, p1 - p0).ok_or_else(|| BooleanError::DegenerateEdge)?;
+                let line = Line::new(p0, p1 - p0).ok_or(BooleanError::DegenerateEdge)?;
                 let curve = builder.add_curve(plumb_topo::CurveGeom::Line(line));
                 let v0 = *vertex_map
                     .entry(key.0)
@@ -1050,10 +1050,12 @@ fn junction_tol(tol: Tol) -> f64 {
 /// Each cell carries a stamp index into `stamps`; one generation value per
 /// edge replaces the per-edge cell-seen set, so a cell already visited for
 /// the current edge is skipped in O(1) instead of a tree insertion.
+type JunctionCell = (u32, Vec<u32>);
+
 struct JunctionGrid {
     cell: f64,
     /// Cell key -> (stamp index, point ids in the cell).
-    cells: Option<std::collections::HashMap<(i64, i64, i64), (u32, Vec<u32>)>>,
+    cells: Option<std::collections::HashMap<(i64, i64, i64), JunctionCell>>,
     stamps: Vec<u32>,
     generation: u32,
 }

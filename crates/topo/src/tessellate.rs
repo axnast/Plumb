@@ -2589,6 +2589,7 @@ mod arrangement_shape_tests {
         b.add_edge(curve, va, vb, 0.0, len, TOL_LEN)
     }
 
+    #[allow(clippy::too_many_arguments)] // test helper: flat parameter list reads better at call sites
     fn circle_edge(
         b: &mut BrepBuilder,
         center: Vec3,

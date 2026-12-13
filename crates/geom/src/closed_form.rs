@@ -212,7 +212,7 @@ pub fn line_torus(line: &Line, torus: &Torus) -> IntersectionSet {
     let Some((t_lo, t_hi)) = quadratic(s2, s1, c0) else {
         return IntersectionSet::Empty;
     };
-    if !(t_hi > t_lo) {
+    if t_hi.partial_cmp(&(t_lo)) != Some(std::cmp::Ordering::Greater) {
         return IntersectionSet::Empty;
     }
     const SAMPLES: usize = 512;

@@ -329,7 +329,9 @@ fn chamfer_rim_edge(
     // Scope checks: outside them the straight path's error (the
     // lateral face is not planar) is preserved.
     let rim_radius = circle.radius;
-    if !(rim_radius > tol.len) || edge_ref.v0 != edge_ref.v1 {
+    if (rim_radius.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater))
+        || edge_ref.v0 != edge_ref.v1
+    {
         return Err(scope_fail(lat_index));
     }
     let span = (edge_ref.t1 - edge_ref.t0).abs();
@@ -539,7 +541,7 @@ fn chamfer_rim_edge(
         seam_sub.insert(this_edge, sub);
     }
     if let Some(extent) = cap_seam_extent {
-        if !(extent > d_cap + tol.len) {
+        if extent.partial_cmp(&(d_cap + tol.len)) != Some(std::cmp::Ordering::Greater) {
             return Err(ChamferError::RadiusTooLarge { distance: d_cap });
         }
     } else {
@@ -594,7 +596,9 @@ fn chamfer_rim_edge(
                 }
             }
         }
-        if !(cap_tangent_radius > lo + tol.len) || !(cap_tangent_radius < hi - tol.len) {
+        if (cap_tangent_radius.partial_cmp(&(lo + tol.len)) != Some(std::cmp::Ordering::Greater))
+            || (cap_tangent_radius.partial_cmp(&(hi - tol.len)) != Some(std::cmp::Ordering::Less))
+        {
             return Err(ChamferError::RadiusTooLarge { distance: d_cap });
         }
     }
@@ -618,7 +622,7 @@ fn chamfer_rim_edge(
     // rim vertex clone by identity; the rim vertex splits into the two
     // tangent vertices.
     let slant = cap_tangent_point.distance(lat_tangent_point);
-    if !(slant > tol.len) {
+    if slant.partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater) {
         return Err(ChamferError::DegenerateEdge);
     }
 
@@ -828,7 +832,7 @@ fn chamfer_rim_edge(
                             return Err(ChamferError::DegenerateEdge);
                         }
                     }
-                    if !(t1 - t0 > tol.len) {
+                    if (t1 - t0).partial_cmp(&(tol.len)) != Some(std::cmp::Ordering::Greater) {
                         return Err(ChamferError::DegenerateEdge);
                     }
                     let curve_id = builder.add_curve(curve_geom);

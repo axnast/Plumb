@@ -1065,7 +1065,10 @@ fn write_step_inner(
                 let (sin_h, cos_h) = cone.half_angle.sin_cos();
                 let origin = cone.apex + axis * sin_h;
                 let semi_angle = std::f64::consts::FRAC_PI_2 - cone.half_angle;
-                if !origin.is_finite() || !(cos_h > 0.0) || !(semi_angle > 0.0) {
+                if !origin.is_finite()
+                    || (cos_h.partial_cmp(&(0.0)) != Some(std::cmp::Ordering::Greater))
+                    || (semi_angle.partial_cmp(&(0.0)) != Some(std::cmp::Ordering::Greater))
+                {
                     return Err(StepError::Degenerate {
                         entity: format!("surface {index} (Cone)"),
                     });
