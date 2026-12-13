@@ -503,12 +503,12 @@ fn sphere_arc_points(
     let dot = from.dot(to).clamp(-1.0, 1.0);
     let angle = dot.acos();
     let sin_angle = angle.sin();
+    let degenerate_span = sin_angle.abs() <= f64::EPSILON; // numeric-const: degenerate arc span guard (zero angle)
     let segments = segments.max(1);
     (0..=segments)
         .map(|k| {
             let t = k as f64 / segments as f64;
-            let dir = if sin_angle.abs() <= f64::EPSILON {
-                // numeric-const: degenerate arc span guard (zero angle)
+            let dir = if degenerate_span {
                 from
             } else {
                 from * ((1.0 - t) * angle).sin() / sin_angle + to * (t * angle).sin() / sin_angle
