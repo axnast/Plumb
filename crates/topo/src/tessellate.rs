@@ -198,7 +198,155 @@ pub fn tessellate(brep: &Brep, tol: Tol) -> Result<Mesh, TessError> {
     // Weld coincident positions across faces: the same point reached through
     // different parameter values (a pole, a seam) can differ in its last bits.
     snap_coincident(&mut positions);
+    conform_singleton_edges(&mut positions, &mut normals, &mut indices, tol.len);
     Ok(Mesh::with_normals(positions, normals, indices))
+}
+
+/// Weld coincident vertices and split triangles at interior mesh
+/// vertices lying on their edges.
+///
+/// Neighbouring faces can disagree on boundary segmentation along a
+/// shared edge (one face's triangulation keeps assembly chain points
+/// on a straight edge, another's drops them; a structured-grid patch
+/// side carries samples the adjacent zip face lacks). The result is
+/// T-junctions: edges used once. Splitting every triangle that uses a
+/// singleton edge at the mesh vertices lying on it (in segment order)
+/// makes segment sets agree without moving any vertex. Runs to a
+/// fixpoint (bounded); normally exits after the first count pass when
+/// the mesh is already conforming.
+fn conform_singleton_edges(
+    positions: &mut Vec<Vec3>,
+    normals: &mut Vec<Vec3>,
+    indices: &mut Vec<[u32; 3]>,
+    tol_len: f64,
+) {
+    use std::collections::HashMap;
+    // Weld by exact position (snap_coincident already canonicalised).
+    let mut welded: Vec<Vec3> = Vec::with_capacity(positions.len());
+    let mut welded_normals: Vec<Vec3> = Vec::with_capacity(normals.len());
+    let mut remap: Vec<u32> = Vec::with_capacity(positions.len());
+    let mut by_position: HashMap<(u64, u64, u64), u32> = HashMap::new();
+    for (i, p) in positions.iter().enumerate() {
+        let key = (p.x.to_bits(), p.y.to_bits(), p.z.to_bits());
+        let id = *by_position.entry(key).or_insert_with(|| {
+            welded.push(*p);
+            welded_normals.push(if normals.is_empty() {
+                Vec3::ZERO
+            } else {
+                normals[i]
+            });
+            (welded.len() - 1) as u32
+        });
+        remap.push(id);
+    }
+    let mut tris: Vec<[u32; 3]> = indices
+        .iter()
+        .map(|t| t.map(|i| remap[i as usize]))
+        .filter(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0])
+        .collect();
+    let pts = &welded;
+    let margin = tol_len * 0.25; // numeric-const: endpoint exclusion margin for interior vertices
+    let dist_tol = tol_len * 0.5; // numeric-const: on-segment distance tolerance
+    for _ in 0..4 {
+        // Edge use counts on welded ids.
+        let mut counts: HashMap<(u32, u32), u32> = HashMap::new();
+        for t in &tris {
+            for w in 0..3 {
+                let (a, b) = (t[w], t[(w + 1) % 3]);
+                let e = if a <= b { (a, b) } else { (b, a) };
+                *counts.entry(e).or_default() += 1;
+            }
+        }
+        let singletons: Vec<(u32, u32)> = counts
+            .iter()
+            .filter(|&(_, &c)| c == 1)
+            .map(|(&e, _)| e)
+            .collect();
+        if singletons.is_empty() {
+            break;
+        }
+        // For each singleton edge, interior mesh vertices on the segment.
+        let mut splits: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+        for &(a, b) in &singletons {
+            let (pa, pb) = (pts[a as usize], pts[b as usize]);
+            let axis = pb - pa;
+            let len2 = axis.length_squared();
+            if len2 == 0.0 {
+                continue;
+            }
+            let len = len2.sqrt();
+            let mut interior: Vec<(f64, u32)> = Vec::new();
+            for (v, pv) in pts.iter().enumerate() {
+                let v = v as u32;
+                if v == a || v == b {
+                    continue;
+                }
+                let rel = *pv - pa;
+                let t = rel.dot(axis) / len2;
+                if t <= 0.0 || t >= 1.0 {
+                    continue;
+                }
+                let dist_along = t * len;
+                if dist_along <= margin || len - dist_along <= margin {
+                    continue;
+                }
+                let perp = rel - axis * t;
+                if perp.length() <= dist_tol {
+                    interior.push((t, v));
+                }
+            }
+            if !interior.is_empty() {
+                interior.sort_by(|x, y| x.0.total_cmp(&y.0));
+                splits.insert((a, b), interior.into_iter().map(|(_, v)| v).collect());
+            }
+        }
+        if splits.is_empty() {
+            break;
+        }
+        let mut out: Vec<[u32; 3]> = Vec::with_capacity(tris.len());
+        for t in tris.drain(..) {
+            let mut done = false;
+            for w in 0..3 {
+                let (x, y) = (t[w], t[(w + 1) % 3]);
+                let e = if x <= y { (x, y) } else { (y, x) };
+                if let Some(chain) = splits.get(&e) {
+                    let c = t[(w + 2) % 3];
+                    // Chain is sorted along the undirected (a, b) order;
+                    // walk it in this triangle's stored direction.
+                    let mut prev = x;
+                    if x == e.0 {
+                        for &v in chain {
+                            out.push([prev, v, c]);
+                            prev = v;
+                        }
+                    } else {
+                        for &v in chain.iter().rev() {
+                            out.push([prev, v, c]);
+                            prev = v;
+                        }
+                    }
+                    out.push([prev, y, c]);
+                    done = true;
+                    break;
+                }
+            }
+            if !done {
+                out.push(t);
+            }
+        }
+        // Drop sub-triangles degenerated by collinear splits (fan pieces
+        // of a boundary strip whose apex lies on the edge line).
+        tris = out
+            .into_iter()
+            .filter(|t| {
+                let (pa, pb, pc) = (pts[t[0] as usize], pts[t[1] as usize], pts[t[2] as usize]);
+                (pb - pa).cross(pc - pa).length_squared() > 0.0
+            })
+            .collect();
+    }
+    *positions = welded;
+    *normals = welded_normals;
+    *indices = tris;
 }
 
 /// Whether `point` is strictly inside `polygon` (exact `orient2d` parity).

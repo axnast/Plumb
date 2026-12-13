@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use plumb_geom::{CurveSamples, Line, Plane, Surface};
-use plumb_math::{Sign, Tol, Vec3, orient3d};
+use plumb_math::{Sign, Tol, Vec3, TOL_LEN_MAX, orient3d};
 use plumb_topo::{Brep, BrepBuilder, EdgeId, FaceId, SurfaceGeom, VertexId, validate};
 
 use crate::boolean::{BooleanError, polygon_area};
@@ -488,6 +488,89 @@ fn merge_breps(a: &Brep, b: &Brep) -> Brep {
 }
 
 pub fn boolean_solids(a: &Brep, b: &Brep, op: BooleanOp, tol: Tol) -> Result<Brep, BooleanError> {
+    // Default weld radius is exactly `tol.len`, as in the historical
+    // `stitch`: this wrapper changes no arithmetic on the default path.
+    boolean_solids_with_weld_radius(a, b, op, tol, tol.len)
+}
+
+/// Boolean of two planar-faced solids with a widened stitch weld radius.
+///
+/// This is [`boolean_solids`] plus one opt-in stage: during the final
+/// stitch, polygon vertices that lie within the effective weld radius are
+/// welded onto a single representative vertex instead of only those within
+/// `tol.len`. Classification, BSP splitting and marching all stay at `tol`;
+/// only the post-boolean weld (and the T-junction radius floor derived from
+/// it, plus the stored vertex tolerance stamps) widens. Coincident-but-not-
+/// welded geometry beyond `tol.len` is otherwise rejected by validation, so
+/// this accepts, for example, boxes sharing faces offset by a few
+/// micrometres (beyond `tol.len`, within `merge_tol`).
+///
+/// The effective weld radius follows the clamp semantics of
+/// `BrepBuilder::add_vertex` (`with_merge_tolerance` in `plumb_topo`), with
+/// one addition: it never narrows below `tol.len`, and it is capped at
+/// [`TOL_LEN_MAX`]. A non-positive or non-finite `merge_tol` disables
+/// widening and is exactly the default path. The cap is not cosmetic:
+/// welded vertices are stamped with the effective radius as their entity
+/// tolerance, and `validate` rejects entity tolerances above
+/// `TOL_LEN_MAX`, so a wider radius could weld but could never validate.
+/// (The cap also assumes `tol.len <= TOL_LEN_MAX`, as for `Tol::STANDARD`;
+/// edge and face stamps themselves stay at `tol.len`.) Curves are rebuilt
+/// through the welded representatives, so no curve endpoint moves by more
+/// than the weld radius and the raised vertex stamps cover that slack in
+/// validation's endpoint-gap check.
+///
+/// This is a stitch-level merge, not proximity fusion: it creates no
+/// geometry between the solids, so a union of genuinely disjoint solids
+/// whose stitched polygons share no near-coincident vertices stays one
+/// shell per solid. Conversely, disjoint solids whose result polygons do
+/// carry vertices within the radius *will* be welded at those vertices;
+/// callers must not read that as a fused volume.
+///
+/// Two stitch-level cleanups ride along, tolerant path only: faces the
+/// widened weld collapses onto their neighbours (step/strip slivers a few
+/// micrometres wide) are dropped, and coincident opposite face pairs —
+/// the touching faces of face-to-face solids welded together — are both
+/// dropped as internal walls that would otherwise overuse every perimeter
+/// edge.
+///
+/// Limitations: the analytic tangent-sphere shortcut is unaffected
+/// (`merge_tol` is irrelevant there), and non-planar inputs take the
+/// arrangement path, whose stitch is not yet threaded with `merge_tol`
+/// (see [`stitch_with_weld_radius`] for the hook); for those inputs this
+/// function currently behaves exactly like [`boolean_solids`].
+///
+/// # Errors
+///
+/// As [`boolean_solids`].
+pub fn boolean_solids_tolerant(
+    a: &Brep,
+    b: &Brep,
+    op: BooleanOp,
+    tol: Tol,
+    merge_tol: f64,
+) -> Result<Brep, BooleanError> {
+    let weld_radius = effective_weld_radius(tol, merge_tol);
+    boolean_solids_with_weld_radius(a, b, op, tol, weld_radius)
+}
+
+/// Effective stitch weld radius for [`boolean_solids_tolerant`]: `merge_tol`
+/// clamped up to `tol.len` (builder `add_vertex` semantics) and capped at
+/// [`TOL_LEN_MAX`] (the validator's entity-tolerance cap).
+/// Non-positive/non-finite input disables widening.
+fn effective_weld_radius(tol: Tol, merge_tol: f64) -> f64 {
+    if !merge_tol.is_finite() || merge_tol <= 0.0 {
+        return tol.len;
+    }
+    merge_tol.max(tol.len).min(TOL_LEN_MAX)
+}
+
+fn boolean_solids_with_weld_radius(
+    a: &Brep,
+    b: &Brep,
+    op: BooleanOp,
+    tol: Tol,
+    weld_radius: f64,
+) -> Result<Brep, BooleanError> {
     // Externally tangent sphere pair: the arrangement's marching trace
     // degenerates at the single contact point (no sign change to march
     // through), so handle it analytically. Tangency band is 1000x model
@@ -518,6 +601,8 @@ pub fn boolean_solids(a: &Brep, b: &Brep, op: BooleanOp, tol: Tol) -> Result<Bre
         })
     };
     if !all_planar(a) || !all_planar(b) {
+        // `weld_radius` is not threaded into the arrangement yet: its stitch
+        // still welds at `tol.len` (see `boolean_solids_tolerant`).
         return crate::arrangement::boolean_arrangement(a, b, op, tol);
     }
     let polygons_a = solid_polygons(a, tol, 0)?;
@@ -557,7 +642,7 @@ pub fn boolean_solids(a: &Brep, b: &Brep, op: BooleanOp, tol: Tol) -> Result<Bre
         }
     }
 
-    stitch(tree_a.all_polygons(), tol, &[a, b])
+    stitch_with_weld_radius(tree_a.all_polygons(), tol, &[a, b], weld_radius)
 }
 
 pub(crate) fn stitch(
@@ -565,9 +650,38 @@ pub(crate) fn stitch(
     tol: Tol,
     sources: &[&Brep],
 ) -> Result<Brep, BooleanError> {
-    let mut welder = Welder::new(tol.len);
+    // Default weld radius is exactly `tol.len`: bit-identical to the
+    // historical stitch for every existing caller (arrangement, chamfer,
+    // fillet).
+    stitch_with_weld_radius(polygons, tol, sources, tol.len)
+}
+
+/// [`stitch`] with an explicit weld radius for polygon vertices.
+///
+/// Vertices within `weld_radius` of an already-kept representative are
+/// welded onto it (greedy, in polygon order; no transitive chaining through
+/// discarded points and no averaging, mirroring
+/// `BrepBuilder::with_merge_tolerance`). The T-junction insertion radius is
+/// raised to at least the weld radius, and created vertices are stamped
+/// with `weld_radius` as their entity tolerance while edge and face stamps
+/// stay at `tol.len`. When `weld_radius > tol.len`, rings collapsed by the
+/// widened weld to consecutive duplicates are cleaned and dropped below
+/// three ids, and coincident opposite outer-ring pairs are dropped as
+/// internal faces; the default radius skips both cleanups.
+///
+/// Precondition: the caller clamps `weld_radius` (see
+/// `effective_weld_radius`); in particular a radius above `TOL_LEN_MAX`
+/// stamps vertices the validator rejects, and `stitch` would then fail
+/// validation as before.
+pub(crate) fn stitch_with_weld_radius(
+    polygons: Vec<Polygon>,
+    tol: Tol,
+    sources: &[&Brep],
+    weld_radius: f64,
+) -> Result<Brep, BooleanError> {
+    let mut welder = Welder::new(weld_radius);
     // Welded vertex ids per polygon: outer ring first, then each hole ring.
-    let welded: Vec<Vec<Vec<u32>>> = polygons
+    let mut welded: Vec<Vec<Vec<u32>>> = polygons
         .iter()
         .map(|polygon| {
             std::iter::once(&polygon.vertices)
@@ -576,6 +690,65 @@ pub(crate) fn stitch(
                 .collect()
         })
         .collect();
+    if weld_radius > tol.len {
+        // Tolerant path only (the default weld radius never triggers this):
+        // widening the weld can collapse a ring — a step or strip face a few
+        // micrometres wide welds pairwise onto its neighbours — leaving
+        // consecutive duplicate ids. Left in, such a ring would emit the
+        // same edge forward and back and overuse it at `finish`. Dropping
+        // consecutive duplicates (cyclically) reduces a collapsed strip to
+        // two ids, below the three a face needs, so the existing
+        // degenerate-ring skip drops it and its boundary becomes the shared
+        // edge its neighbours already carry.
+        for rings in &mut welded {
+            for ring in rings {
+                *ring = dedup_consecutive(ring);
+            }
+        }
+    }
+    // Tolerant path only: coincident internal face pairs. Two boxes whose
+    // faces are welded together (face-to-face with a micrometre gap) leave
+    // both touching faces in the soup: same welded ring, opposite normals,
+    // one now-internal face per solid. Kept, they share every perimeter
+    // edge with the two side faces as well, so those edges end up with four
+    // uses and `finish` rejects the stitch. Dropping both faces of such a
+    // pair leaves the shared perimeter to the genuine boundary faces.
+    // Pairs are matched on the welded outer ring as a vertex-id cycle
+    // (reversed), bucketed by sorted vertex set; hole-carrying pieces are
+    // not considered.
+    let mut coincident_internal = vec![false; polygons.len()];
+    if weld_radius > tol.len {
+        let mut buckets: BTreeMap<Vec<u32>, Vec<usize>> = BTreeMap::new();
+        for (index, (polygon, rings)) in polygons.iter().zip(&welded).enumerate() {
+            if !polygon.holes.is_empty() || rings[0].len() < 3 {
+                continue;
+            }
+            let mut sorted = rings[0].clone();
+            sorted.sort_unstable();
+            let distinct = sorted.windows(2).all(|pair| pair[0] != pair[1]);
+            if distinct {
+                buckets.entry(sorted).or_default().push(index);
+            }
+        }
+        for bucket in buckets.values() {
+            for (a, &i) in bucket.iter().enumerate() {
+                if coincident_internal[i] {
+                    continue;
+                }
+                for &j in &bucket[a + 1..] {
+                    if coincident_internal[j]
+                        || polygons[i].normal.dot(polygons[j].normal) >= 0.0
+                        || !same_cycle_reversed(&welded[i][0], &welded[j][0])
+                    {
+                        continue;
+                    }
+                    coincident_internal[i] = true;
+                    coincident_internal[j] = true;
+                    break;
+                }
+            }
+        }
+    }
     let all_ids: Vec<u32> = {
         let mut ids: Vec<u32> = welded.iter().flatten().flatten().copied().collect();
         ids.sort_unstable();
@@ -585,8 +758,23 @@ pub(crate) fn stitch(
     // Built once per stitch: welding is finished above, so `welder.points`
     // and `all_ids` never change while stitching (the builder never mutates
     // the welder), and every T-junction pass can reuse this grid.
-    let jtol = junction_tol(tol);
+    // The junction radius floors at the weld radius so vertices welded at
+    // the wider radius are still found inside neighbouring edges. When the
+    // weld radius does not exceed `tol.len` this is exactly the historical
+    // `junction_tol(tol)`.
+    let jtol = if weld_radius > tol.len {
+        junction_tol(tol).max(weld_radius)
+    } else {
+        junction_tol(tol)
+    };
     let mut junction_grid = JunctionGrid::new(&all_ids, &welder.points, jtol);
+    // Deliberately not `BrepBuilder::with_merge_tolerance(weld_radius)`: the
+    // `Welder` above has already collapsed every point within the radius, so
+    // kept representatives are pairwise farther than the builder's radius
+    // and its welding could never fire — it would only add a linear scan to
+    // every `add_vertex`. (Letting it fire after the fact would also break
+    // `ring_uses`, whose edge map is keyed by welded ids.) The clamp
+    // semantics are borrowed instead; see `effective_weld_radius`.
     let mut builder = BrepBuilder::new();
     let mut edge_map: BTreeMap<(u32, u32), EdgeId> = BTreeMap::new();
     let mut vertex_map: BTreeMap<u32, VertexId> = BTreeMap::new();
@@ -595,7 +783,10 @@ pub(crate) fn stitch(
     let mut surface_map: BTreeMap<(usize, plumb_topo::SurfaceId), plumb_topo::SurfaceId> =
         BTreeMap::new();
 
-    for (polygon, rings) in polygons.iter().zip(&welded) {
+    for (polygon_index, (polygon, rings)) in polygons.iter().zip(&welded).enumerate() {
+        if coincident_internal[polygon_index] {
+            continue;
+        }
         // Vertices of this polygon's other rings must not be T-inserted into
         // this ring: a hole vertex lying on the outer ring (seam crossing)
         // would pinch the face and break the shell Euler characteristic.
@@ -611,6 +802,14 @@ pub(crate) fn stitch(
             v.dedup();
             v
         };
+        // Tolerant path only: a ring the widened weld collapsed below three
+        // ids is a sliver onto its neighbours, not a face — skip it *before*
+        // T-junction insertion, which would otherwise resurrect it by
+        // inserting the very neighbours it collapsed onto (emitting the
+        // shared edge forward and back in one loop).
+        if weld_radius > tol.len && rings[0].len() < 3 {
+            continue;
+        }
         let ids = resolve_t_junctions(
             &rings[0],
             &all_ids,
@@ -662,6 +861,12 @@ pub(crate) fn stitch(
         let mut loops = Vec::with_capacity(rings.len());
         let mut all_edges = Vec::new();
         for (ring_index, ring) in rings.iter().enumerate() {
+            // Same collapsed-ring guard as above, for hole rings (tolerant
+            // path only; the outer ring was already guarded before its
+            // T-junction resolution).
+            if weld_radius > tol.len && ring_index > 0 && ring.len() < 3 {
+                continue;
+            }
             // Ring 0 was already resolved above with identical arguments
             // (`welder.points`/`all_ids` are unchanged in between), so reuse
             // it instead of resolving the outer ring a second time.
@@ -689,6 +894,7 @@ pub(crate) fn stitch(
                 &welder.points,
                 &ring_ids,
                 tol,
+                weld_radius,
             )?;
             if uses.len() < 3 {
                 if loops.is_empty() {
@@ -750,8 +956,43 @@ pub(crate) fn stitch(
     Ok(brep)
 }
 
+/// Drop consecutive duplicate ids, cyclically (`[A, A, C, C]` -> `[A, C]`,
+/// `[A, C, A]` -> `[A, C]`). Used only on the tolerant stitch path, where a
+/// widened weld can collapse a narrow ring onto its neighbours.
+fn dedup_consecutive(ids: &[u32]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if out.last() != Some(&id) {
+            out.push(id);
+        }
+    }
+    while out.len() > 1 && out.first() == out.last() {
+        out.pop();
+    }
+    out
+}
+
+/// Whether `b` traverses the same vertex-id cycle as `a` in the opposite
+/// direction (any rotation). Both rings must have distinct ids.
+fn same_cycle_reversed(a: &[u32], b: &[u32]) -> bool {
+    let n = a.len();
+    if n < 3 || b.len() != n {
+        return false;
+    }
+    let Some(start) = b.iter().position(|&id| id == a[0]) else {
+        return false;
+    };
+    (0..n).all(|k| a[k] == b[(start + n - k) % n])
+}
+
 /// Build `(edge, sense)` uses for one welded ring, sharing edges through
 /// `edge_map` so neighbouring faces pair their coedges.
+///
+/// Created vertices are stamped with `vertex_tol` (the stitch weld radius,
+/// `tol.len` on the default path); the created edge keeps the `tol.len`
+/// stamp. Edge curves run through the welded representative points, so a
+/// raised vertex stamp covers the slack between a representative and any
+/// discarded near-coincident point in validation's endpoint-gap check.
 fn ring_uses(
     builder: &mut BrepBuilder,
     edge_map: &mut BTreeMap<(u32, u32), EdgeId>,
@@ -759,6 +1000,7 @@ fn ring_uses(
     points: &[Vec3],
     ids: &[u32],
     tol: Tol,
+    vertex_tol: f64,
 ) -> Result<Vec<(EdgeId, bool)>, BooleanError> {
     let mut uses = Vec::with_capacity(ids.len());
     for index in 0..ids.len() {
@@ -777,10 +1019,10 @@ fn ring_uses(
                 let curve = builder.add_curve(plumb_topo::CurveGeom::Line(line));
                 let v0 = *vertex_map
                     .entry(key.0)
-                    .or_insert_with(|| builder.add_vertex(p0, tol.len));
+                    .or_insert_with(|| builder.add_vertex(p0, vertex_tol));
                 let v1 = *vertex_map
                     .entry(key.1)
-                    .or_insert_with(|| builder.add_vertex(p1, tol.len));
+                    .or_insert_with(|| builder.add_vertex(p1, vertex_tol));
                 let edge = builder.add_edge(curve, v0, v1, 0.0, p0.distance(p1), tol.len);
                 edge_map.insert(key, edge);
                 edge
@@ -1287,6 +1529,166 @@ mod tests {
         let union =
             volume(&boolean_solids(&a, &b, BooleanOp::Union, Tol::STANDARD).expect("union"));
         assert!((union - (16.0 - expected)).abs() < 1e-9, "{union}");
+    }
+
+    #[test]
+    fn tolerant_union_welds_offset_overlapping_boxes() {
+        // numeric-const: 3e-6 lateral offset is beyond Tol::STANDARD.len
+        // (1e-6) but within the merge radius below (and within TOL_LEN_MAX).
+        const OFFSET: f64 = 3e-6;
+        // numeric-const: merge radius for the tolerant calls below.
+        const MERGE_TOL: f64 = 5e-6;
+        // numeric-const: tolerant-volume bound. Welded representatives snap
+        // the offset faces onto each other, so the stitched volume deviates
+        // from analytic by O(OFFSET * face area), far below this bound.
+        const VOLUME_BOUND: f64 = 1e-4;
+        let a = boxed(Vec3::splat(2.0), Vec3::ZERO);
+        let b = boxed(Vec3::splat(2.0), Vec3::new(1.0, OFFSET, 0.0));
+        // Analytic overlap of the two boxes: 1 x (2 - OFFSET) x 2.
+        let overlap = 1.0 * (2.0 - OFFSET) * 2.0;
+
+        assert!(
+            boolean_solids(&a, &b, BooleanOp::Union, Tol::STANDARD).is_err(),
+            "default stitch must reject the 3e-6 offset"
+        );
+
+        let union = boolean_solids_tolerant(&a, &b, BooleanOp::Union, Tol::STANDARD, MERGE_TOL)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(union.shells.len(), 1);
+        plumb_topo::validate(&union).expect("tolerant union must validate");
+        let union_volume = volume(&union);
+        assert!(
+            (union_volume - (16.0 - overlap)).abs() < VOLUME_BOUND,
+            "{union_volume} vs analytic {}",
+            16.0 - overlap
+        );
+        assert!(
+            union.vertices.iter().all(|vertex| vertex.tol == MERGE_TOL),
+            "welded vertices must be stamped with the merge radius"
+        );
+
+        let difference =
+            boolean_solids_tolerant(&a, &b, BooleanOp::Difference, Tol::STANDARD, MERGE_TOL)
+                .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(difference.shells.len(), 1);
+        let difference_volume = volume(&difference);
+        assert!(
+            (difference_volume - (8.0 - overlap)).abs() < VOLUME_BOUND,
+            "{difference_volume}"
+        );
+
+        let intersection =
+            boolean_solids_tolerant(&a, &b, BooleanOp::Intersection, Tol::STANDARD, MERGE_TOL)
+                .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(intersection.shells.len(), 1);
+        let intersection_volume = volume(&intersection);
+        assert!(
+            (intersection_volume - overlap).abs() < VOLUME_BOUND,
+            "{intersection_volume}"
+        );
+    }
+
+    #[test]
+    fn tolerant_union_welds_face_gap_boxes_into_one_solid() {
+        // numeric-const: 3e-6 face-to-face gap, beyond Tol::STANDARD.len.
+        const GAP: f64 = 3e-6;
+        // numeric-const: merge radius for the tolerant call below.
+        const MERGE_TOL: f64 = 5e-6;
+        // numeric-const: tolerant-volume bound (see previous test).
+        const VOLUME_BOUND: f64 = 1e-4;
+        let a = boxed(Vec3::splat(2.0), Vec3::ZERO);
+        let b = boxed(Vec3::splat(2.0), Vec3::new(2.0 + GAP, 0.0, 0.0));
+
+        let default = boolean_solids(&a, &b, BooleanOp::Union, Tol::STANDARD)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(default.shells.len(), 2);
+        assert!((volume(&default) - 16.0).abs() / 16.0 < 1e-9);
+
+        let union = boolean_solids_tolerant(&a, &b, BooleanOp::Union, Tol::STANDARD, MERGE_TOL)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(union.shells.len(), 1);
+        plumb_topo::validate(&union).expect("tolerant union must validate");
+        let union_volume = volume(&union);
+        assert!(
+            (union_volume - 16.0).abs() < VOLUME_BOUND,
+            "{union_volume}"
+        );
+    }
+
+    #[test]
+    fn tolerant_merge_tol_is_clamped_like_builder_add_vertex() {
+        // numeric-const: 5e-7 is below Tol::STANDARD.len and clamps up to it;
+        // 5e-6 is the in-range merge radius; 1e-3 exceeds TOL_LEN_MAX.
+        assert_eq!(effective_weld_radius(Tol::STANDARD, 5e-7), Tol::STANDARD.len);
+        assert_eq!(effective_weld_radius(Tol::STANDARD, 5e-6), 5e-6);
+        assert_eq!(
+            effective_weld_radius(Tol::STANDARD, 1e-3),
+            plumb_math::TOL_LEN_MAX
+        );
+        assert_eq!(effective_weld_radius(Tol::STANDARD, 0.0), Tol::STANDARD.len);
+        assert_eq!(effective_weld_radius(Tol::STANDARD, -1.0), Tol::STANDARD.len);
+        assert_eq!(
+            effective_weld_radius(Tol::STANDARD, f64::NAN),
+            Tol::STANDARD.len
+        );
+
+        // numeric-const: same 3e-6 offset geometry as the welding test.
+        const OFFSET: f64 = 3e-6;
+        let a = boxed(Vec3::splat(2.0), Vec3::ZERO);
+        let b = boxed(Vec3::splat(2.0), Vec3::new(1.0, OFFSET, 0.0));
+        assert!(
+            boolean_solids_tolerant(&a, &b, BooleanOp::Union, Tol::STANDARD, 5e-7).is_err(),
+            "a merge radius clamped to tol.len must behave like the default"
+        );
+        let capped = boolean_solids_tolerant(&a, &b, BooleanOp::Union, Tol::STANDARD, 1e-3)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(capped.shells.len(), 1);
+        assert!(
+            capped
+                .vertices
+                .iter()
+                .all(|vertex| vertex.tol == plumb_math::TOL_LEN_MAX),
+            "an over-cap merge radius must stamp vertices at the cap"
+        );
+    }
+
+    #[test]
+    fn tolerant_union_of_disjoint_boxes_stays_two_shells() {
+        // The boxes are separated in y by 1mm (their x faces are offset by
+        // 3e-6): no stitch vertices across the solids lie within the merge
+        // radius, so the tolerant stitch welds nothing between them. The
+        // merge is stitch-level, not proximity fusion.
+        // numeric-const: 3e-6 x offset, beyond Tol::STANDARD.len.
+        const OFFSET_X: f64 = 3e-6;
+        // numeric-const: merge radius for the tolerant call below.
+        const MERGE_TOL: f64 = 5e-6;
+        let a = boxed(Vec3::splat(2.0), Vec3::ZERO);
+        let b = boxed(Vec3::splat(2.0), Vec3::new(2.0 + OFFSET_X, 3.0, 0.0));
+        let union = boolean_solids_tolerant(&a, &b, BooleanOp::Union, Tol::STANDARD, MERGE_TOL)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(union.shells.len(), 2);
+        let union_volume = volume(&union);
+        assert!(
+            (union_volume - 16.0).abs() / 16.0 < 1e-9,
+            "{union_volume}"
+        );
+    }
+
+    #[test]
+    fn tolerant_nonplanar_inputs_match_default_for_now() {
+        // Overlapping spheres take the arrangement path, which is not yet
+        // threaded with merge_tol (documented limitation): the tolerant
+        // entry point must reproduce the default there.
+        // numeric-const: merge radius for the tolerant call below.
+        const MERGE_TOL: f64 = 5e-6;
+        let a = sphere_at(1.0, Vec3::ZERO);
+        let b = sphere_at(1.0, Vec3::new(1.0, 0.0, 0.0));
+        let default = boolean_solids(&a, &b, BooleanOp::Union, Tol::STANDARD)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let tolerant = boolean_solids_tolerant(&a, &b, BooleanOp::Union, Tol::STANDARD, MERGE_TOL)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(tolerant.shells.len(), default.shells.len());
+        assert_eq!(volume(&tolerant), volume(&default));
     }
 
     #[test]
