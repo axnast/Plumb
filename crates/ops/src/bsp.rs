@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use plumb_geom::{CurveSamples, Line, Plane, Surface};
-use plumb_math::{Sign, Tol, Vec3, TOL_LEN_MAX, orient3d};
+use plumb_math::{Sign, TOL_LEN_MAX, Tol, Vec3, orient3d};
 use plumb_topo::{Brep, BrepBuilder, EdgeId, FaceId, SurfaceGeom, VertexId, validate};
 
 use crate::boolean::{BooleanError, polygon_area};
@@ -1609,24 +1609,27 @@ mod tests {
         assert_eq!(union.shells.len(), 1);
         plumb_topo::validate(&union).expect("tolerant union must validate");
         let union_volume = volume(&union);
-        assert!(
-            (union_volume - 16.0).abs() < VOLUME_BOUND,
-            "{union_volume}"
-        );
+        assert!((union_volume - 16.0).abs() < VOLUME_BOUND, "{union_volume}");
     }
 
     #[test]
     fn tolerant_merge_tol_is_clamped_like_builder_add_vertex() {
         // numeric-const: 5e-7 is below Tol::STANDARD.len and clamps up to it;
         // 5e-6 is the in-range merge radius; 1e-3 exceeds TOL_LEN_MAX.
-        assert_eq!(effective_weld_radius(Tol::STANDARD, 5e-7), Tol::STANDARD.len);
+        assert_eq!(
+            effective_weld_radius(Tol::STANDARD, 5e-7),
+            Tol::STANDARD.len
+        );
         assert_eq!(effective_weld_radius(Tol::STANDARD, 5e-6), 5e-6);
         assert_eq!(
             effective_weld_radius(Tol::STANDARD, 1e-3),
             plumb_math::TOL_LEN_MAX
         );
         assert_eq!(effective_weld_radius(Tol::STANDARD, 0.0), Tol::STANDARD.len);
-        assert_eq!(effective_weld_radius(Tol::STANDARD, -1.0), Tol::STANDARD.len);
+        assert_eq!(
+            effective_weld_radius(Tol::STANDARD, -1.0),
+            Tol::STANDARD.len
+        );
         assert_eq!(
             effective_weld_radius(Tol::STANDARD, f64::NAN),
             Tol::STANDARD.len
@@ -1668,10 +1671,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(union.shells.len(), 2);
         let union_volume = volume(&union);
-        assert!(
-            (union_volume - 16.0).abs() / 16.0 < 1e-9,
-            "{union_volume}"
-        );
+        assert!((union_volume - 16.0).abs() / 16.0 < 1e-9, "{union_volume}");
     }
 
     #[test]
