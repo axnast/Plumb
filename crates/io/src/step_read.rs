@@ -259,6 +259,10 @@ fn tokenize(input: &str) -> Result<Vec<Token>, StepReadError> {
                 i += 1;
             }
             '\'' => {
+                // ISO 10303-21 string literal: `''` decodes to `'` and
+                // `\\` to `\` (mirroring `fmt_step_string` in `step.rs`).
+                // A lone `\` before any other character is kept literally,
+                // so `\X\...` hex escapes pass through raw and undecoded.
                 let start_line = line;
                 i += 1;
                 let mut text = String::new();
@@ -276,6 +280,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, StepReadError> {
                             closed = true;
                             break;
                         }
+                    } else if chars[i] == '\\' && chars.get(i + 1) == Some(&'\\') {
+                        text.push('\\');
+                        i += 2;
                     } else {
                         text.push(chars[i]);
                         i += 1;
@@ -4673,5 +4680,67 @@ mod tests {
             matches!(&err, StepReadError::Unsupported { entity } if entity.contains("VERTEX_LOOP")),
             "expected Unsupported VERTEX_LOOP, got {err:?}"
         );
+    }
+
+    fn first_string_token(input: &str) -> String {
+        tokenize(input)
+            .unwrap()
+            .into_iter()
+            .find_map(|token| match token.kind {
+                TokenKind::Str(text) => Some(text),
+                _ => None,
+            })
+            .expect("a string token")
+    }
+
+    #[test]
+    fn string_literals_decode_doubled_apostrophe_and_backslash() {
+        // Encodings below are what `fmt_step_string` (step.rs) emits:
+        // `'` -> `''` and `\` -> `\\` inside the apostrophe-wrapped literal.
+        assert_eq!(first_string_token("'a''b\\\\c'"), "a'b\\c");
+        assert_eq!(first_string_token("'PlainSolid1'"), "PlainSolid1");
+        assert_eq!(first_string_token("''"), "");
+        // Doubled apostrophe at the end, then the closing apostrophe.
+        assert_eq!(first_string_token("'a'''"), "a'");
+        // Symmetric writer cases, including a trailing escaped backslash.
+        assert_eq!(first_string_token("'''\\\\'"), "'\\");
+        assert_eq!(first_string_token("'a\\\\'"), "a\\");
+    }
+
+    #[test]
+    fn string_literals_keep_lone_backslash_literal() {
+        // A `\` not followed by another `\` stays literal, including the
+        // `\X\...` hex-escape introducer: it passes through raw and is
+        // not decoded (no such sequences occur in the C3 corpus).
+        assert_eq!(first_string_token(r"'a\b'"), r"a\b");
+        assert_eq!(first_string_token(r"'a\'"), r"a\");
+        assert_eq!(first_string_token(r"'\X\41\'"), r"\X\41\");
+    }
+
+    #[test]
+    fn unterminated_string_literal_is_parse_error() {
+        for input in ["'abc", "'abc\\", "'abc\\\\"] {
+            let err = tokenize(input).unwrap_err();
+            assert!(
+                matches!(&err, StepReadError::Parse { message, .. } if message == "unterminated string literal"),
+                "input {input:?}: expected unterminated string error, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn product_name_with_apostrophe_and_backslash_decodes() {
+        // Synthetic STEP text (the writer only emits `PlumbSolid<N>`
+        // names, so a name needing escapes is exercised through the
+        // reader directly): `'a''b\\c'` must decode to `a'b\c`.
+        let text = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+             #1 = PRODUCT('a''b\\\\c','',(),());\n\
+             ENDSEC;\nEND-ISO-10303-21;\n";
+        let entities = parse_entities(text).unwrap();
+        let entity = entities.get(&1).expect("entity #1");
+        assert_eq!(entity.calls.len(), 1);
+        let (name, args) = &entity.calls[0];
+        assert_eq!(name, "PRODUCT");
+        assert_eq!(args[0], Value::Str("a'b\\c".to_string()));
     }
 }
