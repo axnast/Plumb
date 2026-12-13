@@ -31,11 +31,13 @@ def main() -> int:
     procs = []
     start = time.time()
     for k in range(6):
-        out = open(CORPUS / f"full-shard-{k}.jsonl", "w", encoding="utf-8")
+        # Runner writes JSONL itself and progress lines to stdout; stdout
+        # must NOT share the JSONL path (two writers lose rows).
+        log = open(CORPUS / f"full-shard-{k}.stdout", "w", encoding="utf-8")
         p = subprocess.Popen(
             [str(RUNNER), str(CORPUS / "C1.jsonl"), str(CORPUS / f"full-shard-{k}.jsonl"),
              "--stride", "6", "--offset", str(k)],
-            stdout=out, stderr=subprocess.STDOUT,
+            stdout=log, stderr=subprocess.STDOUT,
         )
         procs.append(p)
         print(f"shard {k} pid {p.pid}")
