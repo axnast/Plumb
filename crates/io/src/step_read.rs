@@ -4,7 +4,8 @@
 //! by id, and interprets only the entity chain reachable from a
 //! `MANIFOLD_SOLID_BREP`: closed shell → advanced faces → face bounds →
 //! edge loops → oriented edges → edge curves → vertices and
-//! line/circle curves, and plane/cylindrical surfaces. Product,
+//! line/circle curves, and plane/cylindrical/conical/spherical/toroidal
+//! surfaces. Product,
 //! representation and unit scaffolding entities are ignored. Anything
 //! reachable that falls outside that subset (other surface or curve
 //! types, open shells) is reported as [`StepReadError::Unsupported`].
@@ -33,7 +34,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-use plumb_geom::{Circle, Cylinder, Line, Plane};
+use plumb_geom::{Circle, Cone, Cylinder, Line, Plane, Sphere, Torus};
 use plumb_math::{Tol, Vec3};
 use plumb_topo::{
     Brep, BrepBuilder, CurveGeom, CurveId, EdgeId, FaceId, LoopId, SurfaceGeom, SurfaceId,
@@ -905,7 +906,16 @@ impl Reader {
         if let Some(existing) = self.surfaces.get(&id) {
             return Ok(*existing);
         }
-        let (name, args) = self.args_for(id, &["PLANE", "CYLINDRICAL_SURFACE"])?;
+        let (name, args) = self.args_for(
+            id,
+            &[
+                "PLANE",
+                "CYLINDRICAL_SURFACE",
+                "CONICAL_SURFACE",
+                "SPHERICAL_SURFACE",
+                "TOROIDAL_SURFACE",
+            ],
+        )?;
         let geom = match name.as_str() {
             "PLANE" => {
                 let what = format!("PLANE #{id}");
@@ -930,6 +940,81 @@ impl Reader {
                     origin: frame.location,
                     axis: frame.z,
                     radius,
+                    e1: frame.x,
+                    e2: frame.y,
+                })
+            }
+            "CONICAL_SURFACE" => {
+                let what = format!("CONICAL_SURFACE #{id}");
+                let placement_ref = ref_arg(&args, 1, &what)?;
+                let frame = self.placement(placement_ref)?;
+                let radius = number_of(arg_at(&args, 2, &what)?)
+                    .ok_or_else(|| invalid(format!("{what}: missing radius")))?;
+                let semi_angle = number_of(arg_at(&args, 3, &what)?)
+                    .ok_or_else(|| invalid(format!("{what}: missing semi-angle")))?;
+                if !radius.is_finite() || radius <= 0.0 {
+                    return Err(invalid(format!("{what} has an invalid radius")));
+                }
+                if !semi_angle.is_finite()
+                    || semi_angle <= 0.0
+                    || semi_angle >= std::f64::consts::FRAC_PI_2
+                {
+                    return Err(invalid(format!("{what} has an invalid semi-angle")));
+                }
+                // STEP: the placement origin lies on the axis, `radius` is
+                // the radius in the placement plane and the semi-angle is
+                // measured from the axis (which points away from the apex,
+                // in the direction of increasing radius). The apex is
+                // therefore radius/tan(semi_angle) behind the origin.
+                // Plumb measures half_angle from the radial plane, so
+                // half_angle = pi/2 - semi_angle (radius = axial * cot(h)
+                // = axial * tan(semi_angle)).
+                let axial = radius / semi_angle.tan();
+                let apex = frame.location - frame.z * axial;
+                if !apex.is_finite() {
+                    return Err(invalid(format!("{what} has a non-finite apex")));
+                }
+                SurfaceGeom::Cone(Cone {
+                    apex,
+                    axis: frame.z,
+                    half_angle: std::f64::consts::FRAC_PI_2 - semi_angle,
+                    e1: frame.x,
+                    e2: frame.y,
+                })
+            }
+            "SPHERICAL_SURFACE" => {
+                let what = format!("SPHERICAL_SURFACE #{id}");
+                let placement_ref = ref_arg(&args, 1, &what)?;
+                let frame = self.placement(placement_ref)?;
+                let radius = number_of(arg_at(&args, 2, &what)?)
+                    .ok_or_else(|| invalid(format!("{what}: missing radius")))?;
+                if !radius.is_finite() || radius <= 0.0 {
+                    return Err(invalid(format!("{what} has an invalid radius")));
+                }
+                SurfaceGeom::Sphere(Sphere {
+                    center: frame.location,
+                    radius,
+                    e1: frame.x,
+                    e2: frame.y,
+                    axis: frame.z,
+                })
+            }
+            "TOROIDAL_SURFACE" => {
+                let what = format!("TOROIDAL_SURFACE #{id}");
+                let placement_ref = ref_arg(&args, 1, &what)?;
+                let frame = self.placement(placement_ref)?;
+                let major = number_of(arg_at(&args, 2, &what)?)
+                    .ok_or_else(|| invalid(format!("{what}: missing major radius")))?;
+                let minor = number_of(arg_at(&args, 3, &what)?)
+                    .ok_or_else(|| invalid(format!("{what}: missing minor radius")))?;
+                if !major.is_finite() || major <= 0.0 || !minor.is_finite() || minor <= 0.0 {
+                    return Err(invalid(format!("{what} has invalid radii")));
+                }
+                SurfaceGeom::Torus(Torus {
+                    center: frame.location,
+                    axis: frame.z,
+                    major,
+                    minor,
                     e1: frame.x,
                     e2: frame.y,
                 })
@@ -1191,8 +1276,9 @@ fn polygon_area(points: &[Vec3]) -> f64 {
 }
 
 /// Read a STEP AP214 file (ISO-10303-21 text) for the analytic subset:
-/// planes and cylindrical surfaces, line and circle edges, closed
-/// manifold solids. `tol.len` is used to weld coincident vertices and
+/// plane, cylindrical, conical, spherical and toroidal surfaces, line
+/// and circle edges, closed manifold solids. `tol.len` is used to weld
+/// coincident vertices and
 /// as the tolerance recorded on the imported entities.
 ///
 /// Multiple `MANIFOLD_SOLID_BREP`s (one per shell, as the writer emits)
@@ -1288,7 +1374,7 @@ mod tests {
     use super::*;
     use crate::step::write_step;
     use plumb_math::Vec3;
-    use plumb_topo::{box_brep, cylinder_brep, validate};
+    use plumb_topo::{box_brep, cone_brep, cylinder_brep, sphere_brep, torus_brep, validate};
 
     fn round_trip(brep: &Brep) -> Brep {
         let mut out = Vec::new();
@@ -1325,6 +1411,64 @@ mod tests {
         );
         assert_eq!(imported.faces.len(), 3);
         assert_eq!(imported.vertices.len(), 2);
+    }
+
+    fn assert_mass(brep: &Brep, volume: f64, area: f64) {
+        let validation = validate(brep).unwrap();
+        assert!(
+            (validation.mass.volume - volume).abs() / volume < 1e-9,
+            "volume {} vs {volume}",
+            validation.mass.volume
+        );
+        assert!(
+            (validation.mass.area - area).abs() / area < 1e-9,
+            "area {} vs {area}",
+            validation.mass.area
+        );
+    }
+
+    #[test]
+    fn cone_round_trip_preserves_volume() {
+        // Widening (axis +z) and narrowing (axis -z, apex above the top
+        // circle) frustums exercise both signs of the apex reconstruction.
+        for (r1, r2, height) in [(1.0, 2.0, 3.0_f64), (2.5, 0.7, 4.0)] {
+            let brep = cone_brep(r1, r2, height).unwrap();
+            let imported = round_trip(&brep);
+            let volume = std::f64::consts::PI * height / 3.0 * (r1 * r1 + r1 * r2 + r2 * r2);
+            let slant = (height * height + (r1 - r2) * (r1 - r2)).sqrt();
+            let area = std::f64::consts::PI * (r1 + r2) * slant
+                + std::f64::consts::PI * (r1 * r1 + r2 * r2);
+            assert_mass(&imported, volume, area);
+            assert_eq!(imported.faces.len(), brep.faces.len());
+            assert_eq!(imported.shells.len(), brep.shells.len());
+            assert_eq!(imported.vertices.len(), brep.vertices.len());
+        }
+    }
+
+    #[test]
+    fn sphere_round_trip_preserves_volume() {
+        let radius = 2.0_f64;
+        let brep = sphere_brep(radius).unwrap();
+        let imported = round_trip(&brep);
+        let volume = 4.0 / 3.0 * std::f64::consts::PI * radius.powi(3);
+        let area = 4.0 * std::f64::consts::PI * radius * radius;
+        assert_mass(&imported, volume, area);
+        assert_eq!(imported.faces.len(), brep.faces.len());
+        assert_eq!(imported.shells.len(), brep.shells.len());
+        assert_eq!(imported.vertices.len(), brep.vertices.len());
+    }
+
+    #[test]
+    fn torus_round_trip_preserves_volume() {
+        let (major, minor) = (3.0_f64, 1.0_f64);
+        let brep = torus_brep(major, minor).unwrap();
+        let imported = round_trip(&brep);
+        let volume = 2.0 * std::f64::consts::PI * std::f64::consts::PI * major * minor * minor;
+        let area = 4.0 * std::f64::consts::PI * std::f64::consts::PI * major * minor;
+        assert_mass(&imported, volume, area);
+        assert_eq!(imported.faces.len(), brep.faces.len());
+        assert_eq!(imported.shells.len(), brep.shells.len());
+        assert_eq!(imported.vertices.len(), brep.vertices.len());
     }
 
     #[test]
@@ -1377,10 +1521,10 @@ mod tests {
         let mut out = Vec::new();
         write_step(&brep, Tol::STANDARD, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
-        let text = text.replace("CYLINDRICAL_SURFACE(", "TOROIDAL_SURFACE(");
+        let text = text.replace("CYLINDRICAL_SURFACE(", "B_SPLINE_SURFACE(");
         let err = read_step(&text, Tol::STANDARD).unwrap_err();
         assert!(
-            matches!(&err, StepReadError::Unsupported { entity } if entity.contains("TOROIDAL_SURFACE")),
+            matches!(&err, StepReadError::Unsupported { entity } if entity.contains("B_SPLINE_SURFACE")),
             "{err:?}"
         );
     }

@@ -22,3 +22,5 @@ pub use chamfer::{ChamferError, chamfer_edge};
 pub use features::{FeatureError, extrude_wire};
 pub use fillet::{FilletError, fillet_edge};
 pub use revolve::{RevolveError, revolve_wire};
+pub mod sketch_features;
+pub use sketch_features::{SketchFeatureError, extrude_sketch, revolve_sketch};

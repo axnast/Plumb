@@ -18,15 +18,21 @@
 //! Limits of this slice: the edge must be straight, both adjacent faces
 //! planar, exactly two faces must meet at the edge, the dihedral must be
 //! convex, the tangent lines must lie inside both faces, and faces meeting
-//! the edge endpoints must be perpendicular to the edge (as on a box or an
-//! extruded prism); slanted endpoint faces would need corner patches and
-//! are rejected as degenerate. Other faces are kept unchanged, so the
-//! removal prism must not reach any face beyond the adjacent and endpoint
-//! faces.
+//! the edge endpoints must be planar and not parallel to the edge. The
+//! endpoint faces can be slanted at any dihedral to the edge (as on a box
+//! their caps are perpendicular, but a slanted end plane cuts the fillet
+//! cylinder in a conic — an ellipse — whose sample polyline bounds the
+//! end face and the cylinder face, exactly as the circular arc does in
+//! the perpendicular case); all endpoint faces at one end must lie in a
+//! single plane, and the tangent/endpoint intersections must lie on the
+//! boundary edges incident to the edge endpoints, so no corner patch
+//! beyond that single trim is needed. Other faces are kept unchanged, so
+//! the removal prism must not reach any face beyond the adjacent and
+//! endpoint faces.
 
 use std::fmt;
 
-use plumb_geom::{Circle, Curve, CurveSamples, Cylinder, Line, Plane, Surface};
+use plumb_geom::{Circle, Curve, CurveSamples, Cylinder, Ellipse, Line, Plane, Surface};
 use plumb_math::{Tol, Vec2, Vec3};
 use plumb_topo::{
     Brep, BrepBuilder, CurveGeom, EdgeId, FaceId, SurfaceGeom, ValidateError, VertexId, validate,
@@ -201,15 +207,221 @@ fn point_in_outline(point: Vec2, outline: &[Vec2]) -> bool {
     inside
 }
 
+/// Distance from a point to a 3D segment.
+fn point_segment_distance(point: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let ab = b - a;
+    let length_squared = ab.length_squared();
+    let t = if length_squared == 0.0 {
+        0.0
+    } else {
+        ((point - a).dot(ab) / length_squared).clamp(0.0, 1.0)
+    };
+    point.distance(a + ab * t)
+}
+
+/// Radial frame of the fillet arc: `side` completes the unit frame
+/// `(n1, side)` in the plane perpendicular to the edge, and the sweep
+/// rotates `n1` to `n2` inside the material.
+fn radial_frame(n1: Vec3, n2: Vec3) -> Result<(Vec3, f64), FilletError> {
+    let dot = n1.dot(n2).clamp(-1.0, 1.0);
+    let side = (n2 - n1 * dot)
+        .normalized()
+        .ok_or(FilletError::DegenerateEdge)?;
+    Ok((side, dot.acos()))
+}
+
+/// Intersect the fillet centre line (through `centre_start` along `axis`)
+/// with a plane through `plane_point` with unit normal `plane_normal`.
+fn axis_plane_point(
+    centre_start: Vec3,
+    axis: Vec3,
+    plane_point: Vec3,
+    plane_normal: Vec3,
+    tol: Tol,
+) -> Result<Vec3, FilletError> {
+    let denominator = axis.dot(plane_normal);
+    if denominator.abs() <= tol.ang {
+        return Err(FilletError::DegenerateEdge);
+    }
+    let s = (plane_point - centre_start).dot(plane_normal) / denominator;
+    Ok(centre_start + axis * s)
+}
+
+/// One point of the trimmed fillet boundary: the cylinder point at arc
+/// angle `phi` (from `n1` toward `n2`) that also lies in the endpoint
+/// plane. Solving `plane_normal . (centre + axis*s + r*radial(phi)) =
+/// plane_normal . plane_point` for `s` gives the point directly; for a
+/// plane perpendicular to the edge `s` is constant and this is the
+/// circular arc, otherwise the locus is the plane–cylinder conic
+/// (an ellipse) traced as `phi` runs over the sweep.
+#[allow(clippy::too_many_arguments)]
+fn conic_point(
+    centre_start: Vec3,
+    axis: Vec3,
+    n1: Vec3,
+    side: Vec3,
+    radius: f64,
+    plane_point: Vec3,
+    plane_normal: Vec3,
+    phi: f64,
+    tol: Tol,
+) -> Result<Vec3, FilletError> {
+    let denominator = axis.dot(plane_normal);
+    if denominator.abs() <= tol.ang {
+        return Err(FilletError::DegenerateEdge);
+    }
+    let radial = n1 * phi.cos() + side * phi.sin();
+    let s = ((plane_point - centre_start).dot(plane_normal) - radius * radial.dot(plane_normal))
+        / denominator;
+    Ok(centre_start + axis * s + radial * radius)
+}
+
+/// Point where one tangent line (`centre_start + axis*s + n*radius`)
+/// meets an endpoint plane; `phi = 0` (`n1`) or `phi = sweep` (`n2`) of
+/// [`conic_point`], inlined so callers have the corner points before any
+/// sampling density is chosen.
+#[allow(clippy::too_many_arguments)]
+fn tangent_plane_point(
+    centre_start: Vec3,
+    axis: Vec3,
+    normal: Vec3,
+    radius: f64,
+    plane_point: Vec3,
+    plane_normal: Vec3,
+    tol: Tol,
+) -> Result<Vec3, FilletError> {
+    let denominator = axis.dot(plane_normal);
+    if denominator.abs() <= tol.ang {
+        return Err(FilletError::DegenerateEdge);
+    }
+    let s = ((plane_point - centre_start).dot(plane_normal) - radius * normal.dot(plane_normal))
+        / denominator;
+    Ok(centre_start + axis * s + normal * radius)
+}
+
+/// Segment count keeping a circular arc's sagitta at or below a quarter
+/// of the model tolerance (shared by the arc and conic samplers).
+fn arc_segment_count(sweep: f64, radius: f64, tol: Tol) -> usize {
+    let ratio = (tol.len / 4.0) / radius;
+    let max_theta = if ratio >= 1.0 {
+        std::f64::consts::PI
+    } else {
+        2.0 * (1.0 - ratio).acos()
+    };
+    ((sweep / max_theta).ceil() as usize).clamp(1, MAX_ARC_SEGMENTS)
+}
+
+/// Sample the plane–cylinder conic with `segments` chords, endpoints
+/// (the two tangent/plane intersections) included.
+#[allow(clippy::too_many_arguments)]
+fn conic_points_with_segments(
+    centre_start: Vec3,
+    axis: Vec3,
+    n1: Vec3,
+    n2: Vec3,
+    radius: f64,
+    plane_point: Vec3,
+    plane_normal: Vec3,
+    tol: Tol,
+    segments: usize,
+) -> Result<Vec<Vec3>, FilletError> {
+    let (side, sweep) = radial_frame(n1, n2)?;
+    (0..=segments)
+        .map(|k| {
+            conic_point(
+                centre_start,
+                axis,
+                n1,
+                side,
+                radius,
+                plane_point,
+                plane_normal,
+                sweep * k as f64 / segments as f64,
+                tol,
+            )
+        })
+        .collect::<Result<Vec<Vec3>, FilletError>>()
+}
+
+/// Segment count for one conic: the arc count, doubled (capped at
+/// [`MAX_ARC_SEGMENTS`]) while a chord's midpoint deviation from the
+/// true conic exceeds a quarter tolerance. The deviation is sampled at
+/// the doubled resolution, whose odd points are the exact midpoints.
+#[allow(clippy::too_many_arguments)]
+fn conic_segment_count(
+    centre_start: Vec3,
+    axis: Vec3,
+    n1: Vec3,
+    n2: Vec3,
+    radius: f64,
+    plane_point: Vec3,
+    plane_normal: Vec3,
+    tol: Tol,
+) -> Result<usize, FilletError> {
+    let (_, sweep) = radial_frame(n1, n2)?;
+    let mut segments = arc_segment_count(sweep, radius, tol);
+    loop {
+        if segments >= MAX_ARC_SEGMENTS {
+            return Ok(MAX_ARC_SEGMENTS);
+        }
+        let coarse = conic_points_with_segments(
+            centre_start,
+            axis,
+            n1,
+            n2,
+            radius,
+            plane_point,
+            plane_normal,
+            tol,
+            segments,
+        )?;
+        let fine = conic_points_with_segments(
+            centre_start,
+            axis,
+            n1,
+            n2,
+            radius,
+            plane_point,
+            plane_normal,
+            tol,
+            segments * 2,
+        )?;
+        let worst = (0..segments)
+            .map(|k| point_segment_distance(fine[2 * k + 1], coarse[k], coarse[k + 1]))
+            .fold(0.0f64, f64::max);
+        if worst <= tol.len / 4.0 {
+            return Ok(segments);
+        }
+        segments = (segments * 2).min(MAX_ARC_SEGMENTS);
+    }
+}
+
+/// The plane trimming the removal tool (and the fillet) at one edge end:
+/// the endpoint face's own surface and sense, or a perpendicular plane
+/// through the vertex when no other face meets the vertex.
+struct EndCap {
+    plane_point: Vec3,
+    /// Unit normal of the stored plane (not necessarily outward).
+    plane_normal: Vec3,
+    surface: SurfaceGeom,
+    same_sense: bool,
+}
+
 /// Build the corner-removal prism for one convex edge.
 ///
-/// Vertices: `0=P_start, 1=T1_start, 2=T2_start, 3=P_end, 4=T1_end, 5=T2_end`
-/// where `P` is on the edge line and `T1`/`T2` are the tangent points in the
-/// two faces. Faces: two planar rectangles in the adjacent face planes, two
-/// planar end caps, and the cylindrical fillet face (arc of radius `r` about
-/// the centre line inside the material). Face orderings below assume the
-/// caller ordered the faces so `(a1 x a2) . e < 0`, which holds for the box
-/// pattern and every rigid rotation of it.
+/// Vertices: `0=P_start, 1=Q1_start, 2=Q2_start, 3=P_end, 4=Q1_end,
+/// 5=Q2_end` where `P` is on the edge line and `Q1`/`Q2` are the points
+/// where the two tangent lines meet the endpoint planes (the tangent
+/// points themselves when those planes are perpendicular to the edge).
+/// Faces: two planar quadrilaterals in the adjacent face planes, two
+/// planar end caps in the endpoint planes, and the cylindrical fillet
+/// face (radius `r` about the centre line inside the material), bounded
+/// at each end by the plane–cylinder conic through the `Q` points — a
+/// circular arc for a perpendicular plane, an elliptical arc otherwise.
+/// Face orderings below assume the caller ordered the faces so
+/// `(a1 x a2) . e < 0`, which holds for the box pattern and every rigid
+/// rotation of it. `mid_start`/`mid_end` are the conic midpoints (at
+/// half sweep), used to orient the elliptical arcs.
 #[allow(clippy::too_many_arguments)]
 fn removal_tool(
     start: Vec3,
@@ -220,15 +432,18 @@ fn removal_tool(
     centre_offset: Vec3,
     radius: f64,
     tol: Tol,
+    start_cap: &EndCap,
+    end_cap: &EndCap,
+    t1_start: Vec3,
+    t2_start: Vec3,
+    t1_end: Vec3,
+    t2_end: Vec3,
+    mid_start: Vec3,
+    mid_end: Vec3,
 ) -> Result<Brep, FilletError> {
     let n1 = first.normal;
     let n2 = second.normal;
     let centre_start = start + centre_offset;
-    let centre_end = end + centre_offset;
-    let t1_start = centre_start + n1 * radius;
-    let t2_start = centre_start + n2 * radius;
-    let t1_end = centre_end + n1 * radius;
-    let t2_end = centre_end + n2 * radius;
 
     let mut builder = BrepBuilder::new();
     let points = [start, t1_start, t2_start, end, t1_end, t2_end];
@@ -267,38 +482,97 @@ fn removal_tool(
     let e_t2_ax = line_edge(&mut builder, t2_s, t2_e, points[2], points[5])?;
     let e_p_ax = line_edge(&mut builder, p_s, p_e, points[0], points[3])?;
 
-    // Arc edges: circle in the plane perpendicular to the edge, from T1 to T2
-    // along the minor arc facing the edge. The frame starts at the T1 radial
-    // and turns toward the T2 radial, so T1 is at t=0 and T2 at t=arc.
-    let arc = |builder: &mut BrepBuilder,
-               centre: Vec3,
-               from_v: VertexId,
-               to_v: VertexId,
-               from_p: Vec3,
-               to_p: Vec3|
+    // Trim edges where the cylinder meets an endpoint plane, from Q1 to
+    // Q2 along the minor arc facing the edge vertex. A plane
+    // perpendicular to the edge gives the circular arc of the original
+    // slice (frame from the Q1 radial toward Q2, so Q1 is at t=0 and Q2
+    // at t=sweep). A slanted plane gives an ellipse: its centre is where
+    // the centre line pierces the plane, its minor semi-axis (length r)
+    // lies along the in-plane direction perpendicular to the edge, and
+    // its major semi-axis (length r/|axis.m|) lies along the in-plane
+    // component of the edge direction. The frame is flipped when needed
+    // so the parameter runs from Q1 through the conic midpoint to Q2.
+    #[allow(clippy::too_many_arguments)]
+    let conic_edge = |builder: &mut BrepBuilder,
+                      cap: &EndCap,
+                      from_v: VertexId,
+                      to_v: VertexId,
+                      from_p: Vec3,
+                      to_p: Vec3,
+                      mid_p: Vec3|
      -> Result<plumb_topo::EdgeId, FilletError> {
-        let radial1 = n1;
-        let radial2 = n2;
-        let dot = radial1.dot(radial2).clamp(-1.0, 1.0);
-        let side = (radial2 - radial1 * dot)
+        let m = cap.plane_normal;
+        let centre = axis_plane_point(centre_start, axis, cap.plane_point, m, tol)?;
+        let cos_plane = axis.dot(m);
+        if cos_plane.abs() >= 1.0 - tol.ang {
+            let dot = n1.dot(n2).clamp(-1.0, 1.0);
+            let side = (n2 - n1 * dot)
+                .normalized()
+                .ok_or(FilletError::DegenerateEdge)?;
+            let circle = Circle {
+                center: centre,
+                u_axis: n1,
+                v_axis: side,
+                radius,
+            };
+            let sweep = dot.acos();
+            if (circle.eval(0.0) - from_p).length() > tol.len * 4.0
+                || (circle.eval(sweep) - to_p).length() > tol.len * 4.0
+            {
+                return Err(FilletError::DegenerateEdge);
+            }
+            let curve = builder.add_curve(CurveGeom::Circle(circle));
+            return Ok(builder.add_edge(curve, from_v, to_v, 0.0, sweep, tol.len));
+        }
+        let major_dir = (axis - m * cos_plane)
             .normalized()
             .ok_or(FilletError::DegenerateEdge)?;
-        let circle = Circle {
-            center: centre,
-            u_axis: radial1,
-            v_axis: side,
-            radius,
+        let mut minor_dir = m
+            .cross(major_dir)
+            .normalized()
+            .ok_or(FilletError::DegenerateEdge)?;
+        let major = radius / cos_plane.abs();
+        let wrap_pi = |angle: f64| {
+            (angle + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
         };
-        let sweep = dot.acos();
-        if (circle.eval(sweep) - to_p).length() > tol.len {
+        let eccentric = |minor: Vec3, point: Vec3| {
+            ((point - centre).dot(minor) / radius).atan2((point - centre).dot(major_dir) / major)
+        };
+        let t_mid = eccentric(minor_dir, mid_p);
+        let t_from = eccentric(minor_dir, from_p);
+        if wrap_pi(t_mid - t_from) < 0.0 {
+            minor_dir = -minor_dir;
+        }
+        let ellipse = Ellipse {
+            center: centre,
+            u_axis: major_dir,
+            v_axis: minor_dir,
+            a: major,
+            b: radius,
+        };
+        let t0 = eccentric(minor_dir, from_p);
+        let delta = wrap_pi(eccentric(minor_dir, to_p) - t0);
+        if delta <= 0.0 {
             return Err(FilletError::DegenerateEdge);
         }
-        let _ = from_p;
-        let curve = builder.add_curve(CurveGeom::Circle(circle));
-        Ok(builder.add_edge(curve, from_v, to_v, 0.0, sweep, tol.len))
+        if (ellipse.eval(t0) - from_p).length() > tol.len * 4.0
+            || (ellipse.eval(t0 + delta) - to_p).length() > tol.len * 4.0
+        {
+            return Err(FilletError::DegenerateEdge);
+        }
+        let curve = builder.add_curve(CurveGeom::Ellipse(ellipse));
+        Ok(builder.add_edge(curve, from_v, to_v, t0, t0 + delta, tol.len))
     };
-    let arc_s = arc(&mut builder, centre_start, t1_s, t2_s, t1_start, t2_start)?;
-    let arc_e = arc(&mut builder, centre_end, t1_e, t2_e, t1_end, t2_end)?;
+    let arc_s = conic_edge(
+        &mut builder,
+        start_cap,
+        t1_s,
+        t2_s,
+        t1_start,
+        t2_start,
+        mid_start,
+    )?;
+    let arc_e = conic_edge(&mut builder, end_cap, t1_e, t2_e, t1_end, t2_end, mid_end)?;
 
     let mut face_ids = Vec::with_capacity(5);
 
@@ -337,18 +611,15 @@ fn removal_tool(
     ]);
     face_ids.push(builder.add_face(cyl_surface, false, &[cyl_loop], tol.len));
 
-    // End caps, perpendicular to the edge at its endpoints.
-    let start_surface = builder.add_surface(SurfaceGeom::Plane(
-        Plane::from_normal(start, -axis).ok_or(FilletError::DegenerateEdge)?,
-    ));
+    // End caps in the endpoint planes (perpendicular to the edge only in
+    // the original box/prism slice).
+    let start_surface = builder.add_surface(start_cap.surface);
     let start_loop = builder.add_loop(&[(e_pt1_s, true), (arc_s, true), (e_pt2_s, false)]);
-    face_ids.push(builder.add_face(start_surface, true, &[start_loop], tol.len));
+    face_ids.push(builder.add_face(start_surface, start_cap.same_sense, &[start_loop], tol.len));
 
-    let end_surface = builder.add_surface(SurfaceGeom::Plane(
-        Plane::from_normal(end, axis).ok_or(FilletError::DegenerateEdge)?,
-    ));
+    let end_surface = builder.add_surface(end_cap.surface);
     let end_loop = builder.add_loop(&[(e_pt2_e, true), (arc_e, false), (e_pt1_e, false)]);
-    face_ids.push(builder.add_face(end_surface, true, &[end_loop], tol.len));
+    face_ids.push(builder.add_face(end_surface, end_cap.same_sense, &[end_loop], tol.len));
 
     builder.add_shell(&face_ids, true);
     let tool = builder.finish().map_err(|_| FilletError::DegenerateEdge)?;
@@ -409,40 +680,15 @@ fn clip_keep(polygon: &[Vec3], plane_point: Vec3, keep_dir: Vec3) -> Vec<Vec3> {
 /// Cap on arc sample segments in assembled fillet faces.
 const MAX_ARC_SEGMENTS: usize = 256;
 
-/// Sample points along the fillet arc from `centre + n1*r` to
-/// `centre + n2*r`, endpoints included. Segment count keeps the chord
-/// sagitta at or below a quarter of the model tolerance.
-fn arc_points(
-    centre: Vec3,
-    n1: Vec3,
-    n2: Vec3,
-    radius: f64,
-    tol: Tol,
-) -> Result<Vec<Vec3>, FilletError> {
-    let dot = n1.dot(n2).clamp(-1.0, 1.0);
-    let side = (n2 - n1 * dot)
-        .normalized()
-        .ok_or(FilletError::DegenerateEdge)?;
-    let sweep = dot.acos();
-    let ratio = (tol.len / 4.0) / radius;
-    let max_theta = if ratio >= 1.0 {
-        std::f64::consts::PI
-    } else {
-        2.0 * (1.0 - ratio).acos()
-    };
-    let segments = ((sweep / max_theta).ceil() as usize).clamp(1, MAX_ARC_SEGMENTS);
-    Ok((0..=segments)
-        .map(|k| {
-            let theta = sweep * k as f64 / segments as f64;
-            centre + (n1 * theta.cos() + side * theta.sin()) * radius
-        })
-        .collect())
-}
-
 /// Cut the corner at `vertex` off an endpoint face outline: the tangent
 /// points `t1`/`t2` lie on the outline, and the chain between them passing
-/// through `vertex` is replaced by the arc points (`arc_t1_to_t2` given in
-/// tangent order, endpoints included).
+/// through `vertex` is replaced by the trim points (`arc_t1_to_t2` given in
+/// tangent order, endpoints included; a circular arc for a perpendicular
+/// endpoint plane, the plane–cylinder conic otherwise). Every station on
+/// the corner chain between `t1` and `vertex` (resp. `vertex` and `t2`)
+/// must lie on that straight segment: a bend there means a tangent point
+/// fell past the next endpoint-face vertex, where the fillet would need
+/// a further corner patch, so the config is rejected as degenerate.
 fn corner_cut_outline(
     outline: &[Vec3],
     vertex: Vec3,
@@ -515,6 +761,36 @@ fn corner_cut_outline(
         }
     }
     let step: i32 = if forward_passes_vertex { -1 } else { 1 };
+    // Corner-chain collinearity guard (see the doc comment): walk from
+    // t1 opposite to the long way around and check both halves.
+    let corner_step: i32 = -step;
+    let mut corner_chain: Vec<usize> = vec![i_t1];
+    let mut index = i_t1 as i32;
+    loop {
+        index = (index + corner_step).rem_euclid(m);
+        corner_chain.push(index as usize);
+        if index as usize == i_t2 {
+            break;
+        }
+        if corner_chain.len() > stations.len() + 1 {
+            return Err(FilletError::DegenerateEdge);
+        }
+    }
+    let vertex_at = corner_chain
+        .iter()
+        .position(|&station| station == i_vertex)
+        .ok_or(FilletError::DegenerateEdge)?;
+    let vertex_station = stations[i_vertex].1;
+    for &station in &corner_chain[1..vertex_at] {
+        if point_segment_distance(stations[station].1, t1, vertex_station) > tol.len * 4.0 {
+            return Err(FilletError::DegenerateEdge);
+        }
+    }
+    for &station in &corner_chain[vertex_at + 1..corner_chain.len() - 1] {
+        if point_segment_distance(stations[station].1, vertex_station, t2) > tol.len * 4.0 {
+            return Err(FilletError::DegenerateEdge);
+        }
+    }
     let mut out: Vec<Vec3> = Vec::new();
     let mut index = i_t1 as i32;
     out.push(stations[index as usize].1);
@@ -558,6 +834,12 @@ fn corner_cut_outline(
 /// The edge must be shared by exactly two planar faces whose dihedral is
 /// convex, and both tangent points (at distance `r / tan(phi/2)` from the edge
 /// along each face, `phi` the interior dihedral) must lie within the faces.
+/// Faces at the edge endpoints must be planar, coplanar at each end, and
+/// not parallel to the edge; they may be slanted to it at any dihedral,
+/// in which case the cylinder is trimmed by the plane–cylinder conic
+/// (sampled) rather than by a circular arc, and the tangent/plane
+/// intersections must lie on the boundary edges incident to the
+/// endpoints.
 ///
 /// # Errors
 ///
@@ -688,46 +970,6 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     }
     let centre_offset = normal_sum * (-2.0 * radius / sum_length_squared);
     let centre_start = start + centre_offset;
-    let tangents: [(Vec3, Vec3, &AdjacentFace); 2] = [
-        (
-            centre_start + first_face.normal * radius,
-            centre_start + axis * length + first_face.normal * radius,
-            first_face,
-        ),
-        (
-            centre_start + second_face.normal * radius,
-            centre_start + axis * length + second_face.normal * radius,
-            second_face,
-        ),
-    ];
-
-    //Tangent extents: the tangent segments (at both axial ends on the face
-    // boundary, and mid-edge strictly inside) must lie in their faces.
-    for (t_start, t_end, face) in &tangents {
-        let plane = face.surface.as_plane().expect("checked planar");
-        let project = |point: Vec3| {
-            let rel = point - plane.origin;
-            Vec2::new(rel.dot(plane.u_axis), rel.dot(plane.v_axis))
-        };
-        let outline2d: Vec<Vec2> = face.outline.iter().map(|&p| project(p)).collect();
-        let tangent_length = (*t_start - start).dot(face.inward);
-        if !(tangent_length > tol.len) {
-            return Err(FilletError::DegenerateEdge);
-        }
-        for point in [t_start, t_end] {
-            let uv = project(*point);
-            if distance_to_outline(uv, &outline2d) > tol.len && !point_in_outline(uv, &outline2d) {
-                return Err(FilletError::RadiusTooLarge { radius });
-            }
-        }
-        let mid = (*t_start + *t_end) * 0.5;
-        let uv_mid = project(mid);
-        if distance_to_outline(uv_mid, &outline2d) <= tol.len
-            || !point_in_outline(uv_mid, &outline2d)
-        {
-            return Err(FilletError::RadiusTooLarge { radius });
-        }
-    }
 
     // Order the faces so the tool's loop pattern (documented on
     // `removal_tool`) is outward.
@@ -736,30 +978,6 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     } else {
         (first_face, second_face)
     };
-
-    let tool = removal_tool(start, end, axis, first, second, centre_offset, radius, tol)?;
-
-    // Assemble the result from face pieces and stitch them with the exact
-    // tool's cylindrical surface. A direct arrangement difference was tried
-    // first: the tangent seams where the cylinder meets the adjacent planes
-    // have no sign change for the marching intersector to seed, and the
-    // coincident end-cap planes leave sliver pieces that fail stitching
-    // with overused edges. The pieces here are exact instead: adjacent
-    // faces clipped at their tangent lines, endpoint faces (perpendicular
-    // to the edge, as on a box or prism) with the corner cut off along the
-    // arc, all other faces unchanged, plus the cylindrical fillet face.
-    let centre_end = centre_start + axis * length;
-    let t1_start = centre_start + first.normal * radius;
-    let t2_start = centre_start + second.normal * radius;
-    let t1_end = centre_end + first.normal * radius;
-    let t2_end = centre_end + second.normal * radius;
-    let arc_start = arc_points(centre_start, first.normal, second.normal, radius, tol)?;
-    let arc_end = arc_points(centre_end, first.normal, second.normal, radius, tol)?;
-    let cylinder_surface_id = tool
-        .surfaces
-        .iter()
-        .position(|surface| matches!(surface, SurfaceGeom::Cylinder(_)))
-        .ok_or(FilletError::DegenerateEdge)? as u32;
 
     // Faces incident to either edge endpoint (other than the adjacent two
     // are endpoint faces whose corner the fillet cuts off).
@@ -787,6 +1005,257 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     };
     let at_start = incident(edge_ref.v0);
     let at_end = incident(edge_ref.v1);
+
+    // The plane trimming the fillet at one end: the (single) plane of the
+    // endpoint faces there, perpendicular to the edge only when no other
+    // face meets the vertex. All endpoint faces at an end must be
+    // coplanar with it, planar, and not parallel to the edge — a plane
+    // parallel to the edge would cut the cylinder in generators, not a
+    // conic corner trim.
+    let collect_cap = |flags: &[bool],
+                       vertex_point: Vec3,
+                       fallback_normal: Vec3|
+     -> Result<EndCap, FilletError> {
+        let mut cap: Option<EndCap> = None;
+        for (index, face) in brep.faces.iter().enumerate() {
+            if !flags[index] || index == first.index || index == second.index {
+                continue;
+            }
+            let surface = *brep
+                .surface(face.surface)
+                .ok_or(FilletError::DanglingReference)?;
+            let plane = surface.as_plane().ok_or(FilletError::DegenerateEdge)?;
+            let plane_normal = plane.normal();
+            if plane_normal.dot(axis).abs() <= tol.ang {
+                return Err(FilletError::DegenerateEdge);
+            }
+            match &cap {
+                None => {
+                    cap = Some(EndCap {
+                        plane_point: vertex_point,
+                        plane_normal,
+                        surface,
+                        same_sense: face.same_sense,
+                    });
+                }
+                Some(existing) => {
+                    if existing.plane_normal.dot(plane_normal).abs() < 1.0 - tol.ang {
+                        return Err(FilletError::DegenerateEdge);
+                    }
+                }
+            }
+        }
+        match cap {
+            Some(cap) => Ok(cap),
+            None => Ok(EndCap {
+                plane_point: vertex_point,
+                plane_normal: fallback_normal,
+                surface: SurfaceGeom::Plane(
+                    Plane::from_normal(vertex_point, fallback_normal)
+                        .ok_or(FilletError::DegenerateEdge)?,
+                ),
+                same_sense: true,
+            }),
+        }
+    };
+    let start_cap = collect_cap(&at_start, start, -axis)?;
+    let end_cap = collect_cap(&at_end, end, axis)?;
+
+    // Tangent points where the fillet meets the endpoint planes: the
+    // intersections of the two tangent lines with those planes (the
+    // axial tangent points of the perpendicular slice when the planes
+    // are perpendicular). These are the ends of the tangent segments
+    // in the adjacent faces and the endpoints of the conic trims.
+    let t1_start = tangent_plane_point(
+        centre_start,
+        axis,
+        first.normal,
+        radius,
+        start_cap.plane_point,
+        start_cap.plane_normal,
+        tol,
+    )?;
+    let t2_start = tangent_plane_point(
+        centre_start,
+        axis,
+        second.normal,
+        radius,
+        start_cap.plane_point,
+        start_cap.plane_normal,
+        tol,
+    )?;
+    let t1_end = tangent_plane_point(
+        centre_start,
+        axis,
+        first.normal,
+        radius,
+        end_cap.plane_point,
+        end_cap.plane_normal,
+        tol,
+    )?;
+    let t2_end = tangent_plane_point(
+        centre_start,
+        axis,
+        second.normal,
+        radius,
+        end_cap.plane_point,
+        end_cap.plane_normal,
+        tol,
+    )?;
+    let tangents: [(Vec3, Vec3, &AdjacentFace); 2] =
+        [(t1_start, t1_end, first), (t2_start, t2_end, second)];
+
+    // Tangent extents: the tangent segments (at both endpoint planes on
+    // the face boundary, and mid-edge strictly inside) must lie in their
+    // faces.
+    for (t_start, t_end, face) in &tangents {
+        let plane = face.surface.as_plane().expect("checked planar");
+        let project = |point: Vec3| {
+            let rel = point - plane.origin;
+            Vec2::new(rel.dot(plane.u_axis), rel.dot(plane.v_axis))
+        };
+        let outline2d: Vec<Vec2> = face.outline.iter().map(|&p| project(p)).collect();
+        let tangent_length = (*t_start - start).dot(face.inward);
+        if !(tangent_length > tol.len) {
+            return Err(FilletError::DegenerateEdge);
+        }
+        for point in [t_start, t_end] {
+            let uv = project(*point);
+            if distance_to_outline(uv, &outline2d) > tol.len && !point_in_outline(uv, &outline2d) {
+                return Err(FilletError::RadiusTooLarge { radius });
+            }
+        }
+        let mid = (*t_start + *t_end) * 0.5;
+        let uv_mid = project(mid);
+        if distance_to_outline(uv_mid, &outline2d) <= tol.len
+            || !point_in_outline(uv_mid, &outline2d)
+        {
+            return Err(FilletError::RadiusTooLarge { radius });
+        }
+    }
+
+    // Trim chains where the cylinder meets the endpoint planes: the
+    // sampled plane–cylinder conics from the first tangent point to the
+    // second (circular arcs for perpendicular planes). Both ends share
+    // one segment count (the larger of the two needs) so the cylinder
+    // face zips between equal-density chains at both ends, as in the
+    // perpendicular slice.
+    let segments = conic_segment_count(
+        centre_start,
+        axis,
+        first.normal,
+        second.normal,
+        radius,
+        start_cap.plane_point,
+        start_cap.plane_normal,
+        tol,
+    )?
+    .max(conic_segment_count(
+        centre_start,
+        axis,
+        first.normal,
+        second.normal,
+        radius,
+        end_cap.plane_point,
+        end_cap.plane_normal,
+        tol,
+    )?);
+    let chain_start = conic_points_with_segments(
+        centre_start,
+        axis,
+        first.normal,
+        second.normal,
+        radius,
+        start_cap.plane_point,
+        start_cap.plane_normal,
+        tol,
+        segments,
+    )?;
+    let chain_end = conic_points_with_segments(
+        centre_start,
+        axis,
+        first.normal,
+        second.normal,
+        radius,
+        end_cap.plane_point,
+        end_cap.plane_normal,
+        tol,
+        segments,
+    )?;
+    for (chain_point, tangent_point) in [
+        (chain_start[0], t1_start),
+        (
+            *chain_start.last().ok_or(FilletError::DegenerateEdge)?,
+            t2_start,
+        ),
+        (chain_end[0], t1_end),
+        (
+            *chain_end.last().ok_or(FilletError::DegenerateEdge)?,
+            t2_end,
+        ),
+    ] {
+        if chain_point.distance(tangent_point) > tol.len * 4.0 {
+            return Err(FilletError::DegenerateEdge);
+        }
+    }
+    let (side, sweep) = radial_frame(first.normal, second.normal)?;
+    let mid_start = conic_point(
+        centre_start,
+        axis,
+        first.normal,
+        side,
+        radius,
+        start_cap.plane_point,
+        start_cap.plane_normal,
+        sweep * 0.5,
+        tol,
+    )?;
+    let mid_end = conic_point(
+        centre_start,
+        axis,
+        first.normal,
+        side,
+        radius,
+        end_cap.plane_point,
+        end_cap.plane_normal,
+        sweep * 0.5,
+        tol,
+    )?;
+
+    let tool = removal_tool(
+        start,
+        end,
+        axis,
+        first,
+        second,
+        centre_offset,
+        radius,
+        tol,
+        &start_cap,
+        &end_cap,
+        t1_start,
+        t2_start,
+        t1_end,
+        t2_end,
+        mid_start,
+        mid_end,
+    )?;
+
+    // Assemble the result from face pieces and stitch them with the exact
+    // tool's cylindrical surface. A direct arrangement difference was tried
+    // first: the tangent seams where the cylinder meets the adjacent planes
+    // have no sign change for the marching intersector to seed, and the
+    // coincident end-cap planes leave sliver pieces that fail stitching
+    // with overused edges. The pieces here are exact instead: adjacent
+    // faces clipped at their tangent lines, endpoint faces with the corner
+    // cut off along the trim conic (an arc for perpendicular planes, the
+    // sampled ellipse otherwise), all other faces unchanged, plus the
+    // cylindrical fillet face.
+    let cylinder_surface_id = tool
+        .surfaces
+        .iter()
+        .position(|surface| matches!(surface, SurfaceGeom::Cylinder(_)))
+        .ok_or(FilletError::DegenerateEdge)? as u32;
 
     let mut pieces: Vec<Polygon> = Vec::with_capacity(brep.faces.len() + 1);
     for (index, face) in brep.faces.iter().enumerate() {
@@ -845,16 +1314,14 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
             if at_start[index] && at_end[index] {
                 return Err(FilletError::DegenerateEdge);
             }
-            let plane = surface.as_plane().ok_or(FilletError::DegenerateEdge)?;
-            if plane.normal().dot(axis).abs() < 1.0 - tol.ang {
-                // Slanted endpoint face: the corner patch where the fillet
-                // meets it is beyond this slice.
-                return Err(FilletError::DegenerateEdge);
-            }
+            // Planar endpoint face, already checked coplanar with the
+            // end cap above; its corner is cut along the trim chain in
+            // its own plane (conic samples, on the cylinder exactly).
+            let _plane = surface.as_plane().ok_or(FilletError::DegenerateEdge)?;
             let (vertex_point, t1_point, t2_point, arc) = if at_start[index] {
-                (start, t1_start, t2_start, &arc_start)
+                (start, t1_start, t2_start, &chain_start)
             } else {
-                (end, t1_end, t2_end, &arc_end)
+                (end, t1_end, t2_end, &chain_end)
             };
             let outline = loop_outline(brep, face.loops[0], tol)?;
             let cut = corner_cut_outline(&outline, vertex_point, t1_point, t2_point, arc, tol)?;
@@ -873,19 +1340,19 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     // coincide with the end faces' diagonals). Equal density keeps the
     // zip local. Stitch T-junction resolution inserts these points into
     // the adjacent faces' tangent edges automatically.
-    let axial_segments = arc_start.len() - 1;
+    let axial_segments = chain_start.len() - 1;
     let mut cylinder_verts: Vec<Vec3> = vec![t1_start];
     for k in 1..=axial_segments {
         cylinder_verts.push(t1_start.lerp(t1_end, k as f64 / axial_segments as f64));
     }
-    cylinder_verts.extend(arc_end.iter().skip(1).copied());
+    cylinder_verts.extend(chain_end.iter().skip(1).copied());
     for k in (0..axial_segments).rev() {
         cylinder_verts.push(t2_start.lerp(t2_end, k as f64 / axial_segments as f64));
     }
-    for point in arc_start
+    for point in chain_start
         .iter()
         .skip(1)
-        .take(arc_start.len().saturating_sub(2))
+        .take(chain_start.len().saturating_sub(2))
         .rev()
     {
         cylinder_verts.push(*point);
@@ -1021,6 +1488,202 @@ mod tests {
         );
     }
 
+    /// Square prism capped by two parallel planes at 45 degrees to the
+    /// prism axis: a 2x2 square cross-section extruded along Z,
+    /// intersected with a slab rotated 45 degrees about X (thickness 4
+    /// along its rotated normal, so its faces are `z - y = +/-2*sqrt(2)`).
+    /// The long edge at (1, 1) therefore runs from z = 1 - 2*sqrt(2) to
+    /// z = 1 + 2*sqrt(2), length 4*sqrt(2), between slanted end faces.
+    fn slanted_end_prism() -> Brep {
+        let profile = [
+            Vec2::new(-1.0, -1.0),
+            Vec2::new(1.0, -1.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(-1.0, 1.0),
+        ];
+        let prism = crate::features::extrude_wire(&profile, 10.0, Tol::STANDARD)
+            .expect("prism")
+            .transformed(plumb_math::Transform::from_parts(
+                plumb_math::Quat::IDENTITY,
+                Vec3::new(0.0, 0.0, -5.0),
+                1.0,
+            ));
+        let slab = box_brep(Vec3::new(8.0, 8.0, 4.0))
+            .expect("slab")
+            .transformed(plumb_math::Transform::from_parts(
+                plumb_math::Quat::from_axis_angle(Vec3::X, std::f64::consts::FRAC_PI_4),
+                Vec3::ZERO,
+                1.0,
+            ));
+        crate::bsp::boolean_solids(
+            &prism,
+            &slab,
+            crate::bsp::BooleanOp::Intersection,
+            Tol::STANDARD,
+        )
+        .expect("slanted prism")
+    }
+
+    fn slanted_edge_endpoints() -> (Vec3, Vec3) {
+        let dz = 2.0 * std::f64::consts::SQRT_2;
+        (Vec3::new(1.0, 1.0, 1.0 - dz), Vec3::new(1.0, 1.0, 1.0 + dz))
+    }
+
+    /// Analytic volume of the slanted prism after filleting its long
+    /// edge at radius `r`. The end planes are parallel, so the removal
+    /// tool is the usual cross-section (square minus quarter disk)
+    /// swept between them: by Cavalieri its volume is that area times
+    /// the axial distance between the planes, which is exactly the
+    /// edge length 4*sqrt(2) (and likewise the prism volume is its
+    /// 2x2 cross-section times the same length).
+    fn slanted_expected_volume(radius: f64) -> f64 {
+        let edge_length = 4.0 * std::f64::consts::SQRT_2;
+        let removed_area = radius * radius - std::f64::consts::PI * radius * radius / 4.0;
+        4.0 * edge_length - removed_area * edge_length
+    }
+
+    /// Square prism capped by two non-parallel slanted planes: bottom
+    /// `z - y = -2*sqrt(2)` (45 degrees, as in [`slanted_end_prism`])
+    /// and top `z + 0.5*y = 6`, each from intersecting with a large
+    /// rotated slab whose far face lies outside the prism. The long
+    /// edge at (1, 1) runs from z = 1 - 2*sqrt(2) to z = 5.5.
+    fn nonparallel_slanted_prism() -> Brep {
+        let profile = [
+            Vec2::new(-1.0, -1.0),
+            Vec2::new(1.0, -1.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(-1.0, 1.0),
+        ];
+        let prism = crate::features::extrude_wire(&profile, 20.0, Tol::STANDARD)
+            .expect("prism")
+            .transformed(plumb_math::Transform::from_parts(
+                plumb_math::Quat::IDENTITY,
+                Vec3::new(0.0, 0.0, -10.0),
+                1.0,
+            ));
+        // Bottom slab: 30 thick along m_b, its near face at m_b.p = -2.
+        let m_b = Vec3::new(
+            0.0,
+            -std::f64::consts::FRAC_1_SQRT_2,
+            std::f64::consts::FRAC_1_SQRT_2,
+        );
+        let bottom_slab = box_brep(Vec3::new(40.0, 40.0, 30.0))
+            .expect("bottom slab")
+            .transformed(plumb_math::Transform::from_parts(
+                plumb_math::Quat::from_axis_angle(Vec3::X, std::f64::consts::FRAC_PI_4),
+                m_b * 13.0,
+                1.0,
+            ));
+        // Top slab: 30 thick along m_t, its near face at m_t.p = 6/sqrt(1.25).
+        let m_t = Vec3::new(0.0, 0.5, 1.0).normalized().expect("unit normal");
+        let plane_d = 6.0 / 1.25_f64.sqrt();
+        let top_slab = box_brep(Vec3::new(40.0, 40.0, 30.0))
+            .expect("top slab")
+            .transformed(plumb_math::Transform::from_parts(
+                plumb_math::Quat::from_axis_angle(Vec3::X, -(0.5_f64).atan()),
+                m_t * (plane_d - 15.0),
+                1.0,
+            ));
+        let lower = crate::bsp::boolean_solids(
+            &prism,
+            &bottom_slab,
+            crate::bsp::BooleanOp::Intersection,
+            Tol::STANDARD,
+        )
+        .expect("bottom cut");
+        crate::bsp::boolean_solids(
+            &lower,
+            &top_slab,
+            crate::bsp::BooleanOp::Intersection,
+            Tol::STANDARD,
+        )
+        .expect("top cut")
+    }
+
+    /// Analytic volume of [`nonparallel_slanted_prism`] filleted at
+    /// radius `r` (90-degree edge, tangent distance `r`). The removal
+    /// is the integral over the usual square-minus-quarter-disk region
+    /// `D` of the axial length between the planes,
+    /// `(6 + 2*sqrt(2)) - 1.5*y`, i.e. `C*A(D) - 1.5*first moment of D
+    /// in y`; the prism volume is the same integral over the square.
+    fn nonparallel_expected_volume(radius: f64) -> f64 {
+        let r = radius;
+        let c0 = 6.0 + 2.0 * std::f64::consts::SQRT_2;
+        let area_d = r * r - std::f64::consts::PI * r * r / 4.0;
+        let moment_square = r * (1.0 - (1.0 - r) * (1.0 - r)) / 2.0;
+        let moment_quarter_disk =
+            (1.0 - r) * (std::f64::consts::PI * r * r / 4.0) + r * r * r / 3.0;
+        let moment_d = moment_square - moment_quarter_disk;
+        let original = 4.0 * c0;
+        original - (c0 * area_d - 1.5 * moment_d)
+    }
+
+    #[test]
+    fn nonparallel_slanted_ends_fillet_with_elliptical_corner_patches() {
+        let brep = nonparallel_slanted_prism();
+        let a = Vec3::new(1.0, 1.0, 1.0 - 2.0 * std::f64::consts::SQRT_2);
+        let b = Vec3::new(1.0, 1.0, 5.5);
+        let edge = find_edge_between(&brep, a, b);
+        let radius = 0.4;
+        let result = fillet_edge(&brep, edge, radius, Tol::STANDARD).expect("fillet");
+        validate(&result).expect("result must validate");
+        let expected = nonparallel_expected_volume(radius);
+        let actual = volume(&result);
+        assert!(
+            (actual - expected).abs() / expected < 1e-6,
+            "{actual} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn slanted_end_prism_edge_fillets_with_elliptical_corner_patch() {
+        let brep = slanted_end_prism();
+        // The fixture itself: cross-section 4 times edge length.
+        let fixture_expected = 16.0 * std::f64::consts::SQRT_2;
+        assert!(
+            (volume(&brep) - fixture_expected).abs() / fixture_expected < 1e-9,
+            "{} vs {fixture_expected}",
+            volume(&brep)
+        );
+        let (a, b) = slanted_edge_endpoints();
+        let edge = find_edge_between(&brep, a, b);
+        let radius = 0.4;
+        let result = fillet_edge(&brep, edge, radius, Tol::STANDARD).expect("fillet");
+        validate(&result).expect("result must validate");
+        let expected = slanted_expected_volume(radius);
+        let actual = volume(&result);
+        assert!(
+            (actual - expected).abs() / expected < 1e-6,
+            "{actual} vs {expected}"
+        );
+        assert!(
+            result
+                .surfaces
+                .iter()
+                .any(|surface| matches!(surface, SurfaceGeom::Cylinder(_))),
+            "fillet face must stay cylindrical"
+        );
+        // The end faces are slanted (their planes are not perpendicular
+        // to the edge), so the trim on them is an elliptical arc, not
+        // the perpendicular circular one: some planar face in the
+        // result must have a normal at 45 degrees to the edge axis.
+        assert!(
+            result.surfaces.iter().any(|surface| {
+                surface.as_plane().is_some_and(|plane| {
+                    (plane.normal().dot(Vec3::Z).abs() - std::f64::consts::FRAC_PI_4.cos()).abs()
+                        < 1e-9
+                })
+            }),
+            "slanted end faces must be retained"
+        );
+        let tol = Tol::new(1e-3, plumb_math::TOL_ANG); // numeric-const: coarse tolerance keeps the test fast
+        let mesh = tessellate(&result, tol).expect("tessellate");
+        assert!(
+            mesh.is_watertight(),
+            "filleted tessellation must be watertight"
+        );
+    }
+
     #[test]
     fn concave_edge_is_rejected_as_non_convex() {
         // L-shaped prism: the vertical edge at (1, 1) is reflex (270 degrees).
@@ -1058,6 +1721,159 @@ mod tests {
             fillet_edge(&brep, edge, f64::NAN, Tol::STANDARD),
             Err(FilletError::InvalidRadius { .. })
         ));
+    }
+
+    /// Phase 6 fillet case list (docs/EVAL_PROTOCOL.md, phase 6 row:
+    /// 100% of listed fillet cases). Every entry is an analytic-volume
+    /// success or a named rejection; the standalone tests above cover
+    /// the same geometries in narrative form.
+    #[test]
+    fn phase6_fillet_case_list() {
+        enum Expected {
+            Volume(f64),
+            RadiusTooLarge,
+            InvalidRadius,
+        }
+        struct Case {
+            name: &'static str,
+            brep: Brep,
+            a: Vec3,
+            b: Vec3,
+            radius: f64,
+            expected: Expected,
+        }
+        let unit_box = || box_brep(Vec3::splat(2.0)).expect("box");
+        let box_a = Vec3::new(1.0, 1.0, -1.0);
+        let box_b = Vec3::new(1.0, 1.0, 1.0);
+        let box_volume = |radius: f64| {
+            8.0 - (radius * radius - std::f64::consts::PI * radius * radius / 4.0) * 2.0
+        };
+
+        let wedge_profile = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(1.0, f64::sqrt(3.0)),
+        ];
+        let wedge =
+            crate::features::extrude_wire(&wedge_profile, 2.0, Tol::STANDARD).expect("wedge prism");
+        let wedge_radius = 0.3;
+        let wedge_tangent = wedge_radius / (std::f64::consts::FRAC_PI_6).tan();
+        let wedge_sector = 0.5 * wedge_radius * wedge_radius * (2.0 * std::f64::consts::PI / 3.0);
+        let wedge_volume =
+            f64::sqrt(3.0) * 2.0 - (wedge_tangent * wedge_radius - wedge_sector) * 2.0;
+
+        let (slanted_a, slanted_b) = slanted_edge_endpoints();
+        let cases = vec![
+            Case {
+                name: "box edge, 90 degrees, perpendicular ends",
+                brep: unit_box(),
+                a: box_a,
+                b: box_b,
+                radius: 0.4,
+                expected: Expected::Volume(box_volume(0.4)),
+            },
+            Case {
+                name: "wedge edge, 60 degrees, perpendicular ends",
+                brep: wedge,
+                a: Vec3::new(2.0, 0.0, 0.0),
+                b: Vec3::new(2.0, 0.0, 2.0),
+                radius: wedge_radius,
+                expected: Expected::Volume(wedge_volume),
+            },
+            Case {
+                name: "slanted-end prism, 90 degree edge, 45 degree ends",
+                brep: slanted_end_prism(),
+                a: slanted_a,
+                b: slanted_b,
+                radius: 0.4,
+                expected: Expected::Volume(slanted_expected_volume(0.4)),
+            },
+            Case {
+                name: "slanted-end prism, small radius",
+                brep: slanted_end_prism(),
+                a: slanted_a,
+                b: slanted_b,
+                radius: 0.15,
+                expected: Expected::Volume(slanted_expected_volume(0.15)),
+            },
+            Case {
+                name: "non-parallel slanted ends, 90 degree edge",
+                brep: nonparallel_slanted_prism(),
+                a: Vec3::new(1.0, 1.0, 1.0 - 2.0 * std::f64::consts::SQRT_2),
+                b: Vec3::new(1.0, 1.0, 5.5),
+                radius: 0.4,
+                expected: Expected::Volume(nonparallel_expected_volume(0.4)),
+            },
+            Case {
+                name: "box edge, radius beyond the faces",
+                brep: unit_box(),
+                a: box_a,
+                b: box_b,
+                radius: 2.5,
+                expected: Expected::RadiusTooLarge,
+            },
+            Case {
+                name: "slanted-end prism, radius beyond the faces",
+                brep: slanted_end_prism(),
+                a: slanted_a,
+                b: slanted_b,
+                radius: 2.5,
+                expected: Expected::RadiusTooLarge,
+            },
+            Case {
+                name: "box edge, zero radius",
+                brep: unit_box(),
+                a: box_a,
+                b: box_b,
+                radius: 0.0,
+                expected: Expected::InvalidRadius,
+            },
+            Case {
+                name: "box edge, NaN radius",
+                brep: unit_box(),
+                a: box_a,
+                b: box_b,
+                radius: f64::NAN,
+                expected: Expected::InvalidRadius,
+            },
+        ];
+        for case in &cases {
+            let edge = find_edge_between(&case.brep, case.a, case.b);
+            let outcome = fillet_edge(&case.brep, edge, case.radius, Tol::STANDARD);
+            match &case.expected {
+                Expected::Volume(expected) => {
+                    let result = outcome.unwrap_or_else(|error| {
+                        panic!("{}: fillet must succeed, got {error}", case.name)
+                    });
+                    validate(&result)
+                        .unwrap_or_else(|error| panic!("{}: invalid result {error:?}", case.name));
+                    let actual = volume(&result);
+                    assert!(
+                        (actual - expected).abs() / expected < 1e-6,
+                        "{}: {actual} vs {expected}",
+                        case.name
+                    );
+                    assert!(
+                        result
+                            .surfaces
+                            .iter()
+                            .any(|surface| matches!(surface, SurfaceGeom::Cylinder(_))),
+                        "{}: fillet face must stay cylindrical",
+                        case.name
+                    );
+                }
+                Expected::RadiusTooLarge => assert!(
+                    matches!(outcome, Err(FilletError::RadiusTooLarge { .. })),
+                    "{}: expected RadiusTooLarge, got {outcome:?}",
+                    case.name
+                ),
+                Expected::InvalidRadius => assert!(
+                    matches!(outcome, Err(FilletError::InvalidRadius { .. })),
+                    "{}: expected InvalidRadius, got {outcome:?}",
+                    case.name
+                ),
+            }
+        }
     }
 
     #[test]

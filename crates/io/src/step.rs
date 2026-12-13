@@ -1,10 +1,11 @@
 //! STEP AP214 export for the analytic subset of the B-rep.
 //!
 //! The writer emits a single `MANIFOLD_SOLID_BREP` per shell for closed
-//! manifold solids whose faces are planes or circular cylinders and whose
-//! edges are lines or circles. Any other surface or curve reachable from a
-//! shell is rejected with [`StepError::Unsupported`] before anything is
-//! written. See `docs/STEP.md` for the entity mapping and limits.
+//! manifold solids whose faces are planes, circular cylinders, cones,
+//! spheres or tori and whose edges are lines or circles. Any other surface
+//! or curve reachable from a shell is rejected with
+//! [`StepError::Unsupported`] before anything is written. See
+//! `docs/STEP.md` for the entity mapping and limits.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -177,7 +178,7 @@ fn finite(v: Vec3) -> bool {
     v.is_finite()
 }
 
-/// Reject reachable geometry outside the plane/cylinder + line/circle subset.
+/// Reject reachable geometry outside the analytic + line/circle subset.
 fn validate_geometry(brep: &Brep, used: &Used) -> Result<(), StepError> {
     for &index in &used.vertices {
         if !finite(brep.vertices[index].point) {
@@ -219,20 +220,56 @@ fn validate_geometry(brep: &Brep, used: &Used) -> Result<(), StepError> {
                     });
                 }
             }
-            SurfaceGeom::Cone(_) => {
-                return Err(StepError::Unsupported {
-                    entity: format!("surface {index} (Cone)"),
-                });
+            SurfaceGeom::Cone(cone) => {
+                // STEP semi-angle is pi/2 - half_angle and must lie in
+                // (0, pi/2). placement() falls back to an arbitrary basis
+                // when e1 is parallel to the axis, so only the axis itself
+                // must be usable.
+                let half_angle_ok = cone.half_angle.is_finite()
+                    && cone.half_angle > 0.0
+                    && cone.half_angle < std::f64::consts::FRAC_PI_2;
+                let bad = !half_angle_ok
+                    || cone.axis.normalized().is_none()
+                    || !finite(cone.apex)
+                    || !finite(cone.axis)
+                    || !finite(cone.e1)
+                    || !finite(cone.e2);
+                if bad {
+                    return Err(StepError::Degenerate {
+                        entity: format!("surface {index} (Cone)"),
+                    });
+                }
             }
-            SurfaceGeom::Sphere(_) => {
-                return Err(StepError::Unsupported {
-                    entity: format!("surface {index} (Sphere)"),
-                });
+            SurfaceGeom::Sphere(sphere) => {
+                let radius_ok = sphere.radius.is_finite() && sphere.radius > 0.0;
+                let bad = !radius_ok
+                    || sphere.axis.normalized().is_none()
+                    || !finite(sphere.center)
+                    || !finite(sphere.e1)
+                    || !finite(sphere.e2)
+                    || !finite(sphere.axis);
+                if bad {
+                    return Err(StepError::Degenerate {
+                        entity: format!("surface {index} (Sphere)"),
+                    });
+                }
             }
-            SurfaceGeom::Torus(_) => {
-                return Err(StepError::Unsupported {
-                    entity: format!("surface {index} (Torus)"),
-                });
+            SurfaceGeom::Torus(torus) => {
+                let radii_ok = torus.major.is_finite()
+                    && torus.major > 0.0
+                    && torus.minor.is_finite()
+                    && torus.minor > 0.0;
+                let bad = !radii_ok
+                    || torus.axis.normalized().is_none()
+                    || !finite(torus.center)
+                    || !finite(torus.e1)
+                    || !finite(torus.e2)
+                    || !finite(torus.axis);
+                if bad {
+                    return Err(StepError::Degenerate {
+                        entity: format!("surface {index} (Torus)"),
+                    });
+                }
             }
         }
     }
@@ -439,20 +476,51 @@ pub fn write_step(brep: &Brep, tol: Tol, out: &mut impl Write) -> Result<(), Ste
                     fmt_real(cylinder.radius)
                 ))
             }
-            SurfaceGeom::Cone(_) => {
-                return Err(StepError::Unsupported {
-                    entity: format!("surface {index} (Cone)"),
-                });
+            SurfaceGeom::Cone(cone) => {
+                // STEP places the conical surface origin on the axis, with
+                // `radius` the radius in that plane and `semi_angle` the
+                // generatrix angle from the axis, the axis pointing away
+                // from the apex (direction of increasing radius) — the
+                // same sense as Plumb's axis. Plumb's half_angle is from
+                // the radial plane, so semi_angle = pi/2 - half_angle.
+                // Use the reference circle at slant distance 1 from the
+                // apex: axial offset sin(half_angle), radius cos(half_angle).
+                let axis = cone
+                    .axis
+                    .normalized()
+                    .ok_or_else(|| StepError::Degenerate {
+                        entity: format!("surface {index} (Cone)"),
+                    })?;
+                let (sin_h, cos_h) = cone.half_angle.sin_cos();
+                let origin = cone.apex + axis * sin_h;
+                let semi_angle = std::f64::consts::FRAC_PI_2 - cone.half_angle;
+                if !origin.is_finite() || !(cos_h > 0.0) || !(semi_angle > 0.0) {
+                    return Err(StepError::Degenerate {
+                        entity: format!("surface {index} (Cone)"),
+                    });
+                }
+                let placement = entities.placement(origin, cone.e1, axis, &entity)?;
+                entities.push(format!(
+                    "CONICAL_SURFACE('',#{placement},{},{})",
+                    fmt_real(cos_h),
+                    fmt_real(semi_angle)
+                ))
             }
-            SurfaceGeom::Sphere(_) => {
-                return Err(StepError::Unsupported {
-                    entity: format!("surface {index} (Sphere)"),
-                });
+            SurfaceGeom::Sphere(sphere) => {
+                let placement =
+                    entities.placement(sphere.center, sphere.e1, sphere.axis, &entity)?;
+                entities.push(format!(
+                    "SPHERICAL_SURFACE('',#{placement},{})",
+                    fmt_real(sphere.radius)
+                ))
             }
-            SurfaceGeom::Torus(_) => {
-                return Err(StepError::Unsupported {
-                    entity: format!("surface {index} (Torus)"),
-                });
+            SurfaceGeom::Torus(torus) => {
+                let placement = entities.placement(torus.center, torus.e1, torus.axis, &entity)?;
+                entities.push(format!(
+                    "TOROIDAL_SURFACE('',#{placement},{},{})",
+                    fmt_real(torus.major),
+                    fmt_real(torus.minor)
+                ))
             }
         };
         surface_ids[index] = Some(id);
@@ -628,7 +696,7 @@ mod tests {
     use super::*;
     use plumb_geom::Ellipse;
     use plumb_math::Vec3;
-    use plumb_topo::{box_brep, cylinder_brep, sphere_brep};
+    use plumb_topo::{box_brep, cone_brep, cylinder_brep, sphere_brep, torus_brep};
 
     fn write(brep: &Brep) -> Result<String, StepError> {
         let mut out = Vec::new();
@@ -727,13 +795,21 @@ mod tests {
     }
 
     #[test]
-    fn sphere_surface_is_unsupported() {
-        let brep = sphere_brep(2.0).unwrap();
-        let err = write(&brep).unwrap_err();
-        assert!(
-            matches!(&err, StepError::Unsupported { entity } if entity.contains("Sphere")),
-            "{err:?}"
-        );
+    fn cone_sphere_torus_surfaces_are_emitted() {
+        let cone = write(&cone_brep(1.0, 2.0, 3.0).unwrap()).unwrap();
+        assert_eq!(cone.matches("CONICAL_SURFACE(").count(), 1);
+        assert_eq!(cone.matches("ADVANCED_FACE(").count(), 3);
+        assert_references_resolve(&cone);
+
+        let sphere = write(&sphere_brep(2.0).unwrap()).unwrap();
+        assert_eq!(sphere.matches("SPHERICAL_SURFACE(").count(), 1);
+        assert_eq!(sphere.matches("ADVANCED_FACE(").count(), 8);
+        assert_references_resolve(&sphere);
+
+        let torus = write(&torus_brep(3.0, 1.0).unwrap()).unwrap();
+        assert_eq!(torus.matches("TOROIDAL_SURFACE(").count(), 1);
+        assert_eq!(torus.matches("ADVANCED_FACE(").count(), 1);
+        assert_references_resolve(&torus);
     }
 
     #[test]

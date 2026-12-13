@@ -10,17 +10,18 @@ Supported input:
 
 - closed manifold solids: one or more shells reachable from
   `Brep.shells`, each shell's faces forming its boundary;
-- faces whose surface is `SurfaceGeom::Plane` or
-  `SurfaceGeom::Cylinder`;
+- faces whose surface is `SurfaceGeom::Plane`, `SurfaceGeom::Cylinder`,
+  `SurfaceGeom::Cone`, `SurfaceGeom::Sphere` or `SurfaceGeom::Torus`;
 - edges whose curve is `CurveGeom::Line` or `CurveGeom::Circle`
   (including closed circle edges whose start and end vertex coincide).
 
-Anything else reachable from a shell — a cone, sphere or torus surface, or
-an ellipse curve — is rejected before anything is written with
+Anything else reachable from a shell — an ellipse curve — is rejected
+before anything is written with
 `StepError::Unsupported { entity }`, where `entity` names the arena entity
 and its kind, e.g. `surface 0 (Sphere)` or `curve 2 (Ellipse)`. Degenerate
-geometry (non-positive radius, zero direction, `t0 == t1`, non-finite
-coordinates), dangling indices, empty shells/faces/loops and a
+geometry (non-positive radius, zero direction, a cone half-angle
+outside `(0, π/2)`, `t0 == t1`, non-finite coordinates), dangling
+indices, empty shells/faces/loops and a
 non-positive/non-finite tolerance are likewise rejected
 (`StepError::Degenerate`, `StepError::Invalid`, `StepError::Empty`,
 `StepError::InvalidTolerance`). The file is assembled fully in memory
@@ -65,6 +66,9 @@ keeping output byte-for-byte deterministic for a given B-rep.
 | `CurveGeom::Circle { center, u_axis, v_axis, radius }` | `CIRCLE` over an `AXIS2_PLACEMENT_3D` (location = centre, axis = `u×v`, ref_direction = `u_axis`) and the radius |
 | `SurfaceGeom::Plane { origin, u_axis, v_axis }` | `PLANE` over an `AXIS2_PLACEMENT_3D` (axis = `u×v`, ref_direction = `u_axis`) |
 | `SurfaceGeom::Cylinder { origin, axis, e1, radius }` | `CYLINDRICAL_SURFACE` over an `AXIS2_PLACEMENT_3D` (axis = cylinder axis, ref_direction = `e1`) and the radius |
+| `SurfaceGeom::Cone { apex, axis, half_angle, e1 }` | `CONICAL_SURFACE` over an `AXIS2_PLACEMENT_3D` whose location lies on the cone axis at slant distance 1 from the apex (axis = cone axis, ref_direction = `e1`), radius `cos(half_angle)` and semi-angle `π/2 − half_angle` (see below) |
+| `SurfaceGeom::Sphere { center, radius, e1, axis }` | `SPHERICAL_SURFACE` over an `AXIS2_PLACEMENT_3D` (location = centre, axis = sphere axis, ref_direction = `e1`) and the radius |
+| `SurfaceGeom::Torus { center, axis, major, minor, e1 }` | `TOROIDAL_SURFACE` over an `AXIS2_PLACEMENT_3D` (location = centre, axis = torus axis, ref_direction = `e1`), the major radius and the minor radius |
 | `Edge { curve, v0, v1, t0, t1 }` | `EDGE_CURVE(edge_start = v0, edge_end = v1, curve, same_sense = t1 > t0)` — the edge direction agrees with the curve's parameter direction exactly when the parameter increases from `v0` to `v1` |
 | `Coedge { edge, sense }` | `ORIENTED_EDGE('', *, *, edge, sense)` — `sense` says the loop traverses the edge `v0 → v1`, which is the `EDGE_CURVE` direction |
 | `Loop` | `EDGE_LOOP` over its oriented edges, in loop order |
@@ -90,14 +94,31 @@ Two mapping choices worth knowing:
 - Bound orientation follows `Face.same_sense`, matching OCCT's own
   writer: a bound is `.T.` exactly when the face's effective normal
   agrees with its surface normal.
+- Cones: STEP's `CONICAL_SURFACE` placement origin lies *on the axis*,
+  `radius` is the cone radius in the placement plane, and `semi_angle`
+  is the generatrix angle from the axis, the axis pointing away from
+  the apex (direction of increasing radius) — the same sense as
+  Plumb's cone axis. Plumb's `half_angle` is measured from the radial
+  plane, so `semi_angle = π/2 − half_angle`, the radius at axial
+  distance `s` from the apex is `s·tan(semi_angle) = s·cot(half_angle)`
+  in both conventions, and the reader recovers
+  `apex = origin − axis·(radius / tan(semi_angle))`. The writer uses
+  the reference circle at slant distance 1 from the apex (placement
+  origin offset `sin(half_angle)` along the axis, `radius =
+  cos(half_angle)`); any reference circle defines the same infinite
+  cone. Sphere and torus placements map directly (centre, axis,
+  `e1` as ref_direction, radii in STEP order), with the stored
+  `e2 = axis × e1` rebuilt by STEP and by the reader.
 
 ## Known limits
 
 - No trimmed curves beyond the stored line/circle edges: pcurves
   (`Coedge.pcurve`) are not written (no `SURFACE_CURVE`/`PCURVE`), so
   consumers re-derive the edge-on-surface geometry from the 3D edges.
-- Cones, spheres, tori and ellipses are unsupported (see above), as are
-  spline/blended geometry generally — the B-rep has none yet.
+- Ellipse curves are unsupported (see above), as are spline/blended
+  geometry generally — the B-rep has none yet. (Our cone/sphere/torus
+  primitives use only line/circle edges, so no ellipse mapping is
+  needed for them.)
 - No colours, names or presentation: every named entity is written with
   an empty name except the product (`plumb 1`), and there are no
   `STYLED_ITEM`/`COLOUR_RGB` or layer entities.
@@ -138,6 +159,10 @@ Verified during development (OCP, OCCT 8.0):
   8000.0 (relative error ≈ 2e-16), centroid at the origin.
 - `cylinder_brep(2, 5)` reads back as one solid with 3 faces and volume
   π·2²·5 ≈ 62.83185307179586 (relative error ≈ 2e-16), centroid z = 2.5.
+- `cone_brep(1, 2, 3)` and the narrowing `cone_brep(2.5, 0.7, 4)`,
+  `sphere_brep(2)` (8 faces) and `torus_brep(3, 1)` (1 face) read back
+  as one solid each, volumes matching the analytic values to relative
+  error ≤ 3e-15.
 
 ## STEP import — first slice (Phase 8)
 
@@ -151,6 +176,7 @@ into an id → entity map, then interprets only what is reachable from a
 
 `CARTESIAN_POINT`, `DIRECTION`, `VECTOR`, `AXIS2_PLACEMENT_3D`,
 `VERTEX_POINT`, `LINE`, `CIRCLE`, `PLANE`, `CYLINDRICAL_SURFACE`,
+`CONICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`,
 `EDGE_CURVE`, `ORIENTED_EDGE`, `EDGE_LOOP`, `FACE_BOUND` /
 `FACE_OUTER_BOUND`, `ADVANCED_FACE`, `CLOSED_SHELL`,
 `MANIFOLD_SOLID_BREP`. Product/representation/unit scaffolding is
@@ -163,6 +189,11 @@ Mapping notes, inverse to the writer:
   builder itself does not weld).
 - Placements rebuild right-handed frames (`y = axis × ref_direction`);
   plane/cylinder/circle geometry preserves those frames.
+- Conical surfaces invert the writer mapping above: `half_angle =
+  π/2 − semi_angle` and `apex = origin − axis·(radius / tan(semi_angle))`
+  (semi-angle outside `(0, π/2)` or a non-finite apex is `Invalid`).
+  Spherical/toroidal surfaces take centre, axis-as-pole, `e1`/`e2` and
+  the radius/radii directly from the placement and arguments.
 - `EDGE_CURVE` parameters: line edges project their endpoints onto the
   line direction; circle edges take `atan2` angles in the circle frame
   and unwrap the starting angle by `+2π`/`−2π` according to
@@ -185,16 +216,24 @@ truncated input), `Unsupported { entity }` (a reachable entity outside
 the subset), `DanglingReference { id }`, and `Invalid { message }`
 (inconsistent arguments, sense disagreements, failed validation).
 
-Known import limits (first slice): only plane/cylinder surfaces and
-line/circle curves — torus/cone/sphere surfaces, ellipses, B-splines,
-trimmed curves and pcurves (`SURFACE_CURVE`/`PCURVE`), and open shells
-are `Unsupported`. Units in the file are not converted (millimetres
-are assumed, matching the writer), named entities carry no meaning,
-and shell orientation is taken as outward, as in the writer.
+Known import limits (first slice): only plane/cylinder/cone/sphere/
+torus surfaces and line/circle curves — ellipses, B-splines, trimmed
+curves and pcurves (`SURFACE_CURVE`/`PCURVE`), seam-curve wrappers
+(`SEAM_CURVE`), vertex loops (`VERTEX_LOOP`, as OCCT writes for a
+whole sphere) and open shells are `Unsupported`. (OCCT-written cone/
+torus files currently hit the `SURFACE_CURVE`/`SEAM_CURVE` limit; our
+own writer never emits those wrappers, and OCCT reads our cone,
+sphere and torus files back exactly — see above.) Units in the file
+are not converted (millimetres are assumed, matching the writer),
+named entities carry no meaning, and shell orientation is taken as
+outward, as in the writer.
 
 Verified by `cargo test --release -p plumb-io` round-trips: a
-20×30×40 box (volume 24000) and an r=2, h=5 cylinder (volume 20π)
-written by `write_step` validate after import with matching mass;
-truncated input is a `Parse` error, a dangling reference and an
-unsupported surface type are reported by variant, and extra
-`PRODUCT` scaffolding is ignored.
+20×30×40 box (volume 24000), an r=2, h=5 cylinder (volume 20π),
+widening and narrowing cone frustums, an r=2 sphere and an
+R=3, r=1 torus written by `write_step` validate after import with
+volume and area matching the analytic values to better than 1e-9
+relative and with the original face/shell/vertex counts; truncated
+input is a `Parse` error, a dangling reference and an unsupported
+surface type are reported by variant, and extra `PRODUCT`
+scaffolding is ignored.

@@ -16,6 +16,7 @@ workspace = true
 plumb-math.workspace = true
 plumb-geom.workspace = true
 plumb-topo.workspace = true
+plumb-sketch.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
