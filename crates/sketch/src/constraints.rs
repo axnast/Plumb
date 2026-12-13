@@ -34,9 +34,10 @@
 //! # Absolute positioning
 //!
 //! All of [`Constraint::Coincident`], [`Constraint::Horizontal`],
-//! [`Constraint::Vertical`], [`Constraint::Distance`] and
-//! [`Constraint::Radius`] are invariant under a global translation of the
-//! sketch. Without an absolute anchor, a fully shaped sketch therefore
+//! [`Constraint::Vertical`], [`Constraint::Distance`],
+//! [`Constraint::Radius`] and [`Constraint::Angle`] are invariant under a
+//! global translation of the sketch. Without an absolute anchor, a fully
+//! shaped sketch therefore
 //! always retains at least the two translation degrees of freedom.
 //! [`Constraint::Fix`] is provided for that purpose: it pins one referenced
 //! point to absolute sketch coordinates, which is what makes a
@@ -102,6 +103,45 @@ fn arc_endpoint(center: Vec2, radius: f64, angle: f64) -> Vec2 {
         center.x + radius * angle.cos(),
         center.y + radius * angle.sin(),
     )
+}
+
+/// Wrap an angle in radians to `(-pi, pi]`.
+fn wrap_to_pi(angle: f64) -> f64 {
+    // `(pi - angle) mod 2pi` maps the branch cut to `+pi` rather than
+    // `-pi`, giving the half-open interval `(-pi, pi]`.
+    std::f64::consts::PI - (std::f64::consts::PI - angle).rem_euclid(std::f64::consts::TAU)
+}
+
+/// Normalize an angle in degrees to `(-180, 180]` (so `-180` maps to
+/// `180`). Non-finite input is returned unchanged.
+///
+/// This is a helper for callers constructing an [`Constraint::Angle`]:
+/// [`Constraint::validate`] *rejects* a stored target outside
+/// `[-180, 180]` with [`SolveError::InvalidValue`] rather than silently
+/// rewriting it (validation takes `&self`), so normalize first — e.g.
+/// `270.0` becomes `-90.0` — or use [`Constraint::normalized`].
+#[must_use]
+pub fn normalize_angle_degrees(degrees: f64) -> f64 {
+    if !degrees.is_finite() {
+        return degrees;
+    }
+    let mut normalized = degrees % 360.0; // numeric-const: full turn in degrees
+    if normalized <= -180.0 {
+        // numeric-const: half turn in degrees; branch cut endpoint
+        normalized += 360.0; // numeric-const: full turn in degrees
+    } else if normalized > 180.0 {
+        // numeric-const: half turn in degrees; branch cut endpoint
+        normalized -= 360.0; // numeric-const: full turn in degrees
+    }
+    normalized
+}
+
+/// Endpoints of a line entity, or `None` for any other kind.
+fn line_endpoints(entity: &Entity) -> Option<(Vec2, Vec2)> {
+    match *entity {
+        Entity::Line { start, end } => Some((start, end)),
+        _ => None,
+    }
 }
 
 /// Number of flat parameters of `entity` (see module layout table).
@@ -314,8 +354,7 @@ impl Sketch {
 /// A sketch constraint. See [`Constraint::residual`] for the residual each
 /// variant contributes to the solver.
 ///
-/// Entity indices refer to positions in [`Sketch::entities`]. Angle
-/// constraints are intentionally not part of this slice.
+/// Entity indices refer to positions in [`Sketch::entities`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Constraint {
     /// Two referenced points coincide. Residuals: `(dx, dy)` (a minus b).
@@ -350,6 +389,23 @@ pub enum Constraint {
         x: f64,
         y: f64,
     },
+    /// Signed smallest angle from line `entity_a`'s direction
+    /// (`start -> end`) to line `entity_b`'s direction, in degrees.
+    /// Residual (in radians):
+    /// `wrap_to_pi(atan2(cross(a, b), dot(a, b)) - degrees.to_radians())`,
+    /// wrapped to `(-pi, pi]`. Positive is counterclockwise from A to B.
+    /// Both entities must be lines and `degrees` must be finite with
+    /// `|degrees| <= 180` (see [`Constraint::validate`]);
+    /// [`normalize_angle_degrees`] maps any finite target into
+    /// `(-180, 180]` for callers holding e.g. `270`.
+    Angle {
+        /// First line (direction `start -> end`).
+        entity_a: usize,
+        /// Second line (direction `start -> end`).
+        entity_b: usize,
+        /// Target signed angle from A to B, in degrees.
+        degrees: f64,
+    },
 }
 
 impl Constraint {
@@ -361,14 +417,36 @@ impl Constraint {
             Self::Horizontal(_)
             | Self::Vertical(_)
             | Self::Distance { .. }
-            | Self::Radius { .. } => 1,
+            | Self::Radius { .. }
+            | Self::Angle { .. } => 1,
+        }
+    }
+
+    /// A copy of this constraint with an [`Constraint::Angle`] target
+    /// normalized to `(-180, 180]` degrees (see
+    /// [`normalize_angle_degrees`]); other variants are returned as-is.
+    /// E.g. an angle target of `270` degrees becomes `-90`.
+    #[must_use]
+    pub fn normalized(&self) -> Self {
+        match *self {
+            Self::Angle {
+                entity_a,
+                entity_b,
+                degrees,
+            } => Self::Angle {
+                entity_a,
+                entity_b,
+                degrees: normalize_angle_degrees(degrees),
+            },
+            other => other,
         }
     }
 
     /// Check that every entity index exists, every [`PointRef`] is valid
     /// for its entity kind, the entity kind suits the constraint (e.g.
-    /// horizontal/vertical need a line, radius needs a circle or arc), and
-    /// dimensional values are sane (finite; distance `>= 0`; radius `> 0`).
+    /// horizontal/vertical/angle need a line, radius needs a circle or
+    /// arc), and dimensional values are sane (finite; distance `>= 0`;
+    /// radius `> 0`; angle `|degrees| <= 180`).
     ///
     /// # Errors
     /// Returns the appropriate [`SolveError`] variant on the first problem.
@@ -419,6 +497,24 @@ impl Constraint {
                         entity,
                         constraint: "radius",
                         value,
+                    });
+                }
+            }
+            Self::Angle {
+                entity_a,
+                entity_b,
+                degrees,
+            } => {
+                check_line(sketch, entity_a, "angle")?;
+                check_line(sketch, entity_b, "angle")?;
+                if !degrees.is_finite() || degrees.abs() > 180.0 {
+                    // numeric-const: half turn in degrees; stored targets
+                    // outside [-180, 180] are rejected, not rewritten --
+                    // use `normalize_angle_degrees`/`normalized` first.
+                    return Err(SolveError::InvalidValue {
+                        entity: entity_a,
+                        constraint: "angle",
+                        value: degrees,
                     });
                 }
             }
@@ -506,7 +602,219 @@ impl Constraint {
                 Some(p) => vec![p.x - x, p.y - y],
                 None => Vec::new(),
             }),
+            Self::Angle {
+                entity_a,
+                entity_b,
+                degrees,
+            } => {
+                let a = sketch
+                    .entities
+                    .get(entity_a)
+                    .and_then(line_endpoints)
+                    .map(|(start, end)| end - start);
+                let b = sketch
+                    .entities
+                    .get(entity_b)
+                    .and_then(line_endpoints)
+                    .map(|(start, end)| end - start);
+                Ok(match (a, b) {
+                    // Signed smallest angle from A to B. A zero-length
+                    // line has no direction; `atan2(0, 0)` yields 0
+                    // there, matching the zero analytic Jacobian row
+                    // (and the ~0 central-difference estimate).
+                    (Some(a), Some(b)) => {
+                        let signed = a.cross(b).atan2(a.dot(b));
+                        let target = normalize_angle_degrees(degrees).to_radians();
+                        vec![wrap_to_pi(signed - target)]
+                    }
+                    _ => vec![f64::NAN],
+                })
+            }
         }
+    }
+
+    /// Analytic sparse Jacobian row `residual_index` of this constraint,
+    /// evaluated at the flat parameter vector `params` (layout:
+    /// [`Sketch::params`]; `params` may differ from `sketch`'s current
+    /// entity values, which is how the solver evaluates rows at trial
+    /// points -- entity kind/layout are taken from `sketch`, values
+    /// from `params`).
+    ///
+    /// Returns sparse `(param_index, derivative)` pairs sorted by
+    /// `param_index`, with duplicate indices merged (summed) and exact
+    /// zeros dropped. Returns an empty row (all-zero derivative) when
+    /// `residual_index` is out of range, a referenced entity/point is
+    /// invalid, `params` has the wrong length, or the derivative is
+    /// undefined at `params` -- a `Distance` between coincident points
+    /// or an `Angle` involving a zero-length line (the same points at
+    /// which a central-difference estimate also yields ~0). Callers
+    /// that need validation errors should call
+    /// [`Constraint::validate`] first, as the solver does.
+    #[must_use]
+    pub fn jacobian_row(
+        &self,
+        sketch: &Sketch,
+        params: &[f64],
+        residual_index: usize,
+    ) -> Vec<(usize, f64)> {
+        if residual_index >= self.residual_count() {
+            return Vec::new();
+        }
+        match *self {
+            Self::Coincident {
+                entity_a,
+                point_a,
+                entity_b,
+                point_b,
+            } => {
+                let a = point_value_and_derivs(sketch, params, entity_a, point_a);
+                let b = point_value_and_derivs(sketch, params, entity_b, point_b);
+                match (a, b) {
+                    (Some((_, derivs_a)), Some((_, derivs_b))) => {
+                        // Row 0 is the x-residual, row 1 the y-residual.
+                        let (mut pairs, derivs_b_projected) = if residual_index == 0 {
+                            (x_derivs(&derivs_a), x_derivs(&derivs_b))
+                        } else {
+                            (y_derivs(&derivs_a), y_derivs(&derivs_b))
+                        };
+                        pairs.extend(
+                            derivs_b_projected
+                                .into_iter()
+                                .map(|(index, value)| (index, -value)),
+                        );
+                        sparse_merge(pairs)
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            Self::Horizontal(entity) => match entity_at_params(sketch, params, entity) {
+                Some((Entity::Line { .. }, offset)) => {
+                    sparse_merge(vec![(offset + 1, -1.0), (offset + 3, 1.0)])
+                }
+                _ => Vec::new(),
+            },
+            Self::Vertical(entity) => match entity_at_params(sketch, params, entity) {
+                Some((Entity::Line { .. }, offset)) => {
+                    sparse_merge(vec![(offset, -1.0), (offset + 2, 1.0)])
+                }
+                _ => Vec::new(),
+            },
+            Self::Distance {
+                entity_a,
+                point_a,
+                entity_b,
+                point_b,
+                ..
+            } => {
+                let a = point_value_and_derivs(sketch, params, entity_a, point_a);
+                let b = point_value_and_derivs(sketch, params, entity_b, point_b);
+                match (a, b) {
+                    (Some((pos_a, derivs_a)), Some((pos_b, derivs_b))) => {
+                        let delta = pos_a - pos_b;
+                        let len_sq = delta.length_squared();
+                        if len_sq <= 0.0 || !len_sq.is_finite() {
+                            return Vec::new();
+                        }
+                        let len = len_sq.sqrt();
+                        let unit = Vec2::new(delta.x / len, delta.y / len);
+                        let mut pairs = projected_derivs(&derivs_a, unit);
+                        pairs.extend(
+                            projected_derivs(&derivs_b, unit)
+                                .into_iter()
+                                .map(|(index, value)| (index, -value)),
+                        );
+                        sparse_merge(pairs)
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            Self::Radius { entity, .. } => match entity_at_params(sketch, params, entity) {
+                Some((Entity::Circle { .. } | Entity::Arc { .. }, offset)) => {
+                    vec![(offset + 2, 1.0)]
+                }
+                _ => Vec::new(),
+            },
+            Self::Fix { entity, point, .. } => {
+                match point_value_and_derivs(sketch, params, entity, point) {
+                    Some((_, derivs)) => {
+                        let pairs = if residual_index == 0 {
+                            x_derivs(&derivs)
+                        } else {
+                            y_derivs(&derivs)
+                        };
+                        sparse_merge(pairs)
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            Self::Angle {
+                entity_a, entity_b, ..
+            } => {
+                let a = entity_at_params(sketch, params, entity_a);
+                let b = entity_at_params(sketch, params, entity_b);
+                match (a, b) {
+                    (
+                        Some((
+                            Entity::Line {
+                                start: start_a,
+                                end: end_a,
+                            },
+                            offset_a,
+                        )),
+                        Some((
+                            Entity::Line {
+                                start: start_b,
+                                end: end_b,
+                            },
+                            offset_b,
+                        )),
+                    ) => {
+                        let u = end_a - start_a;
+                        let v = end_b - start_b;
+                        let len_u_sq = u.length_squared();
+                        let len_v_sq = v.length_squared();
+                        if len_u_sq <= 0.0
+                            || len_v_sq <= 0.0
+                            || !len_u_sq.is_finite()
+                            || !len_v_sq.is_finite()
+                        {
+                            return Vec::new();
+                        }
+                        // Direction-angle gradient: d(phi_w)/dw =
+                        // perp(w) / |w|^2 with perp(w) = (-w.y, w.x);
+                        // theta = phi_v - phi_u.
+                        let grad_u = Vec2::new(-u.y / len_u_sq, u.x / len_u_sq);
+                        let grad_v = Vec2::new(-v.y / len_v_sq, v.x / len_v_sq);
+                        sparse_merge(vec![
+                            (offset_a, grad_u.x),
+                            (offset_a + 1, grad_u.y),
+                            (offset_a + 2, -grad_u.x),
+                            (offset_a + 3, -grad_u.y),
+                            (offset_b, -grad_v.x),
+                            (offset_b + 1, -grad_v.y),
+                            (offset_b + 2, grad_v.x),
+                            (offset_b + 3, grad_v.y),
+                        ])
+                    }
+                    _ => Vec::new(),
+                }
+            }
+        }
+    }
+
+    /// Analytic sparse Jacobian rows of this constraint: one sparse row
+    /// (see [`Constraint::jacobian_row`]) per residual, in residual
+    /// order. The returned length is always
+    /// [`Constraint::residual_count`]; every current variant provides
+    /// analytic rows, so the solver only falls back to finite
+    /// differences for a row-count mismatch (a future variant without
+    /// an analytic row) or when analytic Jacobians are disabled via
+    /// `SolverOptions::use_analytic_jacobian`.
+    #[must_use]
+    pub fn jacobian_rows(&self, sketch: &Sketch, params: &[f64]) -> Vec<Vec<(usize, f64)>> {
+        (0..self.residual_count())
+            .map(|row| self.jacobian_row(sketch, params, row))
+            .collect()
     }
 }
 
@@ -572,6 +880,122 @@ fn referenced_point(sketch: &Sketch, index: usize, point_ref: PointRef) -> Optio
         .entities
         .get(index)
         .and_then(|entity| point_position(entity, point_ref))
+}
+
+/// Entity `index` with its parameters replaced by the corresponding
+/// slice of the flat `params` vector, plus its offset in `params`.
+/// `None` if the index is out of range or `params` has the wrong length.
+fn entity_at_params(sketch: &Sketch, params: &[f64], index: usize) -> Option<(Entity, usize)> {
+    let entity = sketch.entities.get(index)?;
+    let offset = *sketch.param_offsets().get(index)?;
+    let len = entity.param_count();
+    let slice = params.get(offset..offset + len)?;
+    let mut replaced = *entity;
+    replaced.set_params(slice).ok()?;
+    Some((replaced, offset))
+}
+
+/// Sort sparse `(param_index, value)` pairs by index, merging duplicates
+/// by summation and dropping exact zeros.
+fn sparse_merge(mut pairs: Vec<(usize, f64)>) -> Vec<(usize, f64)> {
+    pairs.sort_by_key(|(index, _)| *index);
+    let mut merged: Vec<(usize, f64)> = Vec::with_capacity(pairs.len());
+    for (index, value) in pairs {
+        match merged.last_mut() {
+            Some((last_index, last_value)) if *last_index == index => {
+                *last_value += value;
+            }
+            _ => merged.push((index, value)),
+        }
+    }
+    merged.retain(|(_, value)| *value != 0.0);
+    merged
+}
+
+/// Value and parameter derivatives of a referenced point, read from the
+/// flat `params` vector: `(position, [(param_index, d(position)/d(param))])`.
+/// Arc endpoints use `d/dr = (cos a, sin a)` and
+/// `d/da = r * (-sin a, cos a)`.
+fn point_value_and_derivs(
+    sketch: &Sketch,
+    params: &[f64],
+    index: usize,
+    point_ref: PointRef,
+) -> Option<(Vec2, Vec<(usize, Vec2)>)> {
+    let (entity, offset) = entity_at_params(sketch, params, index)?;
+    let position = point_position(&entity, point_ref)?;
+    let derivs = match (entity, point_ref) {
+        (Entity::Point(_), PointRef::Start)
+        | (Entity::Circle { .. }, PointRef::Center)
+        | (Entity::Arc { .. }, PointRef::Center) => {
+            vec![
+                (offset, Vec2::new(1.0, 0.0)),
+                (offset + 1, Vec2::new(0.0, 1.0)),
+            ]
+        }
+        (Entity::Line { .. }, PointRef::Start) => vec![
+            (offset, Vec2::new(1.0, 0.0)),
+            (offset + 1, Vec2::new(0.0, 1.0)),
+        ],
+        (Entity::Line { .. }, PointRef::End) => vec![
+            (offset + 2, Vec2::new(1.0, 0.0)),
+            (offset + 3, Vec2::new(0.0, 1.0)),
+        ],
+        (
+            Entity::Arc {
+                radius,
+                start_angle,
+                ..
+            },
+            PointRef::Start,
+        ) => vec![
+            (offset, Vec2::new(1.0, 0.0)),
+            (offset + 1, Vec2::new(0.0, 1.0)),
+            (offset + 2, Vec2::new(start_angle.cos(), start_angle.sin())),
+            (
+                offset + 3,
+                Vec2::new(-radius * start_angle.sin(), radius * start_angle.cos()),
+            ),
+        ],
+        (
+            Entity::Arc {
+                radius, end_angle, ..
+            },
+            PointRef::End,
+        ) => vec![
+            (offset, Vec2::new(1.0, 0.0)),
+            (offset + 1, Vec2::new(0.0, 1.0)),
+            (offset + 2, Vec2::new(end_angle.cos(), end_angle.sin())),
+            (
+                offset + 4,
+                Vec2::new(-radius * end_angle.sin(), radius * end_angle.cos()),
+            ),
+        ],
+        _ => return None,
+    };
+    Some((position, derivs))
+}
+
+fn x_derivs(derivs: &[(usize, Vec2)]) -> Vec<(usize, f64)> {
+    derivs
+        .iter()
+        .map(|(index, value)| (*index, value.x))
+        .collect()
+}
+
+fn y_derivs(derivs: &[(usize, Vec2)]) -> Vec<(usize, f64)> {
+    derivs
+        .iter()
+        .map(|(index, value)| (*index, value.y))
+        .collect()
+}
+
+/// `unit . d(position)/d(param)` per parameter, for `Distance` rows.
+fn projected_derivs(derivs: &[(usize, Vec2)], unit: Vec2) -> Vec<(usize, f64)> {
+    derivs
+        .iter()
+        .map(|(index, value)| (*index, unit.dot(*value)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -805,5 +1229,171 @@ mod tests {
             Constraint::Vertical(42).validate(&sketch),
             Err(SolveError::DanglingEntity { entity: 42 })
         ));
+    }
+
+    #[test]
+    fn angle_residual_sign_wrap_and_validation() {
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.0, 0.0, 1.0, 0.0)); // 0: east
+        sketch.push(line(0.0, 0.0, 1.0, 1.0)); // 1: northeast (+45 deg)
+        sketch.push(line(0.0, 0.0, 1.0, -1.0)); // 2: southeast (-45 deg)
+        sketch.push(Entity::Circle {
+            center: Vec2::ZERO,
+            radius: 1.0,
+        }); // 3
+
+        let angle = |entity_b: usize, degrees: f64| Constraint::Angle {
+            entity_a: 0,
+            entity_b,
+            degrees,
+        };
+        // East -> northeast is +45 deg (counterclockwise), east ->
+        // southeast is -45 deg; residuals are in radians.
+        let r = angle(1, 45.0).residual(&sketch).expect("ok");
+        assert_eq!(r.len(), 1);
+        assert!(r[0].abs() < 1e-12, "residual {r:?}");
+        let r = angle(1, 30.0).residual(&sketch).expect("ok");
+        assert!(
+            (r[0] - 15.0f64.to_radians()).abs() < 1e-12,
+            "residual {r:?}"
+        );
+        let r = angle(2, -45.0).residual(&sketch).expect("ok");
+        assert!(r[0].abs() < 1e-12, "residual {r:?}");
+        assert_eq!(angle(1, 45.0).residual_count(), 1);
+
+        // Wrap across the +-180 deg branch cut: directions at +170 and
+        // -170 deg differ by the signed smallest angle +20 deg.
+        let mut wrapped = Sketch::new();
+        let (a170, b170) = (170.0f64.to_radians(), (-170.0f64).to_radians());
+        wrapped.push(line(0.0, 0.0, a170.cos(), a170.sin()));
+        wrapped.push(line(0.0, 0.0, b170.cos(), b170.sin()));
+        let across = Constraint::Angle {
+            entity_a: 0,
+            entity_b: 1,
+            degrees: 20.0,
+        };
+        let r = across.residual(&wrapped).expect("ok");
+        assert!(r[0].abs() < 1e-12, "wrapped residual {r:?}");
+
+        // Wrong entity kinds and out-of-range / non-finite targets are
+        // validation errors, not panics.
+        assert!(matches!(
+            angle(3, 45.0).validate(&sketch),
+            Err(SolveError::InvalidEntityKind { entity: 3, .. })
+        ));
+        assert!(matches!(
+            Constraint::Angle {
+                entity_a: 3,
+                entity_b: 0,
+                degrees: 45.0,
+            }
+            .validate(&sketch),
+            Err(SolveError::InvalidEntityKind { entity: 3, .. })
+        ));
+        for bad in [270.0, -270.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                matches!(
+                    angle(1, bad).validate(&sketch),
+                    Err(SolveError::InvalidValue { value, .. }) if value == bad || (bad.is_nan() && value.is_nan())
+                ),
+                "target {bad} must be rejected"
+            );
+        }
+        // The +-180 endpoints themselves are accepted.
+        assert!(angle(1, 180.0).validate(&sketch).is_ok());
+        assert!(angle(1, -180.0).validate(&sketch).is_ok());
+        assert!(matches!(
+            Constraint::Angle {
+                entity_a: 0,
+                entity_b: 99,
+                degrees: 10.0,
+            }
+            .validate(&sketch),
+            Err(SolveError::DanglingEntity { entity: 99 })
+        ));
+    }
+
+    #[test]
+    fn angle_target_270_rejected_but_normalizes_to_minus_90() {
+        // Spec decision (see `normalize_angle_degrees`): a stored target
+        // outside [-180, 180] is rejected by `validate`; callers holding
+        // e.g. 270 degrees normalize it (270 -> -90) explicitly.
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.0, 0.0, 1.0, 0.0)); // east
+        sketch.push(line(0.0, 0.0, 0.0, -1.0)); // south: -90 deg from east
+
+        let raw = Constraint::Angle {
+            entity_a: 0,
+            entity_b: 1,
+            degrees: 270.0,
+        };
+        assert!(matches!(
+            raw.validate(&sketch),
+            Err(SolveError::InvalidValue { value, .. }) if value == 270.0
+        ));
+        assert_eq!(normalize_angle_degrees(270.0), -90.0);
+        assert_eq!(normalize_angle_degrees(-270.0), 90.0);
+        assert_eq!(normalize_angle_degrees(180.0), 180.0);
+        assert_eq!(normalize_angle_degrees(-180.0), 180.0);
+
+        let normalized = raw.normalized();
+        assert_eq!(
+            normalized,
+            Constraint::Angle {
+                entity_a: 0,
+                entity_b: 1,
+                degrees: -90.0,
+            }
+        );
+        assert!(normalized.validate(&sketch).is_ok());
+        let r = normalized.residual(&sketch).expect("ok");
+        assert!(r[0].abs() < 1e-12, "residual {r:?}");
+    }
+
+    #[test]
+    fn analytic_jacobian_rows_spot_check() {
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.0, 0.0, 2.0, 0.0)); // 0: east, length 2
+        sketch.push(line(0.0, 0.0, 0.0, 3.0)); // 1: north, length 3
+        sketch.push(Entity::Circle {
+            center: Vec2::new(1.0, 2.0),
+            radius: 4.0,
+        }); // 2
+        let params = sketch.params();
+
+        // Angle A(east)->B(north): grads perp(u)/|u|^2 = (0, 1/2) for A
+        // and perp(v)/|v|^2 = (-1/3, 0) for B; pairs listed in
+        // `jacobian_row` docs order, zeros dropped by the merge.
+        let angle = Constraint::Angle {
+            entity_a: 0,
+            entity_b: 1,
+            degrees: 90.0,
+        };
+        let row = angle.jacobian_row(&sketch, &params, 0);
+        let expected = [(1usize, 0.5f64), (3, -0.5), (4, 1.0 / 3.0), (6, -1.0 / 3.0)];
+        assert_eq!(row.len(), expected.len(), "row {row:?}");
+        for ((index, value), (expected_index, expected_value)) in row.iter().zip(expected.iter()) {
+            assert_eq!(index, expected_index);
+            assert!(
+                (value - expected_value).abs() < 1e-12,
+                "entry {index}: {value} vs {expected_value}"
+            );
+        }
+
+        assert_eq!(
+            Constraint::Horizontal(0).jacobian_row(&sketch, &params, 0),
+            vec![(1, -1.0), (3, 1.0)]
+        );
+        assert_eq!(
+            Constraint::Radius {
+                entity: 2,
+                value: 9.0
+            }
+            .jacobian_row(&sketch, &params, 0),
+            vec![(10, 1.0)] // circle radius is param offset 8 + 2
+        );
+        // Out-of-range row / wrong params length -> empty (zero) row.
+        assert!(angle.jacobian_row(&sketch, &params, 5).is_empty());
+        assert!(angle.jacobian_rows(&sketch, &[0.0; 3])[0].is_empty());
     }
 }

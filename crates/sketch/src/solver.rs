@@ -7,8 +7,12 @@
 //! (see [`Constraint::residual`]) over the flat `f64` parameter vector.
 //! Each iteration:
 //!
-//! 1. builds the Jacobian by central finite differences
-//!    (`(f(p+h) - f(p-h)) / 2h`, `h = STEP * max(1, |p_j|)`);
+//! 1. builds the Jacobian from analytic sparse rows
+//!    ([`Constraint::jacobian_rows`]) assembled into a dense matrix;
+//!    with `SolverOptions::use_analytic_jacobian = false` (or if a
+//!    constraint variant ever lacks an analytic row) it falls back to
+//!    central finite differences (`(f(p+h) - f(p-h)) / 2h`,
+//!    `h = STEP * max(1, |p_j|)`);
 //! 2. forms the normal equations `J^T J` and `J^T r`;
 //! 3. solves `(J^T J + lambda I) delta = -J^T r` by Gaussian elimination
 //!    with partial pivoting, increasing `lambda` (x10) whenever a trial
@@ -35,15 +39,17 @@
 //! # Cost / limits
 //!
 //! Dense and small-system oriented, as specified for this slice: the
-//! numeric Jacobian costs `2n` residual evaluations per iteration (each
-//! `O(m)` residuals over a cloned sketch), the normal equations cost
-//! `O(m n^2)`, and each linear solve `O(n^3)`, for `n` parameters and
-//! `m` residuals. Analytic Jacobians and sparse fills are future work.
-//! The central-difference Jacobian also has the usual blind spot at a
-//! non-smooth residual (e.g. a `Distance` between already-coincident
-//! points, whose gradient is undefined there and is estimated as ~0).
+//! analytic Jacobian costs one sparse-row evaluation per constraint
+//! per iteration, while the numeric fallback costs `2n` residual
+//! evaluations per iteration (each `O(m)` residuals over a cloned
+//! sketch); the normal equations cost `O(m n^2)`, and each linear
+//! solve `O(n^3)`, for `n` parameters and `m` residuals. Sparse fills
+//! of the normal equations remain future work. Both Jacobians share
+//! the usual blind spot at a non-smooth residual (e.g. a `Distance`
+//! between already-coincident points, whose gradient is undefined
+//! there and is taken/estimated as ~0).
 
-use crate::constraints::{residuals, validate_constraints};
+use crate::constraints::{residual_count, residuals, validate_constraints};
 use crate::{Constraint, PointRef, Sketch};
 use std::fmt;
 
@@ -182,6 +188,13 @@ pub struct SolverOptions {
     pub max_iterations: usize,
     /// Initial Levenberg damping factor.
     pub initial_lambda: f64,
+    /// Use analytic sparse Jacobian rows ([`Constraint::jacobian_rows`])
+    /// instead of central finite differences. Defaults to `true`;
+    /// every current constraint variant has an analytic row, so
+    /// `false` selects the numeric Jacobian only for comparison /
+    /// fallback. If a future variant lacks an analytic row the solver
+    /// falls back to the numeric Jacobian for the whole system.
+    pub use_analytic_jacobian: bool,
 }
 
 impl Default for SolverOptions {
@@ -190,6 +203,7 @@ impl Default for SolverOptions {
             tolerance: RESIDUAL_TOLERANCE,
             max_iterations: DEFAULT_MAX_ITERATIONS,
             initial_lambda: INITIAL_LAMBDA,
+            use_analytic_jacobian: true,
         }
     }
 }
@@ -256,7 +270,7 @@ pub fn solve_with_options(
     let mut iterations = 0usize;
 
     while iterations < options.max_iterations {
-        let jacobian = numeric_jacobian(sketch, constraints, &params)?;
+        let jacobian = jacobian(sketch, constraints, &params, options.use_analytic_jacobian)?;
         let (j_t_j, j_t_r) = normal_equations(&jacobian, &current);
 
         // Try damped steps, growing lambda until one strictly improves
@@ -325,8 +339,9 @@ pub fn solve_with_options(
     })
 }
 
-/// Degrees of freedom: `total_params - rank(J)`, with `J` the numeric
-/// Jacobian at the sketch's current parameters and the rank computed by
+/// Degrees of freedom: `total_params - rank(J)`, with `J` the analytic
+/// Jacobian at the sketch's current parameters (numeric fallback as in
+/// [`solve`]) and the rank computed by
 /// Gaussian elimination with partial pivoting at a scale-aware threshold
 /// (largest Jacobian entry times [`RANK_REL_TOLERANCE`]-equivalent 1e-10
 /// relative tolerance).
@@ -353,7 +368,7 @@ pub fn degrees_of_freedom_result(
     if total == 0 || constraints.is_empty() {
         return Ok(i32::try_from(total).unwrap_or(i32::MAX));
     }
-    let jacobian = numeric_jacobian(sketch, constraints, &params)?;
+    let jacobian = jacobian(sketch, constraints, &params, true)?;
     let rank = matrix_rank(&jacobian);
     let free = total - rank.min(total);
     Ok(i32::try_from(free).unwrap_or(i32::MAX))
@@ -383,7 +398,59 @@ fn residual_norm(residuals: &[f64]) -> f64 {
     residuals.iter().fold(0.0f64, |acc, v| acc.hypot(*v))
 }
 
+/// Jacobian `m x n` row-major: analytic sparse rows assembled densely
+/// when `use_analytic` is set and every constraint provides analytic
+/// rows, otherwise the central-difference Jacobian.
+fn jacobian(
+    template: &Sketch,
+    constraints: &[Constraint],
+    params: &[f64],
+    use_analytic: bool,
+) -> Result<Vec<Vec<f64>>, SolveError> {
+    if use_analytic {
+        if let Some(analytic) = analytic_jacobian(template, constraints, params) {
+            return Ok(analytic);
+        }
+    }
+    numeric_jacobian(template, constraints, params)
+}
+
+/// Dense `m x n` row-major Jacobian assembled from each constraint's
+/// analytic sparse rows ([`Constraint::jacobian_rows`]). Returns
+/// `None` if any constraint's row count does not match its
+/// [`Constraint::residual_count`] (i.e. a variant without an analytic
+/// row) or a sparse index is out of range, signalling the numeric
+/// fallback. Constraints are assumed already validated.
+fn analytic_jacobian(
+    template: &Sketch,
+    constraints: &[Constraint],
+    params: &[f64],
+) -> Option<Vec<Vec<f64>>> {
+    let n = params.len();
+    let m = residual_count(constraints);
+    let mut dense = vec![vec![0.0; n]; m];
+    let mut row_offset = 0usize;
+    for constraint in constraints {
+        let rows = constraint.jacobian_rows(template, params);
+        if rows.len() != constraint.residual_count() {
+            return None;
+        }
+        for (row, sparse) in rows.iter().enumerate() {
+            for &(col, value) in sparse {
+                if col >= n {
+                    return None;
+                }
+                dense[row_offset + row][col] += value;
+            }
+        }
+        row_offset += constraint.residual_count();
+    }
+    Some(dense)
+}
+
 /// Central-difference Jacobian, `m x n` row-major (`jacobian[row][col]`).
+/// Kept as the fallback behind `SolverOptions::use_analytic_jacobian`
+/// and for analytic-vs-numeric comparison in tests.
 fn numeric_jacobian(
     template: &Sketch,
     constraints: &[Constraint],
@@ -853,6 +920,223 @@ mod tests {
             solve(&sketch, &[Constraint::Horizontal(0)]).expect("already horizontal");
         assert!(report.converged && report.iterations == 0);
         assert_eq!(solved.params(), sketch.params());
+    }
+
+    #[test]
+    fn angle_constraint_solves_two_lines_to_45_degrees() {
+        // Line A pinned horizontally by its two fixed endpoints; line B
+        // starts at the origin (fixed) with length 2 (distance) and
+        // must end up at a signed +45 deg from A. All movable points
+        // start perturbed off their targets.
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.2, -0.1, 2.1, 0.3)); // 0: A, perturbed
+        sketch.push(line(-0.2, 0.1, 1.2, 1.4)); // 1: B, perturbed
+        let constraints = [
+            Constraint::Fix {
+                entity: 0,
+                point: PointRef::Start,
+                x: 0.0,
+                y: 0.0,
+            },
+            Constraint::Fix {
+                entity: 0,
+                point: PointRef::End,
+                x: 2.0,
+                y: 0.0,
+            },
+            Constraint::Fix {
+                entity: 1,
+                point: PointRef::Start,
+                x: 0.0,
+                y: 0.0,
+            },
+            Constraint::Distance {
+                entity_a: 1,
+                point_a: PointRef::Start,
+                entity_b: 1,
+                point_b: PointRef::End,
+                value: 2.0,
+            },
+            Constraint::Angle {
+                entity_a: 0,
+                entity_b: 1,
+                degrees: 45.0,
+            },
+        ];
+        let options = SolverOptions {
+            tolerance: 1e-13, // numeric-const: tighter than default to assert residual < 1e-12 below
+            ..SolverOptions::default()
+        };
+        let (solved, report) =
+            solve_with_options(&sketch, &constraints, &options).expect("angle solves");
+        assert!(report.converged);
+        assert!(
+            report.final_residual_norm < 1e-12,
+            "residual {}",
+            report.final_residual_norm
+        );
+
+        let Entity::Line {
+            start: start_a,
+            end: end_a,
+        } = solved.entities[0]
+        else {
+            panic!("expected line A");
+        };
+        let Entity::Line {
+            start: start_b,
+            end: end_b,
+        } = solved.entities[1]
+        else {
+            panic!("expected line B");
+        };
+        let dir_a = end_a - start_a;
+        let dir_b = end_b - start_b;
+        let cos_angle = (dir_a.dot(dir_b) / (dir_a.length() * dir_b.length())).clamp(-1.0, 1.0);
+        let angle_degrees = cos_angle.acos().to_degrees();
+        assert!(
+            (angle_degrees - 45.0).abs() < 1e-9,
+            "acos angle {angle_degrees}"
+        );
+        // Signed direction is +45 deg (counterclockwise), not -45.
+        assert!(dir_a.cross(dir_b) > 0.0, "cross {}", dir_a.cross(dir_b));
+
+        // The numeric-Jacobian fallback (flag off) solves it too.
+        let numeric_options = SolverOptions {
+            use_analytic_jacobian: false,
+            ..SolverOptions::default()
+        };
+        let (_, numeric_report) = solve_with_options(&sketch, &constraints, &numeric_options)
+            .expect("numeric fallback solves");
+        assert!(numeric_report.final_residual_norm < 1e-9);
+    }
+
+    #[test]
+    fn analytic_jacobian_matches_numeric_on_fixed_sketch() {
+        // Fixed non-degenerate sketch exercising every constraint
+        // variant and every point-derivative kind (Point, Line ends,
+        // Circle centre, Arc centre/start/end via derived endpoints).
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Point(Vec2::new(1.3, -0.7))); // 0
+        sketch.push(line(0.2, 0.4, 3.1, 1.2)); // 1: line A
+        sketch.push(line(-0.5, 2.0, 1.7, 0.3)); // 2: line B
+        sketch.push(Entity::Circle {
+            center: Vec2::new(2.5, -1.1),
+            radius: 1.7,
+        }); // 3
+        sketch.push(Entity::Arc {
+            center: Vec2::new(-1.2, -0.4),
+            radius: 2.3,
+            start_angle: 0.7,
+            end_angle: 2.1,
+        }); // 4
+        let constraints = [
+            Constraint::Coincident {
+                entity_a: 1,
+                point_a: PointRef::End,
+                entity_b: 3,
+                point_b: PointRef::Center,
+            },
+            Constraint::Coincident {
+                entity_a: 4,
+                point_a: PointRef::Start,
+                entity_b: 0,
+                point_b: PointRef::Start,
+            },
+            Constraint::Horizontal(1),
+            Constraint::Vertical(2),
+            Constraint::Distance {
+                entity_a: 4,
+                point_a: PointRef::End,
+                entity_b: 2,
+                point_b: PointRef::Start,
+                value: 2.0,
+            },
+            Constraint::Distance {
+                entity_a: 0,
+                point_a: PointRef::Start,
+                entity_b: 3,
+                point_b: PointRef::Center,
+                value: 1.0,
+            },
+            Constraint::Radius {
+                entity: 3,
+                value: 2.0,
+            },
+            Constraint::Radius {
+                entity: 4,
+                value: 1.0,
+            },
+            Constraint::Fix {
+                entity: 4,
+                point: PointRef::End,
+                x: 0.5,
+                y: -0.5,
+            },
+            Constraint::Angle {
+                entity_a: 1,
+                entity_b: 2,
+                degrees: -50.0,
+            },
+        ];
+        let params = sketch.params();
+        let analytic =
+            analytic_jacobian(&sketch, &constraints, &params).expect("analytic rows exist");
+        let numeric = numeric_jacobian(&sketch, &constraints, &params).expect("numeric jacobian");
+        assert_eq!(analytic.len(), numeric.len());
+        assert_eq!(
+            analytic.len(),
+            crate::constraints::residual_count(&constraints)
+        );
+
+        const REL_TOLERANCE: f64 = 1e-6; // numeric-const: analytic-vs-central-difference agreement, relative per row
+        for (row, (analytic_row, numeric_row)) in analytic.iter().zip(&numeric).enumerate() {
+            assert_eq!(analytic_row.len(), numeric_row.len(), "row {row}");
+            let scale = analytic_row
+                .iter()
+                .chain(numeric_row.iter())
+                .fold(1.0f64, |acc, v| acc.max(v.abs()));
+            for (col, (a, n)) in analytic_row.iter().zip(numeric_row.iter()).enumerate() {
+                assert!(
+                    (a - n).abs() <= REL_TOLERANCE * scale,
+                    "row {row} col {col}: analytic {a} vs numeric {n} (scale {scale})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dof_drops_by_one_with_angle_constraint() {
+        // Two lines (8 params). Fixing line 0 fully (both endpoints)
+        // removes 4 DOF; adding an angle constraint between the lines
+        // must remove exactly one more (line 1's rotation, while its
+        // position/length stay free).
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.0, 0.0, 2.0, 0.5));
+        sketch.push(line(0.5, 1.0, 2.5, 3.0));
+        let fully_fix_line_0 = [
+            Constraint::Fix {
+                entity: 0,
+                point: PointRef::Start,
+                x: 0.0,
+                y: 0.0,
+            },
+            Constraint::Fix {
+                entity: 0,
+                point: PointRef::End,
+                x: 2.0,
+                y: 0.5,
+            },
+        ];
+        assert_eq!(degrees_of_freedom(&sketch, &fully_fix_line_0), Some(4));
+
+        let mut with_angle = fully_fix_line_0.to_vec();
+        with_angle.push(Constraint::Angle {
+            entity_a: 0,
+            entity_b: 1,
+            degrees: 30.0,
+        });
+        assert_eq!(degrees_of_freedom(&sketch, &with_angle), Some(3));
     }
 
     #[test]
