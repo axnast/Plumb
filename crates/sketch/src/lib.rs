@@ -16,7 +16,7 @@ pub use solver::{
     SolveError, SolveReport, SolverOptions, degrees_of_freedom, degrees_of_freedom_result, solve,
     solve_with_options,
 };
-pub use wire::{Wire, WireError, extract_wire, wire_area};
+pub use wire::{Wire, WireError, WireSet, extract_wire, extract_wires, wire_area};
 
 use plumb_math::Vec2;
 

@@ -17,10 +17,15 @@
 //!   with [`SketchFeatureError::UnsupportedCircleRevolve`] rather than
 //!   silently discretising the circle into a faceted profile.
 //!
-//! Only one closed wire is supported (see
-//! [`plumb_sketch::extract_wire`]): sketches with holes, multiple disjoint
-//! loops, open or branching contours, or a circle mixed with other
-//! entities fail with a wire error before any solid is built.
+//! Only one closed wire is supported by [`extrude_sketch`]/[`revolve_sketch`]
+//! (see [`plumb_sketch::extract_wire`]). [`extrude_sketch_holes`] additionally
+//! handles multi-loop sketches (holes and disjoint outers, classified by
+//! [`plumb_sketch::extract_wires`]) by extruding each outer, subtracting its
+//! holes with through-extruded tools, and unioning the per-outer solids.
+//! Revolving with holes is **not** supported: there is no revolve-hole entry
+//! point, and a holed sketch passed to [`revolve_sketch`] fails with
+//! [`WireError::MultipleWires`] (a revolved hole profile would need its own
+//! through-axis design, which this slice deliberately skips).
 //!
 //! The circle extrusion path inherits the primitive's own fixed model
 //! tolerance and dimension limits (`cylinder_brep` does not take the
@@ -31,11 +36,19 @@
 use std::fmt;
 
 use plumb_math::{Tol, Transform, Vec2, Vec3};
-use plumb_sketch::{Sketch, Wire, WireError, extract_wire};
+use plumb_sketch::{Sketch, Wire, WireError, extract_wire, extract_wires};
 use plumb_topo::{Brep, TopoError, ValidateError, validate};
+
+use crate::boolean::BooleanError;
+use crate::bsp::{BooleanOp, boolean_solids};
 
 use crate::features::{FeatureError, extrude_wire};
 use crate::revolve::{RevolveError, revolve_wire};
+
+/// Hole-tool overshoot per end, as a fraction of the extrusion depth.
+const HOLE_TOOL_DEPTH_FRACTION: f64 = 0.01; // numeric-const: hole tool overshoot is 1% of depth per end
+/// Hole-tool overshoot per end, as a multiple of the model length tolerance.
+const HOLE_TOOL_TOL_FACTOR: f64 = 10.0; // numeric-const: hole tool overshoot is at least 10x Tol::len per end
 
 /// Why building a solid from a sketch failed.
 #[derive(Clone, Debug, PartialEq)]
@@ -48,6 +61,9 @@ pub enum SketchFeatureError {
     Revolve(RevolveError),
     /// The analytic cylinder for a circle profile could not be built.
     Topology(TopoError),
+    /// A hole subtraction or outer union boolean failed (for multi-loop
+    /// extrusion, see [`extrude_sketch_holes`]).
+    Boolean(BooleanError),
     /// The circle extrusion result failed validation.
     InvalidResult(Vec<ValidateError>),
     /// A full circle wire was asked to revolve; see the module docs.
@@ -66,6 +82,7 @@ impl fmt::Display for SketchFeatureError {
             Self::Extrude(error) => write!(f, "sketch extrusion failed: {error}"),
             Self::Revolve(error) => write!(f, "sketch revolution failed: {error}"),
             Self::Topology(error) => write!(f, "topology construction failed: {error}"),
+            Self::Boolean(error) => write!(f, "boolean combination failed: {error}"),
             Self::InvalidResult(errors) => {
                 write!(f, "the extruded result is invalid: ")?;
                 for (index, error) in errors.iter().enumerate() {
@@ -92,6 +109,7 @@ impl std::error::Error for SketchFeatureError {
             Self::Extrude(error) => Some(error),
             Self::Revolve(error) => Some(error),
             Self::Topology(error) => Some(error),
+            Self::Boolean(error) => Some(error),
             Self::InvalidResult(_) | Self::UnsupportedCircleRevolve { .. } => None,
         }
     }
@@ -121,6 +139,12 @@ impl From<TopoError> for SketchFeatureError {
     }
 }
 
+impl From<BooleanError> for SketchFeatureError {
+    fn from(error: BooleanError) -> Self {
+        Self::Boolean(error)
+    }
+}
+
 /// Extrude the single closed wire of `sketch` along +Z by `depth`.
 ///
 /// Polygon wires go through [`extrude_wire`]; a lone circle wire becomes an
@@ -138,21 +162,93 @@ pub fn extrude_sketch(sketch: &Sketch, depth: f64, tol: Tol) -> Result<Brep, Ske
     if !(depth.is_finite() && depth > 0.0) {
         return Err(FeatureError::InvalidDepth { value: depth }.into());
     }
-    match extract_wire(sketch, tol.len)? {
-        Wire::Polygon(points) => Ok(extrude_wire(&points, depth, tol)?),
+    let wire = extract_wire(sketch, tol.len)?;
+    let solid = solid_for_wire(&wire, depth, tol, 0.0)?;
+    validate(&solid).map_err(SketchFeatureError::InvalidResult)?;
+    Ok(solid)
+}
+
+/// Extrude a multi-loop sketch (outers with holes) along +Z by `depth`.
+///
+/// Wires come from [`extract_wires`]: each outer is extruded to a solid
+/// spanning `z = 0..depth`, each of its holes is subtracted with a tool
+/// extruded through the full depth and overshooting both caps by
+/// `margin = max(depth * HOLE_TOOL_DEPTH_FRACTION, tol.len *
+/// HOLE_TOOL_TOL_FACTOR)` per end (`z = -margin..depth + margin`, so no
+/// tool face is coplanar with a cap), and the per-outer solids are then
+/// unioned. Subtracting per outer (rather than unioning all outers first)
+/// keeps islands correct: an island outer inside a hole is not removed by
+/// its parent's hole tool. Every polygon/circle combination of outer and
+/// hole works, through the same [`boolean_solids`] Difference/Union.
+/// Disjoint outers therefore yield a multi-shell solid (one shell per
+/// outer, including any island inside another outer's hole).
+///
+/// A sketch with a single wire and no holes behaves exactly like
+/// [`extrude_sketch`]. Revolving holed sketches is not supported (see the
+/// module docs).
+///
+/// # Errors
+///
+/// Returns [`SketchFeatureError`] when wire extraction fails, when `depth`
+/// is not positive and finite, when a hole subtraction or outer union
+/// boolean fails (including an empty result, e.g. a hole covering its
+/// whole outer), or when the final solid fails validation.
+pub fn extrude_sketch_holes(
+    sketch: &Sketch,
+    depth: f64,
+    tol: Tol,
+) -> Result<Brep, SketchFeatureError> {
+    if !(depth.is_finite() && depth > 0.0) {
+        return Err(FeatureError::InvalidDepth { value: depth }.into());
+    }
+    let set = extract_wires(sketch, tol.len)?;
+    let margin = (depth * HOLE_TOOL_DEPTH_FRACTION).max(tol.len * HOLE_TOOL_TOL_FACTOR);
+    let tool_depth = depth + 2.0 * margin;
+
+    let mut combined: Option<Brep> = None;
+    for (outer, holes) in set.outers.iter().zip(&set.holes) {
+        let mut solid = solid_for_wire(outer, depth, tol, 0.0)?;
+        for hole in holes {
+            let tool = solid_for_wire(hole, tool_depth, tol, -margin)?;
+            solid = boolean_solids(&solid, &tool, BooleanOp::Difference, tol)?;
+        }
+        combined = Some(match combined {
+            None => solid,
+            Some(previous) => boolean_solids(&previous, &solid, BooleanOp::Union, tol)?,
+        });
+    }
+    let result = combined.ok_or(SketchFeatureError::Wire(WireError::Empty))?;
+    validate(&result).map_err(SketchFeatureError::InvalidResult)?;
+    Ok(result)
+}
+
+/// Build the extrusion solid of one wire spanning `z = z_min..z_min+depth`:
+/// polygons via [`extrude_wire`] (then translated along Z), circles as an
+/// analytic cylinder placed at the sketch centre.
+fn solid_for_wire(
+    wire: &Wire,
+    depth: f64,
+    tol: Tol,
+    z_min: f64,
+) -> Result<Brep, SketchFeatureError> {
+    let solid = match wire {
+        Wire::Polygon(points) => extrude_wire(points, depth, tol)?,
         Wire::Circle { center, radius } => {
             // `cylinder_brep` spans z = 0..height around the origin (it is
             // NOT centred on z = 0), so the placement translation is
-            // (cx, cy, 0) and the result spans z = 0..depth, matching the
-            // polygon extrusion range.
-            let cylinder = plumb_topo::cylinder_brep(radius, depth)?;
-            let placed = cylinder.transformed(Transform::from_translation(Vec3::new(
-                center.x, center.y, 0.0,
-            )));
-            validate(&placed).map_err(SketchFeatureError::InvalidResult)?;
-            Ok(placed)
+            // (cx, cy, z_min) and the result spans z = z_min..z_min+depth,
+            // matching the polygon extrusion range.
+            let cylinder = plumb_topo::cylinder_brep(*radius, depth)?;
+            cylinder.transformed(Transform::from_translation(Vec3::new(
+                center.x, center.y, z_min,
+            )))
         }
-    }
+    };
+    Ok(if z_min != 0.0 && matches!(wire, Wire::Polygon(_)) {
+        solid.transformed(Transform::from_translation(Vec3::new(0.0, 0.0, z_min)))
+    } else {
+        solid
+    })
 }
 
 /// Revolve the single closed wire of `sketch` a full 360 degrees about the
@@ -191,6 +287,24 @@ mod tests {
     fn mass(brep: &Brep) -> plumb_topo::MassProperties {
         plumb_topo::validate(brep).expect("solid validates");
         plumb_topo::mass_properties(brep).expect("mass properties")
+    }
+
+    /// Sketch of raw (unsolved) rectangle-loop entities with corners
+    /// `(x0, y0)`--`(x1, y1)`, appended to `sketch`.
+    fn push_rect(sketch: &mut Sketch, x0: f64, y0: f64, x1: f64, y1: f64) {
+        sketch.push(line(x0, y0, x1, y0));
+        sketch.push(line(x1, y0, x1, y1));
+        sketch.push(line(x1, y1, x0, y1));
+        sketch.push(line(x0, y1, x0, y0));
+    }
+
+    fn assert_volume_rel(brep: &Brep, expected: f64) {
+        let volume = mass(brep).volume;
+        let rel_err = (volume - expected).abs() / expected;
+        assert!(
+            rel_err < 1e-7, // numeric-const: analytic volume bound for boolean-combined solids
+            "volume {volume} vs analytic {expected} (rel err {rel_err})"
+        );
     }
 
     /// Fully constrained 40 x 25 rectangle plate: 4 coincident corners,
@@ -411,6 +525,76 @@ mod tests {
         ));
         assert!(matches!(
             extrude_sketch(&open, f64::NAN, Tol::STANDARD),
+            Err(SketchFeatureError::Extrude(
+                FeatureError::InvalidDepth { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn plate_with_circular_hole_extrudes_to_analytic_volume() {
+        // 40x25 plate, circular through-hole r=3, depth 6 (raw entities).
+        let mut sketch = Sketch::new();
+        push_rect(&mut sketch, 0.0, 0.0, 40.0, 25.0);
+        sketch.push(Entity::Circle {
+            center: Vec2::new(20.0, 12.5),
+            radius: 3.0,
+        });
+        let brep = extrude_sketch_holes(&sketch, 6.0, Tol::STANDARD).expect("plate extrudes");
+        assert_eq!(brep.shells.len(), 1);
+        assert_volume_rel(&brep, (1000.0 - PI * 9.0) * 6.0);
+    }
+
+    #[test]
+    fn plate_with_rectangular_hole_extrudes_to_analytic_volume() {
+        // 40x25 plate, 10x10 rectangular through-hole, depth 6.
+        let mut sketch = Sketch::new();
+        push_rect(&mut sketch, 0.0, 0.0, 40.0, 25.0);
+        push_rect(&mut sketch, 10.0, 5.0, 20.0, 15.0);
+        let brep = extrude_sketch_holes(&sketch, 6.0, Tol::STANDARD).expect("plate extrudes");
+        assert_eq!(brep.shells.len(), 1);
+        assert_volume_rel(&brep, (1000.0 - 100.0) * 6.0);
+    }
+
+    #[test]
+    fn two_disjoint_squares_extrude_to_two_shells_with_summed_volume() {
+        let mut sketch = Sketch::new();
+        push_rect(&mut sketch, 0.0, 0.0, 10.0, 10.0);
+        push_rect(&mut sketch, 20.0, 0.0, 30.0, 10.0);
+        let brep = extrude_sketch_holes(&sketch, 2.0, Tol::STANDARD).expect("two squares");
+        assert_eq!(brep.shells.len(), 2);
+        assert_volume_rel(&brep, (100.0 + 100.0) * 2.0);
+    }
+
+    // Note: circle-outer + polygon-hole is covered at the wire level
+    // (plumb-sketch classification tests). The equivalent ops boolean
+    // (arrangement cylinder-minus-prism) is correct but takes over a minute
+    // in a debug build, so it is not repeated as an ops test here.
+
+    #[test]
+    fn nested_island_survives_its_parents_hole() {
+        // 40x40 outer, 30x30 hole, 20x20 island inside the hole, depth 1:
+        // material = (1600 - 900) + 400, as two shells.
+        let mut sketch = Sketch::new();
+        push_rect(&mut sketch, 0.0, 0.0, 40.0, 40.0);
+        push_rect(&mut sketch, 5.0, 5.0, 35.0, 35.0);
+        push_rect(&mut sketch, 10.0, 10.0, 30.0, 30.0);
+        let brep = extrude_sketch_holes(&sketch, 1.0, Tol::STANDARD).expect("nested extrudes");
+        assert_eq!(brep.shells.len(), 2);
+        assert_volume_rel(&brep, 700.0 + 400.0);
+    }
+
+    #[test]
+    fn holed_extrude_agrees_with_plain_extrude_without_holes() {
+        let mut sketch = Sketch::new();
+        push_rect(&mut sketch, 0.0, 0.0, 40.0, 25.0);
+        let plain = extrude_sketch(&sketch, 6.0, Tol::STANDARD).expect("plain extrude");
+        let holed = extrude_sketch_holes(&sketch, 6.0, Tol::STANDARD).expect("holes extrude");
+        assert_eq!(mass(&plain).volume, mass(&holed).volume);
+        // Invalid depth is rejected before wire extraction, as in the
+        // single-wire path.
+        assert!(matches!(
+            extrude_sketch_holes(&sketch, 0.0, Tol::STANDARD),
             Err(SketchFeatureError::Extrude(
                 FeatureError::InvalidDepth { .. }
             ))

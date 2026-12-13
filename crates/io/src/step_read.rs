@@ -1491,7 +1491,7 @@ impl Reader {
             let vertex = first.vertex.expect("vertex-loop bound");
             let point = self.welded[vertex.index()];
             let off = (point - sphere.center).length() - sphere.radius;
-            let tolerance = self.tol.len.max(sphere.radius * 1e-9);
+            let tolerance = self.tol.len.max(sphere.radius * 1e-9); // numeric-const: relative on-sphere tolerance for vertex loops
             if !off.is_finite() || off.abs() > tolerance {
                 return Err(invalid(format!(
                     "VERTEX_LOOP #{0} vertex is not on the spherical surface (off by {off})",

@@ -23,6 +23,8 @@ pub use features::{FeatureError, extrude_wire};
 pub use fillet::{FilletError, fillet_edge};
 pub use revolve::{RevolveError, revolve_wire};
 pub mod sketch_features;
-pub use sketch_features::{SketchFeatureError, extrude_sketch, revolve_sketch};
+pub use sketch_features::{
+    SketchFeatureError, extrude_sketch, extrude_sketch_holes, revolve_sketch,
+};
 pub mod feature_tree;
 pub use feature_tree::{Feature, FeatureTreeError, rebuild};
