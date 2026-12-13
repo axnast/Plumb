@@ -1,0 +1,399 @@
+{
+  "protocol_version": 1,
+  "ocp_version": "8.0.1.1.0",
+  "cases": [
+    {
+      "name": "box_edge_r04",
+      "kind": "box_edge",
+      "size": [
+        2.0,
+        2.0,
+        2.0
+      ],
+      "radius": 0.4,
+      "edge": {
+        "a": [
+          1.0,
+          1.0,
+          -1.0
+        ],
+        "b": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "midpoint": [
+          1.0,
+          1.0,
+          0.0
+        ]
+      },
+      "occ_volume_before": 7.999999999999998,
+      "occ_volume": 7.9313274122871835,
+      "occ_valid": true,
+      "occ_is_done": true
+    },
+    {
+      "name": "box_edge_r015",
+      "kind": "box_edge",
+      "size": [
+        2.0,
+        2.0,
+        2.0
+      ],
+      "radius": 0.15,
+      "edge": {
+        "a": [
+          1.0,
+          1.0,
+          -1.0
+        ],
+        "b": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "midpoint": [
+          1.0,
+          1.0,
+          0.0
+        ]
+      },
+      "occ_volume_before": 7.999999999999998,
+      "occ_volume": 7.990342917352885,
+      "occ_valid": true,
+      "occ_is_done": true
+    },
+    {
+      "name": "box_edge_horizontal_r03",
+      "kind": "box_edge",
+      "size": [
+        2.0,
+        2.0,
+        2.0
+      ],
+      "radius": 0.3,
+      "edge": {
+        "a": [
+          -1.0,
+          1.0,
+          1.0
+        ],
+        "b": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "midpoint": [
+          0.0,
+          1.0,
+          1.0
+        ]
+      },
+      "occ_volume_before": 7.999999999999998,
+      "occ_volume": 7.96137166941154,
+      "occ_valid": true,
+      "occ_is_done": true
+    },
+    {
+      "name": "wedge_60_r03",
+      "kind": "wedge",
+      "profile": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          2.0,
+          0.0
+        ],
+        [
+          1.0,
+          1.7320508075688772
+        ]
+      ],
+      "depth": 2.0,
+      "radius": 0.3,
+      "edge": {
+        "a": [
+          2.0,
+          0.0,
+          0.0
+        ],
+        "b": [
+          2.0,
+          0.0,
+          2.0
+        ],
+        "midpoint": [
+          2.0,
+          0.0,
+          1.0
+        ]
+      },
+      "occ_volume_before": 3.4641016151377544,
+      "occ_volume": 3.340828028990744,
+      "occ_valid": true,
+      "occ_is_done": true
+    },
+    {
+      "name": "wedge_60_r05",
+      "kind": "wedge",
+      "profile": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          2.0,
+          0.0
+        ],
+        [
+          1.0,
+          1.7320508075688772
+        ]
+      ],
+      "depth": 2.0,
+      "radius": 0.5,
+      "edge": {
+        "a": [
+          2.0,
+          0.0,
+          0.0
+        ],
+        "b": [
+          2.0,
+          0.0,
+          2.0
+        ],
+        "midpoint": [
+          2.0,
+          0.0,
+          1.0
+        ]
+      },
+      "occ_volume_before": 3.4641016151377544,
+      "occ_volume": 3.1216749869516147,
+      "occ_valid": true,
+      "occ_is_done": true
+    },
+    {
+      "name": "lprism_reflex_r04",
+      "kind": "lprism_reflex",
+      "profile": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          3.0,
+          0.0
+        ],
+        [
+          3.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          3.0
+        ],
+        [
+          0.0,
+          3.0
+        ]
+      ],
+      "depth": 2.0,
+      "radius": 0.4,
+      "edge": {
+        "a": [
+          1.0,
+          1.0,
+          0.0
+        ],
+        "b": [
+          1.0,
+          1.0,
+          2.0
+        ],
+        "midpoint": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "occ_volume_before": 10.0,
+      "occ_volume": 10.068672587712815,
+      "occ_valid": true,
+      "occ_is_done": true
+    },
+    {
+      "name": "lprism_reflex_r025",
+      "kind": "lprism_reflex",
+      "profile": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          3.0,
+          0.0
+        ],
+        [
+          3.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          3.0
+        ],
+        [
+          0.0,
+          3.0
+        ]
+      ],
+      "depth": 2.0,
+      "radius": 0.25,
+      "edge": {
+        "a": [
+          1.0,
+          1.0,
+          0.0
+        ],
+        "b": [
+          1.0,
+          1.0,
+          2.0
+        ],
+        "midpoint": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "occ_volume_before": 10.0,
+      "occ_volume": 10.026825229575318,
+      "occ_valid": true,
+      "occ_is_done": true
+    },
+    {
+      "name": "slanted_prism_r04",
+      "kind": "slanted_prism",
+      "profile": [
+        [
+          -1.0,
+          -1.0
+        ],
+        [
+          1.0,
+          -1.0
+        ],
+        [
+          1.0,
+          1.0
+        ],
+        [
+          -1.0,
+          1.0
+        ]
+      ],
+      "prism_depth": 10.0,
+      "prism_offset": [
+        0.0,
+        0.0,
+        -5.0
+      ],
+      "slab_size": [
+        8.0,
+        8.0,
+        4.0
+      ],
+      "slab_angle_rad": 0.7853981633974483,
+      "radius": 0.4,
+      "edge": {
+        "a": [
+          1.0,
+          1.0,
+          -1.8284271247461903
+        ],
+        "b": [
+          1.0,
+          1.0,
+          3.8284271247461903
+        ],
+        "midpoint": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "occ_volume_before": 22.627416997969522,
+      "occ_volume": 22.433181588156078,
+      "occ_valid": true,
+      "occ_is_done": true
+    },
+    {
+      "name": "slanted_prism_r015",
+      "kind": "slanted_prism",
+      "profile": [
+        [
+          -1.0,
+          -1.0
+        ],
+        [
+          1.0,
+          -1.0
+        ],
+        [
+          1.0,
+          1.0
+        ],
+        [
+          -1.0,
+          1.0
+        ]
+      ],
+      "prism_depth": 10.0,
+      "prism_offset": [
+        0.0,
+        0.0,
+        -5.0
+      ],
+      "slab_size": [
+        8.0,
+        8.0,
+        4.0
+      ],
+      "slab_angle_rad": 0.7853981633974483,
+      "radius": 0.15,
+      "edge": {
+        "a": [
+          1.0,
+          1.0,
+          -1.8284271247461903
+        ],
+        "b": [
+          1.0,
+          1.0,
+          3.8284271247461903
+        ],
+        "midpoint": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "occ_volume_before": 22.627416997969522,
+      "occ_volume": 22.600102643464506,
+      "occ_valid": true,
+      "occ_is_done": true
+    }
+  ]
+}
