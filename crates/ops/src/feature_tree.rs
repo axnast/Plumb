@@ -1,0 +1,700 @@
+//! Feature tree rebuild (Phase 7): apply a linear list of features to a
+//! sketch snapshot, in order, producing a single solid.
+//!
+//! The first feature must create the solid ([`Feature::ExtrudeSketch`] or
+//! [`Feature::RevolveSketch`]); every later feature must refine that solid
+//! in place ([`Feature::Fillet`] / [`Feature::Chamfer`]). There is no
+//! boolean/union feature in this slice, so a second solid-producing
+//! feature cannot be appended to fuse with (or replace) the first: it is
+//! rejected rather than silently discarding the current solid. Holes and
+//! multiple wires are likewise out of scope -- each sketch feature is
+//! limited to the single closed wire [`crate::sketch_features`] supports.
+//!
+//! # EdgeId stability (the caller's problem)
+//!
+//! [`Feature::Fillet`] and [`Feature::Chamfer`] name an edge by
+//! [`plumb_topo::EdgeId`]. An `EdgeId` is only an arena index into the
+//! `edges` vector of one particular [`Brep`] -- namely the solid as
+//! rebuilt *immediately before* that feature runs, during the same
+//! [`rebuild`] call. It is not a persistent name attached to a geometric
+//! edge, and [`rebuild`] cannot verify that an id still denotes the edge
+//! the caller intended: it can only pass it to the edge operation. An id
+//! that is out of range for the current solid fails with the underlying
+//! dangling-reference error; an id that is in range but now denotes a
+//! different edge would silently fillet or chamfer that other edge.
+//!
+//! Ids are nevertheless reproducible across rebuilds of the *same* tree,
+//! because every operation here is deterministic: rebuilding the same
+//! prefix of a tree with the same tolerance yields the same topology with
+//! the same ids. The intended workflow is therefore:
+//!
+//! 1. Rebuild the prefix tree (all features before the new one).
+//! 2. Find the target edge in that solid by a geometric search.
+//! 3. Append the edge feature carrying that id and rebuild the full tree.
+//!
+//! Editing any earlier feature (sketch entities, depth, radius, ...) or
+//! changing `tol` may renumber edges, in which case step 2 must be
+//! repeated. The bracket test below exercises exactly this workflow,
+//! including a second fillet whose id is captured from the solid rebuilt
+//! after the first fillet.
+//!
+//! # Determinism
+//!
+//! Same feature list and same [`Tol`] in, same solid out: sketch wire
+//! extraction, extrusion, revolution, fillet and chamfer are all
+//! deterministic, so two rebuilds produce bit-identical mass volume (the
+//! tests assert equality of the volume bits, not merely closeness).
+//!
+//! # Limits inherited from the underlying operations
+//!
+//! * The stored [`Sketch`] is rebuilt as-is; [`rebuild`] does not solve
+//!   constraints. Callers solve first (if they use constraints) and store
+//!   the solved snapshot here.
+//! * Fillets and chamfers are planar-faced only: both faces adjacent to
+//!   the edge must be planar (and, for chamfer, the solid convex). A
+//!   circular rim of an extruded circle sketch -- a plane cap meeting a
+//!   cylindrical face -- is therefore *not* filletable or chamferable in
+//!   this slice (the underlying ops reject it with `NonPlanarFace`); the
+//!   flange test covers extrusion, exact volume and determinism only.
+//! * [`Feature::Chamfer`] carries a single `distance`, applied to both
+//!   faces adjacent to the edge (equal-leg chamfer).
+//! * Revolving a lone circle wire is unsupported, as in
+//!   [`crate::revolve_sketch`].
+
+use std::fmt;
+
+use plumb_math::Tol;
+use plumb_sketch::Sketch;
+use plumb_topo::{Brep, EdgeId, ValidateError, validate};
+
+use crate::chamfer::{ChamferError, chamfer_edge};
+use crate::fillet::{FilletError, fillet_edge};
+use crate::sketch_features::{SketchFeatureError, extrude_sketch, revolve_sketch};
+
+/// One step of a feature tree.
+///
+/// The first feature in a tree must be a solid-producing one
+/// ([`Feature::ExtrudeSketch`] / [`Feature::RevolveSketch`]); later
+/// features refine the current solid by edge id (see the module docs on
+/// [`EdgeId`] stability).
+#[derive(Clone, Debug)]
+pub enum Feature {
+    /// Extrude the sketch's single closed wire along +Z by `depth`.
+    ExtrudeSketch {
+        /// The (typically solved) sketch snapshot to extrude.
+        sketch: Sketch,
+        /// Extrusion depth in millimetres; must be positive and finite.
+        depth: f64,
+    },
+    /// Revolve the sketch's single closed (polygon) wire a full turn
+    /// about the sketch Y axis.
+    RevolveSketch {
+        /// The (typically solved) sketch snapshot to revolve.
+        sketch: Sketch,
+    },
+    /// Fillet `edge` of the current solid with the given `radius`.
+    ///
+    /// `edge` refers to the solid as rebuilt immediately before this
+    /// feature; see the module docs.
+    Fillet {
+        /// Edge of the current solid to fillet.
+        edge: EdgeId,
+        /// Fillet radius in millimetres; must be positive and finite.
+        radius: f64,
+    },
+    /// Chamfer `edge` of the current solid, cutting `distance` along
+    /// both faces adjacent to the edge.
+    ///
+    /// `edge` refers to the solid as rebuilt immediately before this
+    /// feature; see the module docs.
+    Chamfer {
+        /// Edge of the current solid to chamfer.
+        edge: EdgeId,
+        /// Chamfer leg length along each adjacent face, in millimetres;
+        /// must be positive and finite.
+        distance: f64,
+    },
+}
+
+/// Why rebuilding a feature tree failed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FeatureTreeError {
+    /// The feature list was empty; a tree needs at least a base feature.
+    Empty,
+    /// The first feature was an edge feature, so there is no solid yet
+    /// for it to act on.
+    MissingBaseFeature {
+        /// Index of the offending feature (always 0).
+        index: usize,
+    },
+    /// A solid-producing feature appeared after the base feature. This
+    /// slice has no union/replace semantics for a second base, so the
+    /// later extrude/revolve is rejected instead of discarding the
+    /// current solid.
+    UnexpectedSolidFeature {
+        /// Index of the offending feature.
+        index: usize,
+    },
+    /// Building the base solid from its sketch failed.
+    Sketch(SketchFeatureError),
+    /// A fillet feature failed.
+    Fillet(FilletError),
+    /// A chamfer feature failed.
+    Chamfer(ChamferError),
+    /// A result failed validation. Validation failures from the
+    /// underlying operations are passed through to this variant rather
+    /// than nested, so callers can match on them uniformly.
+    InvalidResult(Vec<ValidateError>),
+}
+
+impl fmt::Display for FeatureTreeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(f, "feature tree is empty"),
+            Self::MissingBaseFeature { index } => write!(
+                f,
+                "feature {index} is an edge feature but no base solid exists yet; \
+                 the first feature must extrude or revolve a sketch"
+            ),
+            Self::UnexpectedSolidFeature { index } => write!(
+                f,
+                "feature {index} extrudes/revolves a new solid but the tree already \
+                 has one; only fillet/chamfer features may follow the base feature"
+            ),
+            Self::Sketch(error) => write!(f, "sketch feature failed: {error}"),
+            Self::Fillet(error) => write!(f, "fillet feature failed: {error}"),
+            Self::Chamfer(error) => write!(f, "chamfer feature failed: {error}"),
+            Self::InvalidResult(errors) => {
+                write!(f, "the rebuilt result is invalid: ")?;
+                for (index, error) in errors.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, "; ")?;
+                    }
+                    write!(f, "{error}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for FeatureTreeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sketch(error) => Some(error),
+            Self::Fillet(error) => Some(error),
+            Self::Chamfer(error) => Some(error),
+            Self::Empty
+            | Self::MissingBaseFeature { .. }
+            | Self::UnexpectedSolidFeature { .. }
+            | Self::InvalidResult(_) => None,
+        }
+    }
+}
+
+impl From<SketchFeatureError> for FeatureTreeError {
+    fn from(error: SketchFeatureError) -> Self {
+        match error {
+            SketchFeatureError::InvalidResult(errors) => Self::InvalidResult(errors),
+            other => Self::Sketch(other),
+        }
+    }
+}
+
+impl From<FilletError> for FeatureTreeError {
+    fn from(error: FilletError) -> Self {
+        match error {
+            FilletError::InvalidResult(errors) => Self::InvalidResult(errors),
+            other => Self::Fillet(other),
+        }
+    }
+}
+
+impl From<ChamferError> for FeatureTreeError {
+    fn from(error: ChamferError) -> Self {
+        match error {
+            ChamferError::InvalidResult(errors) => Self::InvalidResult(errors),
+            other => Self::Chamfer(other),
+        }
+    }
+}
+
+/// Rebuild `features` from scratch and return the resulting solid.
+///
+/// Features are applied sequentially: the first must be
+/// [`Feature::ExtrudeSketch`] or [`Feature::RevolveSketch`], and each
+/// subsequent feature must be a [`Feature::Fillet`] /
+/// [`Feature::Chamfer`] naming an edge of the solid built so far (see the
+/// module docs for how those edge ids stay meaningful). The result is
+/// validated before being returned.
+///
+/// Rebuilds are deterministic: the same `features` and `tol` produce a
+/// bit-identical mass volume on every call.
+///
+/// # Errors
+///
+/// Returns [`FeatureTreeError::Empty`] for an empty tree,
+/// [`FeatureTreeError::MissingBaseFeature`] if the first feature is an
+/// edge feature, [`FeatureTreeError::UnexpectedSolidFeature`] if a second
+/// extrude/revolve appears, the underlying sketch/fillet/chamfer error
+/// (with validation failures passed through as
+/// [`FeatureTreeError::InvalidResult`]) if a feature fails, or
+/// [`FeatureTreeError::InvalidResult`] if the final solid fails
+/// validation.
+pub fn rebuild(features: &[Feature], tol: Tol) -> Result<Brep, FeatureTreeError> {
+    let (first, rest) = features.split_first().ok_or(FeatureTreeError::Empty)?;
+    let mut solid = match first {
+        Feature::ExtrudeSketch { sketch, depth } => extrude_sketch(sketch, *depth, tol)?,
+        Feature::RevolveSketch { sketch } => revolve_sketch(sketch, tol)?,
+        Feature::Fillet { .. } | Feature::Chamfer { .. } => {
+            return Err(FeatureTreeError::MissingBaseFeature { index: 0 });
+        }
+    };
+    for (offset, feature) in rest.iter().enumerate() {
+        let index = offset + 1;
+        match feature {
+            Feature::ExtrudeSketch { .. } | Feature::RevolveSketch { .. } => {
+                return Err(FeatureTreeError::UnexpectedSolidFeature { index });
+            }
+            Feature::Fillet { edge, radius } => {
+                solid = fillet_edge(&solid, *edge, *radius, tol)?;
+            }
+            Feature::Chamfer { edge, distance } => {
+                solid = chamfer_edge(&solid, *edge, *distance, *distance, tol)?;
+            }
+        }
+    }
+    validate(&solid).map_err(FeatureTreeError::InvalidResult)?;
+    Ok(solid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plumb_math::Vec2;
+    use plumb_sketch::{Constraint, Entity, PointRef, Wire, WireError, extract_wire, solve};
+    use plumb_topo::{CurveId, mass_properties};
+    use std::f64::consts::PI;
+
+    const ANALYTIC_REL_TOL: f64 = 1e-12; // numeric-const: analytic quadrature bound
+    const SOLVED_REL_TOL: f64 = 1e-6; // numeric-const: solved-corner residual bound
+    const SEARCH_TOL: f64 = 1e-3; // numeric-const: geometric edge-search tolerance
+
+    fn line(x1: f64, y1: f64, x2: f64, y2: f64) -> Entity {
+        Entity::Line {
+            start: Vec2::new(x1, y1),
+            end: Vec2::new(x2, y2),
+        }
+    }
+
+    fn volume(brep: &Brep) -> f64 {
+        validate(brep).expect("solid validates");
+        mass_properties(brep).expect("mass properties").volume
+    }
+
+    fn assert_bit_identical(a: &Brep, b: &Brep) {
+        assert_eq!(
+            volume(a).to_bits(),
+            volume(b).to_bits(),
+            "rebuilds must be bit-identical in volume"
+        );
+    }
+
+    /// Edge running along X at the given `(y, z)`, at least `min_length`
+    /// long -- the geometric search a caller uses to capture an `EdgeId`
+    /// from a rebuilt prefix solid.
+    fn find_edge_along_x(brep: &Brep, y: f64, z: f64, min_length: f64) -> EdgeId {
+        for (index, edge) in brep.edges.iter().enumerate() {
+            let a = brep.vertices[edge.v0.index()].point;
+            let b = brep.vertices[edge.v1.index()].point;
+            if (a.y - y).abs() < SEARCH_TOL
+                && (b.y - y).abs() < SEARCH_TOL
+                && (a.z - z).abs() < SEARCH_TOL
+                && (b.z - z).abs() < SEARCH_TOL
+                && (a.x - b.x).abs() > min_length
+            {
+                return EdgeId(index as u32);
+            }
+        }
+        panic!("long edge at y={y}, z={z} not found");
+    }
+
+    /// Fully constrained 40 x 25 rectangle constraints (anchored at the
+    /// origin by `Fix`), as in the sketch-features tests.
+    fn plate_constraints() -> Vec<Constraint> {
+        use PointRef::{End, Start};
+        vec![
+            Constraint::Coincident {
+                entity_a: 0,
+                point_a: End,
+                entity_b: 1,
+                point_b: Start,
+            },
+            Constraint::Coincident {
+                entity_a: 1,
+                point_a: End,
+                entity_b: 2,
+                point_b: Start,
+            },
+            Constraint::Coincident {
+                entity_a: 2,
+                point_a: End,
+                entity_b: 3,
+                point_b: Start,
+            },
+            Constraint::Coincident {
+                entity_a: 3,
+                point_a: End,
+                entity_b: 0,
+                point_b: Start,
+            },
+            Constraint::Horizontal(0),
+            Constraint::Horizontal(2),
+            Constraint::Vertical(1),
+            Constraint::Vertical(3),
+            Constraint::Distance {
+                entity_a: 0,
+                point_a: Start,
+                entity_b: 0,
+                point_b: End,
+                value: 40.0,
+            },
+            Constraint::Distance {
+                entity_a: 1,
+                point_a: Start,
+                entity_b: 1,
+                point_b: End,
+                value: 25.0,
+            },
+            Constraint::Fix {
+                entity: 0,
+                point: Start,
+                x: 0.0,
+                y: 0.0,
+            },
+        ]
+    }
+
+    fn solved_plate_sketch() -> Sketch {
+        // Perturbed start: every corner is off, coincident endpoints apart.
+        let mut perturbed = Sketch::new();
+        perturbed.push(line(0.4, -0.3, 40.6, 0.5));
+        perturbed.push(line(39.5, 0.2, 40.4, 25.6));
+        perturbed.push(line(40.7, 24.5, -0.5, 25.4));
+        perturbed.push(line(0.3, 25.8, -0.4, -0.6));
+        let (solved, report) = solve(&perturbed, &plate_constraints()).expect("plate solves");
+        assert!(report.converged && report.iterations > 0);
+        solved
+    }
+
+    fn rectangle_sketch(width: f64, height: f64) -> Sketch {
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.0, 0.0, width, 0.0));
+        sketch.push(line(width, 0.0, width, height));
+        sketch.push(line(width, height, 0.0, height));
+        sketch.push(line(0.0, height, 0.0, 0.0));
+        sketch
+    }
+
+    #[test]
+    fn bracket_plate_with_two_long_edge_fillets_rebuilds_deterministically() {
+        // Bracket slice: solved-rectangle plate (Fix + dimension
+        // constraints, perturbed start) extruded, then filleted on its
+        // two long top edges. (A vertical wall would need a union of two
+        // extrudes, which this tree has no feature for.)
+        let plate = solved_plate_sketch();
+        let depth = 6.0;
+        let radius = 1.0;
+        let base = || Feature::ExtrudeSketch {
+            sketch: plate.clone(),
+            depth,
+        };
+
+        // Capture the first fillet's edge id from a rebuild of the
+        // prefix tree, exactly as a caller must (module docs).
+        let base_solid = rebuild(&[base()], Tol::STANDARD).expect("base plate rebuilds");
+        let first_edge = find_edge_along_x(&base_solid, 0.0, depth, 30.0);
+        let after_first = rebuild(
+            &[
+                base(),
+                Feature::Fillet {
+                    edge: first_edge,
+                    radius,
+                },
+            ],
+            Tol::STANDARD,
+        )
+        .expect("first fillet rebuilds");
+
+        // The second id is captured from the solid rebuilt after the
+        // first fillet: ids refer to the solid before their feature.
+        let second_edge = find_edge_along_x(&after_first, 25.0, depth, 30.0);
+
+        let tree = vec![
+            base(),
+            Feature::Fillet {
+                edge: first_edge,
+                radius,
+            },
+            Feature::Fillet {
+                edge: second_edge,
+                radius,
+            },
+        ];
+        let first = rebuild(&tree, Tol::STANDARD).expect("bracket rebuilds");
+        let second = rebuild(&tree, Tol::STANDARD).expect("bracket rebuilds again");
+        assert_bit_identical(&first, &second);
+
+        // Plate 40*25*6 minus two fillet corner prisms: each removes
+        // (r^2 - quarter disk) along the 40 mm edge. The solved corners
+        // carry solver-residual error, so compare to a tight relative
+        // tolerance rather than exactly.
+        let plate_volume = 40.0 * 25.0 * depth;
+        let removed_each = (radius * radius - PI * radius * radius / 4.0) * 40.0;
+        let expected = plate_volume - 2.0 * removed_each;
+        let actual = volume(&first);
+        assert!(
+            (actual - expected).abs() / expected < SOLVED_REL_TOL,
+            "volume {actual} vs {expected}"
+        );
+        assert!(actual < plate_volume, "fillets must remove material");
+    }
+
+    #[test]
+    fn flange_circle_extrude_has_exact_volume_and_deterministic_rebuild() {
+        // Flange slice: circle sketch extruded to a cylinder. A chamfer
+        // or fillet on the top rim is *not* attempted: the rim meets the
+        // non-planar cylindrical face, and both edge ops in this slice
+        // are planar-only (they reject it with NonPlanarFace). See the
+        // module docs.
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Circle {
+            center: Vec2::new(3.0, -2.0),
+            radius: 5.0,
+        });
+        let depth = 4.0;
+        let tree = vec![Feature::ExtrudeSketch { sketch, depth }];
+        let first = rebuild(&tree, Tol::STANDARD).expect("flange rebuilds");
+        let second = rebuild(&tree, Tol::STANDARD).expect("flange rebuilds again");
+        assert_bit_identical(&first, &second);
+
+        let expected = PI * 25.0 * depth;
+        let actual = volume(&first);
+        assert!(
+            (actual - expected).abs() / expected < ANALYTIC_REL_TOL,
+            "volume {actual} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn gear_blank_from_trapezoid_teeth_matches_shoelace_volume() {
+        // Crude gear blank: 8 trapezoid teeth (lines only) -- per tooth
+        // root land, up-flank, tip land; the down-flank is the segment
+        // from one tooth's tip end to the next tooth's root start.
+        const TEETH: usize = 8;
+        const ROOT_RADIUS: f64 = 8.0;
+        const TIP_RADIUS: f64 = 11.0;
+        let pitch = std::f64::consts::TAU / TEETH as f64;
+        let mut points: Vec<Vec2> = Vec::new();
+        for tooth in 0..TEETH {
+            let base_angle = pitch * tooth as f64;
+            let polar =
+                |radius: f64, angle: f64| Vec2::new(radius * angle.cos(), radius * angle.sin());
+            points.push(polar(ROOT_RADIUS, base_angle));
+            points.push(polar(TIP_RADIUS, base_angle + pitch * 0.27));
+            points.push(polar(TIP_RADIUS, base_angle + pitch * 0.53));
+            points.push(polar(ROOT_RADIUS, base_angle + pitch * 0.8));
+        }
+        let mut sketch = Sketch::new();
+        for i in 0..points.len() {
+            let a = points[i];
+            let b = points[(i + 1) % points.len()];
+            sketch.push(Entity::Line { start: a, end: b });
+        }
+        let depth = 3.0;
+        let tree = vec![Feature::ExtrudeSketch {
+            sketch: sketch.clone(),
+            depth,
+        }];
+        let first = rebuild(&tree, Tol::STANDARD).expect("gear blank rebuilds");
+        let second = rebuild(&tree, Tol::STANDARD).expect("gear blank rebuilds again");
+        assert_bit_identical(&first, &second);
+
+        // Self-consistent expectation: shoelace area of the discretised
+        // wire (as extruded) times the depth.
+        let wire = extract_wire(&sketch, Tol::STANDARD.len).expect("gear wire extracts");
+        let Wire::Polygon(wire_points) = &wire else {
+            panic!("gear wire must be a polygon");
+        };
+        let mut twice_area = 0.0;
+        for i in 0..wire_points.len() {
+            twice_area += wire_points[i].cross(wire_points[(i + 1) % wire_points.len()]);
+        }
+        let expected = (twice_area * 0.5).abs() * depth;
+        let actual = volume(&first);
+        assert!(
+            (actual - expected).abs() / expected < 1e-9, // numeric-const: shoelace-vs-quadrature bound
+            "volume {actual} vs shoelace expectation {expected}"
+        );
+    }
+
+    #[test]
+    fn chamfer_by_edge_id_removes_the_prism() {
+        let sketch = rectangle_sketch(10.0, 4.0);
+        let depth = 2.0;
+        let base = || Feature::ExtrudeSketch {
+            sketch: sketch.clone(),
+            depth,
+        };
+        let base_solid = rebuild(&[base()], Tol::STANDARD).expect("plate rebuilds");
+        let edge = find_edge_along_x(&base_solid, 0.0, depth, 5.0);
+        let tree = vec![
+            base(),
+            Feature::Chamfer {
+                edge,
+                distance: 0.5,
+            },
+        ];
+        let first = rebuild(&tree, Tol::STANDARD).expect("chamfer rebuilds");
+        let second = rebuild(&tree, Tol::STANDARD).expect("chamfer rebuilds again");
+        assert_bit_identical(&first, &second);
+        // Removed: right-triangle prism, legs 0.5 along both faces,
+        // length 10 along the edge.
+        let expected = 10.0 * 4.0 * depth - 0.5 * 0.5 * 0.5 * 10.0;
+        let actual = volume(&first);
+        assert!(
+            (actual - expected).abs() / expected < 1e-9, // numeric-const: exact-prism quadrature bound
+            "volume {actual} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn revolve_base_feature_rebuilds_deterministically() {
+        // Rectangle profile on the sketch Y axis: radius 0..2, height
+        // 0..3 along Y, revolved a full turn: a cylinder of radius 2.
+        let mut sketch = Sketch::new();
+        sketch.push(line(0.0, 0.0, 2.0, 0.0));
+        sketch.push(line(2.0, 0.0, 2.0, 3.0));
+        sketch.push(line(2.0, 3.0, 0.0, 3.0));
+        sketch.push(line(0.0, 3.0, 0.0, 0.0));
+        let tree = vec![Feature::RevolveSketch { sketch }];
+        let first = rebuild(&tree, Tol::STANDARD).expect("revolve rebuilds");
+        let second = rebuild(&tree, Tol::STANDARD).expect("revolve rebuilds again");
+        assert_bit_identical(&first, &second);
+        let expected = PI * 4.0 * 3.0;
+        let actual = volume(&first);
+        assert!(
+            (actual - expected).abs() / expected < ANALYTIC_REL_TOL,
+            "volume {actual} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn malformed_trees_are_rejected() {
+        assert_eq!(rebuild(&[], Tol::STANDARD), Err(FeatureTreeError::Empty));
+
+        // Edge feature first: no solid exists for it to act on.
+        assert_eq!(
+            rebuild(
+                &[Feature::Fillet {
+                    edge: EdgeId(0),
+                    radius: 1.0,
+                }],
+                Tol::STANDARD
+            ),
+            Err(FeatureTreeError::MissingBaseFeature { index: 0 })
+        );
+        assert!(matches!(
+            rebuild(
+                &[Feature::Chamfer {
+                    edge: EdgeId(0),
+                    distance: 1.0,
+                }],
+                Tol::STANDARD
+            ),
+            Err(FeatureTreeError::MissingBaseFeature { index: 0 })
+        ));
+
+        // A second solid-producing feature is rejected, not fused.
+        let plate = rectangle_sketch(4.0, 3.0);
+        let tree = vec![
+            Feature::ExtrudeSketch {
+                sketch: plate.clone(),
+                depth: 2.0,
+            },
+            Feature::ExtrudeSketch {
+                sketch: plate,
+                depth: 1.0,
+            },
+        ];
+        assert_eq!(
+            rebuild(&tree, Tol::STANDARD),
+            Err(FeatureTreeError::UnexpectedSolidFeature { index: 1 })
+        );
+    }
+
+    #[test]
+    fn feature_errors_propagate_and_invalid_results_pass_through() {
+        // Sketch failure is nested under Sketch.
+        let tree = vec![Feature::ExtrudeSketch {
+            sketch: Sketch::new(),
+            depth: 1.0,
+        }];
+        assert_eq!(
+            rebuild(&tree, Tol::STANDARD),
+            Err(FeatureTreeError::Sketch(SketchFeatureError::Wire(
+                WireError::Empty
+            )))
+        );
+
+        // Invalid fillet radius propagates as Fillet(InvalidRadius).
+        let tree = vec![
+            Feature::ExtrudeSketch {
+                sketch: rectangle_sketch(4.0, 3.0),
+                depth: 2.0,
+            },
+            Feature::Fillet {
+                edge: EdgeId(0),
+                radius: 0.0,
+            },
+        ];
+        assert!(matches!(
+            rebuild(&tree, Tol::STANDARD),
+            Err(FeatureTreeError::Fillet(FilletError::InvalidRadius { .. }))
+        ));
+
+        // An out-of-range edge id fails as a dangling reference.
+        let tree = vec![
+            Feature::ExtrudeSketch {
+                sketch: rectangle_sketch(4.0, 3.0),
+                depth: 2.0,
+            },
+            Feature::Fillet {
+                edge: EdgeId(u32::MAX),
+                radius: 0.5,
+            },
+        ];
+        assert_eq!(
+            rebuild(&tree, Tol::STANDARD),
+            Err(FeatureTreeError::Fillet(FilletError::DanglingReference))
+        );
+
+        // InvalidResult from any underlying op passes through unwrapped.
+        let errors = vec![ValidateError::DanglingEdgeCurve {
+            edge: EdgeId(0),
+            curve: CurveId(0),
+        }];
+        assert_eq!(
+            FeatureTreeError::from(SketchFeatureError::InvalidResult(errors.clone())),
+            FeatureTreeError::InvalidResult(errors.clone())
+        );
+        assert_eq!(
+            FeatureTreeError::from(FilletError::InvalidResult(errors.clone())),
+            FeatureTreeError::InvalidResult(errors.clone())
+        );
+        assert_eq!(
+            FeatureTreeError::from(ChamferError::InvalidResult(errors.clone())),
+            FeatureTreeError::InvalidResult(errors)
+        );
+    }
+}
