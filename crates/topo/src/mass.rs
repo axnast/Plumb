@@ -87,13 +87,17 @@ fn integrate<T>(from: f64, to: f64, mut integrand: impl FnMut(f64) -> T) -> T
 where
     T: Default + Copy + std::ops::Add<T, Output = T> + std::ops::Mul<f64, Output = T>,
 {
-    const PANELS: usize = 8;
     if from == to || !(from.is_finite() && to.is_finite()) {
         return T::default();
     }
-    let panel = (to - from) / PANELS as f64;
+    // Eight panels make a full trigonometric period accurate; longer spans
+    // (loops winding more than one period in the parameter) subdivide so
+    // panel width stays at most an eighth of a period (π/4).
+    const MAX_PANEL: f64 = std::f64::consts::FRAC_PI_4;
+    let panels = (((to - from).abs() / MAX_PANEL).ceil() as usize).clamp(8, 256);
+    let panel = (to - from) / panels as f64;
     let mut sum = T::default();
-    for index in 0..PANELS {
+    for index in 0..panels {
         let start = from + panel * index as f64;
         for &(node, weight) in &GAUSS {
             sum = sum + integrand(start + panel * node) * (weight * panel);

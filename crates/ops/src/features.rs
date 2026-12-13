@@ -5,6 +5,13 @@
 //! plane. Extrusion produces the two caps and one planar side face per
 //! profile edge, shared through the usual welded builder, so the result is
 //! validated like every other solid this crate returns.
+//!
+//! [`sweep_wire`] generalises extrusion to an arbitrary profile frame:
+//! profile coordinates `(x, y)` map to `origin + u_axis * x + v_axis * y`
+//! and the solid is swept by a free `displacement` vector. The frame must
+//! be positive-handed with respect to the sweep, i.e.
+//! `(u_axis × v_axis) · displacement > 0` (well beyond tolerance);
+//! [`extrude_wire`] is the axis-aligned special case.
 
 use std::fmt;
 
@@ -23,6 +30,11 @@ pub enum FeatureError {
     SelfIntersectingProfile,
     /// Extrusion depth was not positive and finite.
     InvalidDepth { value: f64 },
+    /// The sweep frame is degenerate: a non-finite or near-zero axis or
+    /// displacement, parallel profile axes, a sweep lying (nearly) in the
+    /// profile plane, or a left-handed frame
+    /// (`(u_axis × v_axis) · displacement <= 0` beyond tolerance).
+    InvalidSweep,
     /// A topology construction failed.
     Topology(TopoError),
     /// The result failed validation.
@@ -40,6 +52,12 @@ impl fmt::Display for FeatureError {
             Self::InvalidDepth { value } => {
                 write!(f, "extrusion depth {value} must be positive and finite")
             }
+            Self::InvalidSweep => write!(
+                f,
+                "invalid sweep frame: axes and displacement must be finite and \
+                 non-degenerate, and (u_axis x v_axis) . displacement must be \
+                 positive (right-handed, sweep not in the profile plane)"
+            ),
             Self::Topology(error) => write!(f, "topology construction failed: {error}"),
             Self::InvalidResult(errors) => {
                 write!(f, "the extruded result is invalid: ")?;
@@ -64,8 +82,77 @@ fn segments_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
     opposite(orient2d(a, b, c), orient2d(a, b, d)) && opposite(orient2d(c, d, a), orient2d(c, d, b))
 }
 
+/// Floor for the dimensionless frame-sine checks in
+/// `validate_sweep_frame`: the profile axes must not be parallel and the
+/// sweep must not lie in the profile plane. A caller's angular tolerance
+/// can only raise this floor (`tol.sin_ang()`).
+const MIN_SWEEP_FRAME_SINE: f64 = 1e-9; // numeric-const: frame sine floor, ~Tol::STANDARD.ang
+
+/// A validated sweep frame: unit profile-plane normal (`u × v` direction)
+/// and the displacement length.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SweepFrame {
+    pub(crate) normal: Vec3,
+    pub(crate) displacement_length: f64,
+}
+
+/// Validate a sweep frame (`origin`/`u_axis`/`v_axis`/`displacement`).
+///
+/// Rejects non-finite or near-zero (at most `tol.len`) axes/displacement,
+/// (nearly) parallel profile axes, and sweeps whose sine against the
+/// profile normal is not positive beyond the frame-sine floor — that last
+/// check rejects both in-plane sweeps and left-handed frames
+/// (`(u_axis × v_axis) · displacement <= 0`), for which the CCW profile
+/// topology used here would wind inward.
+pub(crate) fn validate_sweep_frame(
+    origin: Vec3,
+    u_axis: Vec3,
+    v_axis: Vec3,
+    displacement: Vec3,
+    tol: Tol,
+) -> Result<SweepFrame, FeatureError> {
+    if !origin.is_finite()
+        || !u_axis.is_finite()
+        || !v_axis.is_finite()
+        || !displacement.is_finite()
+    {
+        return Err(FeatureError::InvalidSweep);
+    }
+    let u_length = u_axis.length();
+    let v_length = v_axis.length();
+    let displacement_length = displacement.length();
+    if !u_length.is_finite()
+        || !v_length.is_finite()
+        || !displacement_length.is_finite()
+        || u_length <= tol.len
+        || v_length <= tol.len
+        || displacement_length <= tol.len
+    {
+        return Err(FeatureError::InvalidSweep);
+    }
+    let sine_floor = tol.sin_ang().max(MIN_SWEEP_FRAME_SINE);
+    let cross = u_axis.cross(v_axis);
+    let axis_sine = cross.length() / (u_length * v_length);
+    if !axis_sine.is_finite() || axis_sine <= sine_floor {
+        return Err(FeatureError::InvalidSweep);
+    }
+    let normal = cross.normalized().ok_or(FeatureError::InvalidSweep)?;
+    let sweep_sine = normal.dot(displacement) / displacement_length;
+    if !sweep_sine.is_finite() || sweep_sine <= sine_floor {
+        return Err(FeatureError::InvalidSweep);
+    }
+    Ok(SweepFrame {
+        normal,
+        displacement_length,
+    })
+}
+
 /// Extrude a counter-clockwise simple profile polygon (XY plane) along +Z by
 /// `depth`.
+///
+/// This is [`sweep_wire`] with the identity frame (`origin = 0`, `u = +X`,
+/// `v = +Y`, `displacement = +Z * depth`), so both paths share one
+/// construction and winding.
 ///
 /// # Errors
 ///
@@ -74,6 +161,56 @@ fn segments_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
 pub fn extrude_wire(points: &[Vec2], depth: f64, tol: Tol) -> Result<Brep, FeatureError> {
     if !(depth.is_finite() && depth > 0.0) {
         return Err(FeatureError::InvalidDepth { value: depth });
+    }
+    sweep_wire(points, Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z * depth, tol)
+}
+
+/// Sweep a counter-clockwise simple profile polygon along a free
+/// `displacement` vector in an arbitrary profile frame.
+///
+/// Profile point `(x, y)` maps to `origin + u_axis * x + v_axis * y` — the
+/// axes are used *as given*, so their lengths scale/shear the profile and
+/// they need not be orthogonal. The solid is the prism between that mapped
+/// polygon and its translate by `displacement` (used as given, not
+/// normalised): `displacement` is a full displacement vector, not a
+/// direction-plus-length pair. Because the sweep is linear, every side
+/// face (profile edge × displacement) is planar even for oblique sweeps.
+///
+/// Orientation: the profile must be counter-clockwise in its local
+/// `(u_axis, v_axis)` frame (positive signed area w.r.t. `u_axis × v_axis`)
+/// and the frame must be right-handed w.r.t. the sweep,
+/// `(u_axis × v_axis) · displacement > 0` beyond tolerance. Under that
+/// condition the usual topology (start cap reversed, end cap forward, side
+/// faces wound along the profile) has outward faces: the start cap faces
+/// `-(u × v)`, the end cap faces `+(u × v)`, and each side face's outward
+/// normal is `edge × displacement` normalised. Left-handed or in-plane
+/// sweeps are rejected with [`FeatureError::InvalidSweep`] rather than
+/// silently flipping windings.
+///
+/// Volume is `signed_area × (u_axis × v_axis) · displacement` (profile
+/// area in local coordinates times the determinant-like factor), which for
+/// unit orthogonal axes is the familiar `area × (displacement · n̂)`.
+///
+/// # Errors
+///
+/// Returns [`FeatureError::InvalidSweep`] for non-finite/near-zero axes or
+/// displacement, parallel profile axes, or a left-handed/in-plane sweep;
+/// [`FeatureError::DegenerateProfile`], [`FeatureError::ClockwiseProfile`]
+/// or [`FeatureError::SelfIntersectingProfile`] for bad profiles; and
+/// [`FeatureError::Topology`]/[`FeatureError::InvalidResult`] if the built
+/// solid fails construction or validation.
+pub fn sweep_wire(
+    profile: &[Vec2],
+    origin: Vec3,
+    u_axis: Vec3,
+    v_axis: Vec3,
+    displacement: Vec3,
+    tol: Tol,
+) -> Result<Brep, FeatureError> {
+    let frame = validate_sweep_frame(origin, u_axis, v_axis, displacement, tol)?;
+    let points = profile;
+    if points.iter().any(|point| !point.is_finite()) {
+        return Err(FeatureError::DegenerateProfile);
     }
     let n = points.len();
     if n < 3 {
@@ -112,8 +249,9 @@ pub fn extrude_wire(points: &[Vec2], depth: f64, tol: Tol) -> Result<Brep, Featu
         return Err(FeatureError::ClockwiseProfile);
     }
 
-    let bottom = |index: usize| Vec3::new(points[index].x, points[index].y, 0.0);
-    let top = |index: usize| Vec3::new(points[index].x, points[index].y, depth);
+    // Start cap: profile mapped into the frame. End cap: start + displacement.
+    let bottom = |index: usize| origin + u_axis * points[index].x + v_axis * points[index].y;
+    let top = |index: usize| bottom(index) + displacement;
 
     let mut builder = BrepBuilder::new();
     let bottom_vertices: Vec<VertexId> = (0..n)
@@ -157,7 +295,7 @@ pub fn extrude_wire(points: &[Vec2], depth: f64, tol: Tol) -> Result<Brep, Featu
             tol.len,
         ));
         let vertical_curve = builder.add_curve(
-            Line::new(bottom(i), Vec3::Z)
+            Line::new(bottom(i), displacement)
                 .ok_or(TopoError::DegenerateEdge)
                 .map_err(FeatureError::Topology)?
                 .into(),
@@ -167,20 +305,21 @@ pub fn extrude_wire(points: &[Vec2], depth: f64, tol: Tol) -> Result<Brep, Featu
             bottom_vertices[i],
             top_vertices[i],
             0.0,
-            depth,
+            frame.displacement_length,
             tol.len,
         ));
     }
 
     let mut face_ids = Vec::with_capacity(n + 2);
-    // Bottom cap (outward -Z): ring traversed backwards.
+    // Start cap (outward -(u x v)): ring traversed backwards.
     let bottom_surface = builder.add_surface(
-        Plane::from_normal(Vec3::ZERO, -Vec3::Z)
+        Plane::from_normal(bottom(0), -frame.normal)
             .ok_or(TopoError::DegenerateSurface)
             .map_err(FeatureError::Topology)?
             .into(),
     );
-    // Bottom cap traversed clockwise seen from above: edges in reverse order.
+    // Start cap traversed clockwise seen from the +(u x v) side: edges in
+    // reverse order.
     let bottom_uses: Vec<(EdgeId, bool)> = bottom_edges
         .iter()
         .rev()
@@ -188,9 +327,9 @@ pub fn extrude_wire(points: &[Vec2], depth: f64, tol: Tol) -> Result<Brep, Featu
         .collect();
     let bottom_loop = builder.add_loop(&bottom_uses);
     face_ids.push(builder.add_face(bottom_surface, true, &[bottom_loop], tol.len));
-    // Top cap (outward +Z).
+    // End cap (outward +(u x v)).
     let top_surface = builder.add_surface(
-        Plane::from_normal(Vec3::new(0.0, 0.0, depth), Vec3::Z)
+        Plane::from_normal(top(0), frame.normal)
             .ok_or(TopoError::DegenerateSurface)
             .map_err(FeatureError::Topology)?
             .into(),
@@ -201,8 +340,13 @@ pub fn extrude_wire(points: &[Vec2], depth: f64, tol: Tol) -> Result<Brep, Featu
     // Side faces.
     for i in 0..n {
         let next = (i + 1) % n;
-        let direction = points[next] - points[i];
-        let outward = Vec3::new(direction.y, -direction.x, 0.0)
+        // Outward side normal: perpendicular to both the mapped profile
+        // edge and the sweep. For a CCW profile with
+        // (u x v) . displacement > 0 this is `edge x displacement`
+        // (in the axis-aligned case: (dy, -dx, 0) scaled by depth).
+        let edge_direction = bottom(next) - bottom(i);
+        let outward = edge_direction
+            .cross(displacement)
             .normalized()
             .ok_or(FeatureError::DegenerateProfile)?;
         let surface = builder.add_surface(
@@ -300,5 +444,189 @@ mod tests {
             extrude_wire(&square[..2], 1.0, Tol::STANDARD),
             Err(FeatureError::DegenerateProfile)
         ));
+    }
+
+    #[test]
+    fn square_in_xz_plane_swept_diagonally_has_analytic_volume() {
+        // Profile in the XZ plane at y = 2: local (x, y) -> (1 + x, 2, 3 + y).
+        // u x v = X x Z = -Y, so area 2 * ((u x v) . displacement)
+        // = 2 * 2 = 4 (signed area 2, displacement (1, -2, 0.5)).
+        let profile = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(2.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        let brep = sweep_wire(
+            &profile,
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::X,
+            Vec3::Z,
+            Vec3::new(1.0, -2.0, 0.5),
+            Tol::STANDARD,
+        )
+        .expect("diagonal sweep");
+        assert_eq!(brep.faces.len(), 6);
+        assert!((volume(&brep) - 4.0).abs() < 1e-9, "{}", volume(&brep)); // numeric-const: analytic prism volume bound
+        let mesh = plumb_topo::tessellate(&brep, Tol::STANDARD).expect("tessellate");
+        assert!(mesh.is_watertight());
+    }
+
+    #[test]
+    fn scaled_axes_scale_the_swept_volume() {
+        // u is used as given (length 2): mapped profile area is 2, sweep
+        // height along +Z is 3, so volume = 1 * ((2,0,0)x(0,1,0)) . (0,0,3) = 6.
+        let profile = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        let brep = sweep_wire(
+            &profile,
+            Vec3::ZERO,
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::Y,
+            Vec3::new(0.0, 0.0, 3.0),
+            Tol::STANDARD,
+        )
+        .expect("scaled sweep");
+        assert!((volume(&brep) - 6.0).abs() < 1e-9, "{}", volume(&brep)); // numeric-const: analytic prism volume bound
+
+        // Sheared (non-orthogonal) axes are accepted too: v = X + Y gives
+        // (u x v) = Z, so volume = 1 * ((X x (X+Y)) . (0,0,2)) = 2.
+        let sheared = sweep_wire(
+            &profile,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 2.0),
+            Tol::STANDARD,
+        )
+        .expect("sheared sweep");
+        assert!(
+            (volume(&sheared) - 2.0).abs() < 1e-9,
+            "{}",
+            volume(&sheared)
+        ); // numeric-const: analytic prism volume bound
+    }
+
+    #[test]
+    fn sweep_wire_axis_aligned_matches_extrude_wire_volume() {
+        let profile = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(2.0, 3.0),
+            Vec2::new(0.0, 3.0),
+        ];
+        let swept = sweep_wire(
+            &profile,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z * 4.0,
+            Tol::STANDARD,
+        )
+        .expect("axis-aligned sweep");
+        let extruded = extrude_wire(&profile, 4.0, Tol::STANDARD).expect("extrude");
+        assert_eq!(swept.faces.len(), extruded.faces.len());
+        assert!((volume(&swept) - 24.0).abs() < 1e-9, "{}", volume(&swept)); // numeric-const: analytic box volume bound
+        assert!(
+            (volume(&swept) - volume(&extruded)).abs() < 1e-9, // numeric-const: sweep/extrude equivalence bound
+            "{} vs {}",
+            volume(&swept),
+            volume(&extruded)
+        );
+    }
+
+    #[test]
+    fn left_handed_and_degenerate_sweep_frames_are_rejected() {
+        let square = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        // Left-handed: (X x Y) . (-Z) < 0.
+        assert!(matches!(
+            sweep_wire(
+                &square,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Vec3::new(0.0, 0.0, -1.0),
+                Tol::STANDARD
+            ),
+            Err(FeatureError::InvalidSweep)
+        ));
+        // Sweep lying in the profile plane.
+        assert!(matches!(
+            sweep_wire(
+                &square,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Vec3::new(1.0, 0.0, 0.0),
+                Tol::STANDARD
+            ),
+            Err(FeatureError::InvalidSweep)
+        ));
+        // Zero and near-zero displacements.
+        assert!(matches!(
+            sweep_wire(
+                &square,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Vec3::ZERO,
+                Tol::STANDARD
+            ),
+            Err(FeatureError::InvalidSweep)
+        ));
+        assert!(matches!(
+            sweep_wire(
+                &square,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Vec3::Z * (Tol::STANDARD.len * 0.5),
+                Tol::STANDARD
+            ),
+            Err(FeatureError::InvalidSweep)
+        ));
+        // Parallel profile axes and a zero axis.
+        assert!(matches!(
+            sweep_wire(
+                &square,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::Z,
+                Tol::STANDARD
+            ),
+            Err(FeatureError::InvalidSweep)
+        ));
+        assert!(matches!(
+            sweep_wire(
+                &square,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                Vec3::Y,
+                Vec3::Z,
+                Tol::STANDARD
+            ),
+            Err(FeatureError::InvalidSweep)
+        ));
+        // A known-good frame still gives the box volume afterwards.
+        let brep = sweep_wire(
+            &square,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            Tol::STANDARD,
+        )
+        .expect("unit sweep");
+        assert!((volume(&brep) - 1.0).abs() < 1e-9, "{}", volume(&brep)); // numeric-const: analytic unit-box volume bound
     }
 }

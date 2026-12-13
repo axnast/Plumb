@@ -5,3 +5,21 @@
 {"area": 118.4352528130723, "description": "BRepPrimAPI_MakeTorus R=3 r=1", "file": "torus.step", "schema": "AP214IS", "unit": "MM", "volume": 59.21762640653615}
 {"area": 2720.4424506661585, "description": "box 20^3 minus cylinder r=3 through-hole along z", "file": "box_minus_cylinder.step", "schema": "AP214IS", "unit": "MM", "volume": 7434.513322353836}
 {"area": 861.5618903009397, "description": "sphere r=10 intersect box [-6,6]^3", "file": "sphere_intersect_box.step", "schema": "AP214IS", "unit": "MM", "volume": 1727.568765104897}
+{"area": 2714.1592653589796, "description": "box 20^3 fuse cylinder r=5 h=30 along z (protrudes both faces)", "file": "box_union_cylinder.step", "schema": "AP214IS", "unit": "MM", "volume": 8785.398163397447}
+{"area": 1407.4335088082273, "description": "box 20^3 intersect cylinder r=8 h=30 along z", "file": "box_intersect_cylinder.step", "schema": "AP214IS", "unit": "MM", "volume": 4021.2385965949343}
+{"area": 942.4777960769378, "description": "sphere r=10 minus box 10x20x20 centred (5,0,0) (x>=0 half)", "file": "sphere_minus_box.step", "schema": "AP214IS", "unit": "MM", "volume": 2094.3951023931954}
+{"area": 492.62737640806074, "description": "cylinder r=5 h=20 intersect sphere r=7 at (0,0,2) (lens)", "file": "cylinder_intersect_sphere.step", "schema": "AP214IS", "unit": "MM", "volume": 944.2559054595779}
+{"area": 835.0001057454675, "description": "cylinder r=5 h=20 minus sphere r=6 at (4,0,2)", "file": "cylinder_minus_sphere.step", "schema": "AP214IS", "unit": "MM", "volume": 1124.8205053916258}
+{"area": 663.9652763261992, "description": "cone frustum r1=2 r2=9 h=16 intersect box 16x16x12 centred (2,0,0)", "file": "cone_intersect_box.step", "schema": "AP214IS", "unit": "MM", "volume": 1196.7863832494224}
+{"area": 262.00324685486294, "description": "torus R=6 r=2 minus box 8x20x20 centred (4,0,0)", "file": "torus_minus_box.step", "schema": "AP214IS", "unit": "MM", "volume": 236.87050562614453}
+{"area": 446.42089505972314, "description": "torus R=6 r=2 intersect box 20x20x4 centred (0,0,1)", "file": "torus_intersect_box.step", "schema": "AP214IS", "unit": "MM", "volume": 381.1241179472914}
+{"area": 1065.061924895423, "description": "sphere r=6 at (8,0,0) fuse box 12^3", "file": "sphere_union_box.step", "schema": "AP214IS", "unit": "MM", "volume": 2398.20642310302}
+{"area": 4260.247721215491, "description": "box 24^3 minus sphere r=10 at (6,0,0) (pokes out +x face)", "file": "box_minus_sphere.step", "schema": "AP214IS", "unit": "MM", "volume": 10070.843970893484}
+{"area": 1248.8660038615203, "description": "cone frustum r1=3 r2=10 h=16 minus cylinder r=3 at x=2 along z", "file": "cone_minus_cylinder.step", "schema": "AP214IS", "unit": "MM", "volume": 1899.6039359909882}
+{"area": 910.7207343312117, "description": "box 20^3 intersect cylinder r=5 h=30 along (1,0,1) (ellipse edges)", "file": "tilted_cylinder_intersect_box.step", "schema": "AP214IS", "unit": "MM", "volume": 1888.1081353663867}
+{"area": 1239.9999999999998, "description": "box 20x14x10 rotated 37 deg about (1,1,1), translated (5,-3,2)", "file": "rotated_box.step", "schema": "AP214IS", "unit": "MM", "volume": 2799.9999999999995}
+{"area": 502.6548245743669, "description": "cylinder r=4 h=16 rotated 45 deg about x, translated (3,2,1)", "file": "tilted_cylinder.step", "schema": "AP214IS", "unit": "MM", "volume": 804.2477193189872}
+{"area": 473.7410112522892, "description": "torus R=6 r=2 rotated 60 deg about x, translated (-4,5,0)", "file": "rotated_torus.step", "schema": "AP214IS", "unit": "MM", "volume": 473.7410112522892}
+{"area": 396.3516132870166, "description": "cone frustum r1=2 r2=6 h=10 rotated 30 deg about y, translated (7,-2,3)", "file": "translated_cone.step", "schema": "AP214IS", "unit": "MM", "volume": 544.5427266222308}
+{"area": 2189.4512719466775, "description": "box 20^3, all 12 edges filleted r=2 (cylindrical fillets + spherical corners)", "file": "filleted_box.step", "schema": "AP214IS", "unit": "MM", "volume": 7804.696111127531}
+{"area": 2106.7708208723698, "description": "box 20^3, all 12 edges chamfered 2x2", "file": "chamfered_box.step", "schema": "AP214IS", "unit": "MM", "volume": 7562.666666666664}

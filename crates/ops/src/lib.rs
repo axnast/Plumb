@@ -19,12 +19,13 @@ pub use boolean::{BooleanError, intersect_solids};
 pub use bsp::{BooleanOp, boolean_solids};
 pub use bvh::Bvh;
 pub use chamfer::{ChamferError, chamfer_edge};
-pub use features::{FeatureError, extrude_wire};
+pub use features::{FeatureError, extrude_wire, sweep_wire};
 pub use fillet::{FilletError, fillet_edge};
 pub use revolve::{RevolveError, revolve_wire};
 pub mod sketch_features;
 pub use sketch_features::{
-    SketchFeatureError, extrude_sketch, extrude_sketch_holes, revolve_sketch,
+    SketchFeatureError, extrude_sketch, extrude_sketch_general, extrude_sketch_holes,
+    revolve_sketch,
 };
 pub mod feature_tree;
 pub use feature_tree::{Feature, FeatureTreeError, rebuild};

@@ -17,6 +17,12 @@
 //!   with [`SketchFeatureError::UnsupportedCircleRevolve`] rather than
 //!   silently discretising the circle into a faceted profile.
 //!
+//! [`extrude_sketch_general`] additionally extrudes the single wire in an
+//! arbitrary frame (see [`crate::features::sweep_wire`]): polygon wires are
+//! swept by the full `displacement` vector, while a circle wire becomes a
+//! right circular cylinder of the sketch radius along that displacement
+//! (see its docs for the exact semantics/limits).
+//!
 //! Only one closed wire is supported by [`extrude_sketch`]/[`revolve_sketch`]
 //! (see [`plumb_sketch::extract_wire`]). [`extrude_sketch_holes`] additionally
 //! handles multi-loop sketches (holes and disjoint outers, classified by
@@ -35,14 +41,14 @@
 
 use std::fmt;
 
-use plumb_math::{Tol, Transform, Vec2, Vec3};
+use plumb_math::{Quat, Tol, Transform, Vec2, Vec3};
 use plumb_sketch::{Sketch, Wire, WireError, extract_wire, extract_wires};
 use plumb_topo::{Brep, TopoError, ValidateError, validate};
 
 use crate::boolean::BooleanError;
 use crate::bsp::{BooleanOp, boolean_solids};
 
-use crate::features::{FeatureError, extrude_wire};
+use crate::features::{FeatureError, extrude_wire, sweep_wire, validate_sweep_frame};
 use crate::revolve::{RevolveError, revolve_wire};
 
 /// Hole-tool overshoot per end, as a fraction of the extrusion depth.
@@ -164,6 +170,97 @@ pub fn extrude_sketch(sketch: &Sketch, depth: f64, tol: Tol) -> Result<Brep, Ske
     }
     let wire = extract_wire(sketch, tol.len)?;
     let solid = solid_for_wire(&wire, depth, tol, 0.0)?;
+    validate(&solid).map_err(SketchFeatureError::InvalidResult)?;
+    Ok(solid)
+}
+
+/// Shortest-arc rotation taking unit `from` to unit `to`.
+///
+/// `plumb_math::Quat` has no from-to helper, so this composes
+/// `Quat::from_axis_angle` with axis `from × to` and angle
+/// `atan2(|from × to|, from · to)`. Exactly antiparallel inputs (zero
+/// cross product, negative dot) rotate by π about an arbitrary axis
+/// perpendicular to `from`; parallel inputs give the identity. Non-finite
+/// or zero inputs also give the identity — callers validate beforehand.
+fn quat_from_unit_vectors(from: Vec3, to: Vec3) -> Quat {
+    let (Some(from), Some(to)) = (from.normalized(), to.normalized()) else {
+        return Quat::IDENTITY;
+    };
+    let dot = from.dot(to).clamp(-1.0, 1.0);
+    let cross = from.cross(to);
+    if cross.length_squared() == 0.0 {
+        if dot > 0.0 {
+            return Quat::IDENTITY;
+        }
+        let helper = if from.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        return Quat::from_axis_angle(from.cross(helper), std::f64::consts::PI);
+    }
+    Quat::from_axis_angle(cross, cross.length().atan2(dot))
+}
+
+/// Extrude the single closed wire of `sketch` in an arbitrary frame by the
+/// full `displacement` vector.
+///
+/// Sketch coordinates `(x, y)` map to `origin + u_axis * x + v_axis * y`
+/// (axes used as given: lengths scale/shear the profile, orthogonality is
+/// not required) and the solid is swept by `displacement` exactly as in
+/// [`sweep_wire`] — `displacement` is a vector, not a direction-plus-length
+/// pair. Polygon wires go through [`sweep_wire`], so their volume is
+/// `signed_area × (u_axis × v_axis) · displacement` and left-handed /
+/// in-plane frames are rejected.
+///
+/// Circle wires become an exact *right* circular cylinder
+/// ([`plumb_topo::cylinder_brep`]): radius is the sketch radius as given,
+/// height is `|displacement|`, the axis points along `displacement`, and
+/// the base centre is the mapped centre `origin + u_axis * cx + v_axis *
+/// cy`. The cylinder (built around +Z spanning `0..|displacement|`) is
+/// placed with `Transform::from_parts(quat_from_unit_vectors(+Z,
+/// displacement-hat), mapped_centre, 1.0)`; the twist about the axis is
+/// whatever that shortest-arc rotation gives, which does not affect the
+/// solid region. Volume is therefore `π r² |displacement|`. This coincides
+/// with a literal sweep of the mapped circle exactly when `u_axis`/`v_axis`
+/// are unit and orthogonal and `displacement` is parallel to `u_axis ×
+/// v_axis`; for oblique sweeps or scaled/sheared axes the circle path is a
+/// right cylinder along `displacement` (caps perpendicular to
+/// `displacement`, radius unscaled), *not* the oblique/elliptic prism the
+/// polygon path produces — an elliptic-cylinder surface is not
+/// representable with the analytic cylinder surface used here. The frame
+/// handedness/degeneracy checks are the same as the polygon path.
+///
+/// With `origin = 0`, `u_axis = +X`, `v_axis = +Y` and
+/// `displacement = +Z * depth` this is exactly [`extrude_sketch`].
+/// Multi-loop (holed) sketches are not handled here; use
+/// [`extrude_sketch_holes`] for the axis-aligned holed path.
+///
+/// # Errors
+///
+/// Returns [`SketchFeatureError`] when the frame is invalid
+/// ([`FeatureError::InvalidSweep`], checked before wire extraction as the
+/// depth check is in [`extrude_sketch`]), when the sketch has no single
+/// closed wire, or when the resulting solid fails construction or
+/// validation.
+pub fn extrude_sketch_general(
+    sketch: &Sketch,
+    origin: Vec3,
+    u_axis: Vec3,
+    v_axis: Vec3,
+    displacement: Vec3,
+    tol: Tol,
+) -> Result<Brep, SketchFeatureError> {
+    let frame = validate_sweep_frame(origin, u_axis, v_axis, displacement, tol)?;
+    let wire = extract_wire(sketch, tol.len)?;
+    let solid = match &wire {
+        Wire::Polygon(points) => sweep_wire(points, origin, u_axis, v_axis, displacement, tol)?,
+        Wire::Circle { center, radius } => {
+            let direction = displacement
+                .normalized()
+                .ok_or(FeatureError::InvalidSweep)?;
+            let base_centre = origin + u_axis * center.x + v_axis * center.y;
+            let rotation = quat_from_unit_vectors(Vec3::Z, direction);
+            let cylinder = plumb_topo::cylinder_brep(*radius, frame.displacement_length)?;
+            cylinder.transformed(Transform::from_parts(rotation, base_centre, 1.0))
+        }
+    };
     validate(&solid).map_err(SketchFeatureError::InvalidResult)?;
     Ok(solid)
 }
@@ -598,6 +695,123 @@ mod tests {
             Err(SketchFeatureError::Extrude(
                 FeatureError::InvalidDepth { .. }
             ))
+        ));
+    }
+
+    #[test]
+    fn circle_general_frame_extrudes_to_exact_cylinder_along_displacement() {
+        // Centre (1, 2), radius 2; frame origin (5, -1, 2) with u = +X,
+        // v = +Y maps the centre to (6, 1, 2). Displacement (1, 2, 2) has
+        // length 3, so the right cylinder volume is pi * 2^2 * 3.
+        let mut sketch = Sketch::new();
+        sketch.push(Entity::Circle {
+            center: Vec2::new(1.0, 2.0),
+            radius: 2.0,
+        });
+        let displacement = Vec3::new(1.0, 2.0, 2.0);
+        let brep = extrude_sketch_general(
+            &sketch,
+            Vec3::new(5.0, -1.0, 2.0),
+            Vec3::X,
+            Vec3::Y,
+            displacement,
+            Tol::STANDARD,
+        )
+        .expect("general circle extrude");
+        assert_eq!(brep.faces.len(), 3);
+        let expected = PI * 4.0 * 3.0;
+        let volume = mass(&brep).volume;
+        assert!(
+            (volume - expected).abs() / expected < 1e-12, // numeric-const: analytic cylinder quadrature bound
+            "volume {volume} vs {expected}"
+        );
+        // Every vertex sits on the base/top circle: radial distance 2
+        // from the axis through (6, 1, 2) along displacement, at axial
+        // coordinate 0 or |displacement| = 3.
+        let centre = Vec3::new(6.0, 1.0, 2.0);
+        let axis = displacement.normalized().expect("unit displacement");
+        assert!(!brep.vertices.is_empty());
+        for vertex in &brep.vertices {
+            let rel = vertex.point - centre;
+            let axial = rel.dot(axis);
+            let radial = (rel - axis * axial).length();
+            assert!(
+                (radial - 2.0).abs() < 1e-9, // numeric-const: vertex placement bound
+                "vertex {:?} radial distance {radial}",
+                vertex.point
+            );
+            assert!(
+                axial.abs() < 1e-9 || (axial - 3.0).abs() < 1e-9, // numeric-const: vertex placement bound
+                "vertex {:?} axial coordinate {axial}",
+                vertex.point
+            );
+        }
+    }
+
+    #[test]
+    fn polygon_general_frame_sweeps_and_matches_axis_aligned_extrude() {
+        let mut sketch = Sketch::new();
+        push_rect(&mut sketch, 0.0, 0.0, 2.0, 3.0);
+
+        // Identity frame: exactly the plain extrusion, volume 2*3*4 = 24.
+        let axis_aligned = extrude_sketch_general(
+            &sketch,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z * 4.0,
+            Tol::STANDARD,
+        )
+        .expect("axis-aligned general extrude");
+        let plain = extrude_sketch(&sketch, 4.0, Tol::STANDARD).expect("plain extrude");
+        assert_volume_rel(&axis_aligned, 24.0);
+        assert_eq!(mass(&axis_aligned).volume, mass(&plain).volume);
+
+        // XZ frame swept diagonally: area 6 * ((X x Z) . (1, -2, 0.5))
+        // = 6 * 2 = 12.
+        let diagonal = extrude_sketch_general(
+            &sketch,
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::X,
+            Vec3::Z,
+            Vec3::new(1.0, -2.0, 0.5),
+            Tol::STANDARD,
+        )
+        .expect("diagonal general extrude");
+        assert_volume_rel(&diagonal, 12.0);
+    }
+
+    #[test]
+    fn general_frame_left_handed_is_rejected_for_polygon_and_circle() {
+        let mut rect = Sketch::new();
+        push_rect(&mut rect, 0.0, 0.0, 2.0, 3.0);
+        assert!(matches!(
+            extrude_sketch_general(
+                &rect,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Vec3::new(0.0, 0.0, -1.0),
+                Tol::STANDARD
+            ),
+            Err(SketchFeatureError::Extrude(FeatureError::InvalidSweep))
+        ));
+
+        let mut circle = Sketch::new();
+        circle.push(Entity::Circle {
+            center: Vec2::ZERO,
+            radius: 1.0,
+        });
+        assert!(matches!(
+            extrude_sketch_general(
+                &circle,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Vec3::new(0.0, 0.0, -1.0),
+                Tol::STANDARD
+            ),
+            Err(SketchFeatureError::Extrude(FeatureError::InvalidSweep))
         ));
     }
 }
