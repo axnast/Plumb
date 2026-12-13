@@ -1054,6 +1054,209 @@ mod tests {
         assert!(outer_area.abs() > hole_area.abs());
     }
 
+    /// Spherical cap (latitude `v0 = 0.4` on an `r = 6` sphere) closed by
+    /// its disk, optionally with a zero-area meridian slit from the
+    /// boundary point at `u = 0` up to the north pole and back inserted
+    /// in the spherical loop (the pole vertex repeats). The slit variant
+    /// differs from the plain loop only by that out-and-back excursion.
+    fn pole_slit_cap_brep(with_slit: bool) -> Brep {
+        use crate::brep::BrepBuilder;
+        use crate::geom::{CurveGeom, SurfaceGeom};
+        use plumb_geom::{Circle, Plane, Sphere};
+        let radius = 6.0_f64;
+        let v0 = 0.4_f64;
+        let h = radius * v0.sin();
+        let cr = radius * v0.cos();
+        let mut b = BrepBuilder::new();
+        let lat_curve = b.add_curve(CurveGeom::Circle(Circle {
+            center: Vec3::new(0.0, 0.0, h),
+            u_axis: Vec3::X,
+            v_axis: Vec3::Y,
+            radius: cr,
+        }));
+        let mer_curve = b.add_curve(CurveGeom::Circle(Circle {
+            center: Vec3::ZERO,
+            u_axis: Vec3::X,
+            v_axis: Vec3::Z,
+            radius,
+        }));
+        let a = b.add_vertex(Vec3::new(cr, 0.0, h), TOL_LEN);
+        let n = b.add_vertex(Vec3::new(0.0, 0.0, radius), TOL_LEN);
+        let lat = b.add_edge(lat_curve, a, a, 0.0, std::f64::consts::TAU, TOL_LEN);
+        let mer = b.add_edge(mer_curve, a, n, v0, std::f64::consts::FRAC_PI_2, TOL_LEN);
+        let sphere_loop = if with_slit {
+            b.add_loop(&[(lat, true), (mer, true), (mer, false)])
+        } else {
+            b.add_loop(&[(lat, true)])
+        };
+        let disk_loop = b.add_loop(&[(lat, false)]);
+        let ss = b.add_surface(SurfaceGeom::Sphere(
+            Sphere::new(Vec3::ZERO, radius).unwrap(),
+        ));
+        let ds = b.add_surface(SurfaceGeom::Plane(
+            Plane::from_normal(Vec3::new(0.0, 0.0, h), Vec3::Z).unwrap(),
+        ));
+        let sf = b.add_face(ss, true, &[sphere_loop], TOL_LEN);
+        let df = b.add_face(ds, false, &[disk_loop], TOL_LEN);
+        b.add_shell(&[sf, df], true);
+        b.finish().unwrap()
+    }
+
+    /// Spherical segment `x <= 2` of an `r = 6` sphere (the complement
+    /// of the small cap around the `+X` equator point, whose bounding
+    /// circle crosses the `u = 0` seam at the top/bottom vertices
+    /// `(2, 0, ±√32)`), closed by the disk at `x = 2`. With `with_slits`
+    /// the loop carries the C3 `cylinder_minus_sphere` shape: at the
+    /// lower seam vertex a meridian excursion to the south pole and
+    /// back, and at the upper seam vertex the same to the north pole.
+    /// In unwrapped `(u, v)` the loop winds around the excluded cap
+    /// (complement-region path), and the excursions are zero-area
+    /// spikes along `u = 0`.
+    fn two_slit_segment_brep(with_slits: bool) -> Brep {
+        use crate::brep::BrepBuilder;
+        use crate::geom::{CurveGeom, SurfaceGeom};
+        use plumb_geom::{Circle, Plane, Sphere};
+        let radius = 6.0_f64;
+        let d = 2.0_f64;
+        let cr = (radius * radius - d * d).sqrt();
+        let s0 = (d / radius).acos();
+        let upper = Vec3::new(d, 0.0, cr);
+        let lower = Vec3::new(d, 0.0, -cr);
+        let mut b = BrepBuilder::new();
+        let circ = b.add_curve(CurveGeom::Circle(Circle {
+            center: Vec3::new(d, 0.0, 0.0),
+            u_axis: Vec3::Y,
+            v_axis: Vec3::Z,
+            radius: cr,
+        }));
+        let mer = b.add_curve(CurveGeom::Circle(Circle {
+            center: Vec3::ZERO,
+            u_axis: Vec3::X,
+            v_axis: Vec3::Z,
+            radius,
+        }));
+        let vu = b.add_vertex(upper, TOL_LEN);
+        let vl = b.add_vertex(lower, TOL_LEN);
+        let vn = b.add_vertex(Vec3::new(0.0, 0.0, radius), TOL_LEN);
+        let vs = b.add_vertex(Vec3::new(0.0, 0.0, -radius), TOL_LEN);
+        let front = b.add_edge(
+            circ,
+            vl,
+            vu,
+            -std::f64::consts::FRAC_PI_2,
+            std::f64::consts::FRAC_PI_2,
+            TOL_LEN,
+        );
+        let back = b.add_edge(
+            circ,
+            vu,
+            vl,
+            std::f64::consts::FRAC_PI_2,
+            3.0 * std::f64::consts::FRAC_PI_2,
+            TOL_LEN,
+        );
+        let north = b.add_edge(mer, vu, vn, s0, std::f64::consts::FRAC_PI_2, TOL_LEN);
+        let south = b.add_edge(mer, vl, vs, -s0, -std::f64::consts::FRAC_PI_2, TOL_LEN);
+        let sphere_loop = if with_slits {
+            b.add_loop(&[
+                (front, false),
+                (south, true),
+                (south, false),
+                (back, false),
+                (north, true),
+                (north, false),
+            ])
+        } else {
+            b.add_loop(&[(front, false), (back, false)])
+        };
+        let disk_loop = b.add_loop(&[(front, true), (back, true)]);
+        let ss = b.add_surface(SurfaceGeom::Sphere(
+            Sphere::new(Vec3::ZERO, radius).unwrap(),
+        ));
+        let ds = b.add_surface(SurfaceGeom::Plane(
+            Plane::from_normal(Vec3::new(d, 0.0, 0.0), Vec3::X).unwrap(),
+        ));
+        let sf = b.add_face(ss, true, &[sphere_loop], TOL_LEN);
+        let df = b.add_face(ds, true, &[disk_loop], TOL_LEN);
+        b.add_shell(&[sf, df], true);
+        b.finish().unwrap()
+    }
+
+    #[test]
+    fn pole_slit_spherical_cap_mass_is_exact() {
+        // The out-and-back meridian excursion to the pole must not
+        // change the cap's mass: up and back along the same meridian
+        // (`u` constant) the boundary integrand cancels, and the pole
+        // detour closes the winding loop as before.
+        use std::f64::consts::PI;
+        let (r, v0) = (6.0_f64, 0.4_f64);
+        let h = r * v0.sin();
+        let hc = r - h;
+        let expected_volume = PI * hc * hc * (r - hc / 3.0);
+        let expected_area = 2.0 * PI * r * hc + PI * (r * v0.cos()).powi(2);
+        // ∫π(R²z²/2 − z⁴/4) dz over the cap slices gives the first moment.
+        let slice_moment = |z: f64| PI * (r * r * z * z / 2.0 - z.powi(4) / 4.0);
+        let expected_cz = (slice_moment(r) - slice_moment(h)) / expected_volume;
+        for with_slit in [false, true] {
+            let brep = pole_slit_cap_brep(with_slit);
+            let mass = mass_properties(&brep).expect("mass");
+            assert!(
+                (mass.volume - expected_volume).abs() / expected_volume < 1e-12,
+                "slit={with_slit} volume {} vs {expected_volume}",
+                mass.volume
+            );
+            assert!(
+                (mass.area - expected_area).abs() / expected_area < 1e-12,
+                "slit={with_slit} area {} vs {expected_area}",
+                mass.area
+            );
+            assert!(
+                (mass.centroid.z - expected_cz).abs() / expected_cz < 1e-12,
+                "slit={with_slit} centroid z {} vs {expected_cz}",
+                mass.centroid.z
+            );
+            assert!(mass.centroid.x.abs() < 1e-12 && mass.centroid.y.abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn pole_slit_spherical_segment_mass_is_exact() {
+        // C3 `cylinder_minus_sphere` shape at analytic-circle scale:
+        // a spherical segment whose loop winds around the excluded cap
+        // in `(u, v)` (complement region) and carries zero-area pole
+        // excursions at both seam-crossing vertices. The excursions
+        // contribute nothing (same `u`, traversed both ways), so the
+        // slit and plain loops must both give the segment mass exact.
+        use std::f64::consts::PI;
+        let (r, d) = (6.0_f64, 2.0_f64);
+        let hc = r - d;
+        let cap_volume = PI * hc * hc * (r - hc / 3.0);
+        let expected_volume = 4.0 / 3.0 * PI * r.powi(3) - cap_volume;
+        let expected_area = 4.0 * PI * r * r - 2.0 * PI * r * hc + PI * (r * r - d * d);
+        let slice_moment = |x: f64| PI * (r * r * x * x / 2.0 - x.powi(4) / 4.0);
+        let expected_cx = -(slice_moment(r) - slice_moment(d)) / expected_volume;
+        for with_slits in [false, true] {
+            let brep = two_slit_segment_brep(with_slits);
+            let mass = mass_properties(&brep).expect("mass");
+            assert!(
+                (mass.volume - expected_volume).abs() / expected_volume < 1e-9,
+                "slits={with_slits} volume {} vs {expected_volume}",
+                mass.volume
+            );
+            assert!(
+                (mass.area - expected_area).abs() / expected_area < 1e-9,
+                "slits={with_slits} area {} vs {expected_area}",
+                mass.area
+            );
+            assert!(
+                (mass.centroid.x - expected_cx).abs() < 1e-9,
+                "slits={with_slits} centroid x {} vs {expected_cx}",
+                mass.centroid.x
+            );
+            assert!(mass.centroid.y.abs() < 1e-9 && mass.centroid.z.abs() < 1e-9);
+        }
+    }
+
     #[test]
     fn slit_split_ignores_plain_cylinder_loop() {
         // The cylinder primitive's lateral loop revisits its seam
