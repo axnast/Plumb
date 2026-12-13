@@ -6,7 +6,7 @@
 //! ```text
 //! V = (1/3) ∮ p · n dA
 //! A = ∮ dA
-//! ∫ p dV = (1/2) ∮ p (p · n) dA
+//! ∫ p dV = (1/4) ∮ p (p · n) dA
 //! ```
 //!
 //! Each face integral is reduced again, this time in parameter space: for a
@@ -78,6 +78,29 @@ const GAUSS: [(f64, f64); 8] = [
     (0.898_333_238_706_813_4, 0.111_190_517_226_687_2),
     (0.980_144_928_248_768_1, 0.050_614_268_145_188_1),
 ];
+
+/// Composite 8-point Gauss quadrature over `[from, to]` (generic form,
+/// used by the canonical-domain integrals; per-sample loops use the fused
+/// `integrate_h` below). Panel width is capped at an eighth of a period.
+fn integrate<T>(from: f64, to: f64, mut integrand: impl FnMut(f64) -> T) -> T
+where
+    T: Default + Copy + std::ops::Add<T, Output = T> + std::ops::Mul<f64, Output = T>,
+{
+    if from == to || !(from.is_finite() && to.is_finite()) {
+        return T::default();
+    }
+    const MAX_PANEL: f64 = std::f64::consts::FRAC_PI_4;
+    let panels = (((to - from).abs() / MAX_PANEL).ceil() as usize).clamp(8, 256);
+    let panel = (to - from) / panels as f64;
+    let mut sum = T::default();
+    for index in 0..panels {
+        let start = from + panel * index as f64;
+        for &(node, weight) in &GAUSS {
+            sum = sum + integrand(start + panel * node) * (weight * panel);
+        }
+    }
+    sum
+}
 
 /// The three `H` integrals of one boundary sample, evaluated together.
 ///
@@ -273,6 +296,34 @@ pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
                 .map(|i| samples[i].uv.cross(samples[(i + 1) % samples.len()].uv))
                 .sum();
             let orientation = if signed_area < 0.0 { -1.0 } else { 1.0 };
+            // Expected traversal orientation in parameter space: an outer
+            // loop runs counter-clockwise seen from the face normal, so it
+            // is counter-clockwise in (u, v) exactly when the face agrees
+            // with the surface sense; a hole runs the other way. When the
+            // shoelace sign disagrees, the loop bounds the complementary
+            // region of the parameter domain (a sphere or torus segment
+            // wrapping the poles/seam, whose (u, v) loop winds around the
+            // excluded patch): the boundary integral then evaluates the
+            // excluded patch, and the face is the canonical domain minus
+            // it. Cylinder/cone regions are contractible in the strip, so
+            // a disagreement there cannot be a complement region.
+            let expected_orientation = if loop_index == 0 { sign } else { -sign };
+            // A loop whose parameter polygon already spans the whole
+            // canonical domain (a slit cycle on a closed surface, e.g. the
+            // torus primitive) has no complement to take, whatever its
+            // traversal convention.
+            let canon_uv_area = match surface {
+                crate::geom::SurfaceGeom::Sphere(_) => std::f64::consts::TAU * std::f64::consts::PI,
+                crate::geom::SurfaceGeom::Torus(_) => std::f64::consts::TAU * std::f64::consts::TAU,
+                _ => 0.0,
+            };
+            let complement = signed_area != 0.0
+                && orientation != expected_orientation
+                && signed_area.abs() * 0.5 < canon_uv_area * 0.999
+                && matches!(
+                    surface,
+                    crate::geom::SurfaceGeom::Sphere(_) | crate::geom::SurfaceGeom::Torus(_)
+                );
             let u0 = samples
                 .iter()
                 .map(|sample| sample.uv.x)
@@ -290,13 +341,25 @@ pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
                     integrate_h(surface, sign, origin, u0, sample.uv.x, v);
                 face_volume += h_volume * measure / 3.0;
                 face_area += h_area * measure;
-                face_moment += h_moment * (measure * 0.5);
+                face_moment += h_moment * (measure * 0.25);
             }
             let comp = face_comp[face_index];
-            comp_volume[comp] += loop_sign * orientation * face_volume;
-            comp_moment[comp] += face_moment * (loop_sign * orientation);
-            // The area is a region property: independent of the loop's orientation.
-            area += loop_sign * face_area.abs();
+            if complement {
+                // `orientation * face_*` is the excluded patch's integral
+                // (the loop normalized counter-clockwise); the face itself
+                // is the canonical domain minus that patch.
+                let origin = comp_origins[comp];
+                let (canon_volume, canon_moment, canon_area) =
+                    canonical_domain_integrals(surface, origin, sign, corner);
+                comp_volume[comp] += loop_sign * (canon_volume - orientation * face_volume);
+                comp_moment[comp] += (canon_moment - face_moment * orientation) * loop_sign;
+                area += loop_sign * (canon_area - face_area.abs());
+            } else {
+                comp_volume[comp] += loop_sign * orientation * face_volume;
+                comp_moment[comp] += face_moment * (loop_sign * orientation);
+                // The area is a region property: independent of the loop's orientation.
+                area += loop_sign * face_area.abs();
+            }
         }
     }
 
@@ -318,6 +381,61 @@ pub fn mass_properties(brep: &Brep) -> Result<MassProperties, MassError> {
         area,
         centroid,
     })
+}
+
+/// Integrals of the volume, moment and area densities over the whole
+/// canonical parameter domain of a compact periodic surface (the full
+/// sphere or torus), under the same sign and origin conventions as the
+/// loop integrals in [`mass_properties`]: returns
+/// `(⅓∬ sign·g₀, ¼∬ p·sign·g₀, ∬ |r_u×r_v|)` over the domain, where
+/// `g₀ = p·(r_u×r_v)`. The domain is one full period in each periodic
+/// parameter starting at the loop corner (the integrands are periodic,
+/// so the choice of origin in parameter space does not matter); for a
+/// sphere the latitude range is pole to pole.
+fn canonical_domain_integrals(
+    surface: &crate::geom::SurfaceGeom,
+    origin: Vec3,
+    sign: f64,
+    corner: Vec2,
+) -> (f64, Vec3, f64) {
+    let (u_lo, u_hi, v_lo, v_hi) = match surface {
+        crate::geom::SurfaceGeom::Sphere(_) => (
+            corner.x,
+            corner.x + std::f64::consts::TAU,
+            -std::f64::consts::FRAC_PI_2,
+            std::f64::consts::FRAC_PI_2,
+        ),
+        crate::geom::SurfaceGeom::Torus(_) => (
+            corner.x,
+            corner.x + std::f64::consts::TAU,
+            corner.y,
+            corner.y + std::f64::consts::TAU,
+        ),
+        _ => return (0.0, Vec3::ZERO, 0.0),
+    };
+    let volume: f64 = integrate(v_lo, v_hi, |v| {
+        integrate(u_lo, u_hi, |u| {
+            let uv = Vec2::new(u, v);
+            let p = surface.eval(uv) - origin;
+            let (ru, rv) = surface.d1(uv);
+            sign * p.dot(ru.cross(rv))
+        })
+    }) / 3.0;
+    let moment: Vec3 = integrate(v_lo, v_hi, |v| {
+        integrate(u_lo, u_hi, |u| {
+            let uv = Vec2::new(u, v);
+            let p = surface.eval(uv) - origin;
+            let (ru, rv) = surface.d1(uv);
+            p * (sign * p.dot(ru.cross(rv)))
+        })
+    }) * 0.25;
+    let area: f64 = integrate(v_lo, v_hi, |v| {
+        integrate(u_lo, u_hi, |u| {
+            let (ru, rv) = surface.d1(Vec2::new(u, v));
+            ru.cross(rv).length()
+        })
+    });
+    (volume, moment, area)
 }
 
 /// Add the seam detour a pole-containing sphere face needs.
@@ -522,5 +640,64 @@ mod tests {
             mass.area
         );
         assert!(mass.volume.abs() < 1e-12, "{}", mass.volume);
+    }
+
+    #[test]
+    fn sphere_cap_segment_mass_is_exact() {
+        // A spherical cap larger than a hemisphere (plane at x = -2 on an
+        // r = 6 sphere), bounded by one full circle that crosses the
+        // sphere's u-seam: in (azimuth, latitude) space the loop winds
+        // around the excluded small cap, so the face is the complement of
+        // the loop's parameter-space interior. Closed by the flat disk.
+        use crate::brep::BrepBuilder;
+        use crate::geom::CurveGeom;
+        use plumb_geom::{Circle, Curve, Plane, Sphere};
+
+        let radius: f64 = 6.0;
+        let plane_x: f64 = -2.0;
+        let circle_radius = (radius * radius - plane_x * plane_x).sqrt();
+        let circle =
+            Circle::new(Vec3::new(plane_x, 0.0, 0.0), Vec3::X, circle_radius).expect("circle");
+        let mut builder = BrepBuilder::new();
+        let curve = builder.add_curve(CurveGeom::Circle(circle));
+        let vertex = builder.add_vertex(circle.eval(0.0), TOL_LEN);
+        let edge = builder.add_edge(curve, vertex, vertex, 0.0, std::f64::consts::TAU, TOL_LEN);
+        let sphere_loop = builder.add_loop(&[(edge, true)]);
+        let disk_loop = builder.add_loop(&[(edge, false)]);
+        let sphere_surface = builder.add_surface(crate::geom::SurfaceGeom::Sphere(
+            Sphere::new(Vec3::ZERO, radius).expect("sphere"),
+        ));
+        let disk_surface = builder.add_surface(crate::geom::SurfaceGeom::Plane(
+            Plane::from_normal(Vec3::new(plane_x, 0.0, 0.0), Vec3::X).expect("plane"),
+        ));
+        let sphere_face = builder.add_face(sphere_surface, true, &[sphere_loop], TOL_LEN);
+        // The disk's outward normal is -X, against the plane's own normal.
+        let disk_face = builder.add_face(disk_surface, false, &[disk_loop], TOL_LEN);
+        builder.add_shell(&[sphere_face, disk_face], true);
+        let brep = builder.finish().expect("cap solid");
+
+        let mass = mass_properties(&brep).expect("mass");
+        // Cap height from the +X pole down to the plane.
+        let h = radius - plane_x;
+        let expected_volume = std::f64::consts::PI * h * h * (radius - h / 3.0);
+        let expected_area =
+            2.0 * std::f64::consts::PI * radius * h + std::f64::consts::PI * circle_radius.powi(2);
+        assert!(
+            (mass.volume - expected_volume).abs() / expected_volume < 1e-9,
+            "volume {} vs {expected_volume}",
+            mass.volume
+        );
+        assert!(
+            (mass.area - expected_area).abs() / expected_area < 1e-9,
+            "area {} vs {expected_area}",
+            mass.area
+        );
+        // ∫x dV over the cap = π·256 for these dimensions (see test data).
+        assert!(
+            (mass.centroid.x - 1.2).abs() < 1e-8,
+            "centroid {}",
+            mass.centroid.x
+        );
+        assert!(mass.centroid.y.abs() < 1e-8 && mass.centroid.z.abs() < 1e-8);
     }
 }

@@ -697,6 +697,7 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                     // junctions (where snapping to a farther vertex shifted
                     // seam points axially enough to break 1e-6 volumes).
                     let mut xyz_snapped = [false; 2];
+                    let mut uv_snapped = [false; 2];
                     for (uv, loop_uv, loop_xyz) in [
                         (&mut ua, &a.loop_uv, &a.loop_xyz),
                         (&mut ub, &b.loop_uv, &b.loop_xyz),
@@ -719,13 +720,39 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                             }
                             if best_distance <= threshold * 0.25 {
                                 uv[index] = loop_uv[best_vertex];
+                                uv_snapped[end_slot] = true;
                                 if !xyz_snapped[end_slot] {
                                     xyz[index] = loop_xyz[best_vertex];
                                     xyz_snapped[end_slot] = true;
                                 }
                             } else {
                                 uv[index] = projection;
+                                uv_snapped[end_slot] = true;
                             }
+                        }
+                    }
+                    // A uv-snap moved the endpoint in parameter space but not
+                    // in 3D: the shared xyz still sits at the pre-snap lerp
+                    // point, inset from the loop edge within its face and off
+                    // one surface. Re-derive it from the snapped uv (on the
+                    // loop edge in a's frame), polished onto both surfaces so
+                    // the neighbouring face keeps the identical point. (For
+                    // endpoints that later cluster at a junction, the
+                    // unification below replaces this point anyway; this
+                    // covers singleton endpoints no cluster reaches.)
+                    for (end_slot, index) in [0_usize, xyz.len() - 1].into_iter().enumerate() {
+                        if uv_snapped[end_slot] && !xyz_snapped[end_slot] {
+                            let p = polish_to_both(
+                                a.surface.eval(ua[index]),
+                                &a.surface,
+                                &b.surface,
+                                tol,
+                            );
+                            xyz[index] = p;
+                            let (new_a, _) = a.surface.closest_point(p);
+                            ua[index] = ua[index] + wrap_delta(new_a - ua[index], periods_a);
+                            let (new_b, _) = b.surface.closest_point(p);
+                            ub[index] = ub[index] + wrap_delta(new_b - ub[index], periods_b);
                         }
                     }
                     if xyz.len() > 2
@@ -1104,10 +1131,74 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                 }
             }
         }
-        let canonical = if canonical.0 <= band {
+        let loop_sample_canonical = canonical.0 <= band;
+        let canonical = if loop_sample_canonical {
             canonical.1
         } else {
             centroid
+        };
+        // The centroid (or nearest loop sample) sits off every incident
+        // surface by up to half the endpoints' disagreement, which insets
+        // each incident face's ring vertex from the true junction and
+        // cuts a triangular sliver from every face at the junction. The
+        // true junction lies on all incident surfaces, so polish the
+        // canonical point onto them by alternating projections. Keep the
+        // unpolished point unless the polish converges nearby *and*
+        // stays within the cluster's own span of the centroid: a polish
+        // that leaves the span has converged to a different junction
+        // (clusters near a pole can contain several), and adopting it
+        // would collapse the segment between the junctions.
+        let canonical = {
+            let mut surfaces: Vec<SurfaceGeom> = Vec::new();
+            for &index in cluster {
+                let seam = &result[endpoints[index].0];
+                for surface in [faces_a[seam.a].surface, faces_b[seam.b].surface] {
+                    if !surfaces.contains(&surface) {
+                        surfaces.push(surface);
+                    }
+                }
+            }
+            let mut p = canonical;
+            for _ in 0..256 {
+                let mut movement = 0.0f64;
+                for surface in &surfaces {
+                    let q = surface.eval(surface.closest_point(p).0);
+                    movement = movement.max(q.distance(p));
+                    p = q;
+                }
+                if movement <= tol.len * 0.001 {
+                    break;
+                }
+            }
+            let converged = surfaces
+                .iter()
+                .all(|surface| surface.closest_point(p).1 <= tol.len * 0.1);
+            let cluster_radius = cluster
+                .iter()
+                .map(|&index| endpoints[index].2.distance(centroid))
+                .fold(0.0f64, f64::max);
+            // The polished point must stay within the cluster's own
+            // disagreement scale of the centroid: a polish that travels
+            // much farther than the endpoints disagree has converged to
+            // a different junction, and adopting it breaks the stitch.
+            // A loop-sample canonical is additionally an exact vertex of
+            // the incident loop samplings, so it is trusted only when it
+            // already lies within the cluster span of the centroid (the
+            // endpoints' own estimates bracket the junction there);
+            // a loop sample farther out is a neighbouring loop vertex,
+            // not this junction, and moving the junction onto it (or
+            // off it along the seam curve) breaks the stitch.
+            let accept = converged
+                && p.distance(canonical) <= band
+                && p.distance(centroid) <= cluster_radius + tol.len * 1_000.0
+                && (!loop_sample_canonical
+                    || canonical.distance(centroid) <= cluster_radius + tol.len * 100.0)
+                // A loop-sample canonical is an exact shared vertex of the
+                // incident loop samplings: polishing it by more than a
+                // hair breaks welding against neighbouring loop walks
+                // (which keep the sample point verbatim).
+                && (!loop_sample_canonical || p.distance(canonical) <= tol.len * 10.0);
+            if accept { p } else { canonical }
         };
         for &index in cluster {
             let (seam_index, point_index, _, _) = endpoints[index];
@@ -1531,7 +1622,7 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
                 None
             } else {
                 let min_score = cands.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
-                let threshold = min_score + 1e-9; // exact ties only (coincident junction endpoints)
+                let threshold = min_score + 1e-9; // numeric-const: exact ties only (coincident junction endpoints)
                 cands
                     .iter()
                     .filter(|c| c.0 <= threshold)
@@ -1653,7 +1744,7 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
                 None
             } else {
                 let min_score = cands.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
-                let threshold = min_score + 1e-9; // exact ties only (coincident junction endpoints)
+                let threshold = min_score + 1e-9; // numeric-const: exact ties only (coincident junction endpoints)
                 cands
                     .iter()
                     .filter(|c| c.0 <= threshold)
@@ -3509,7 +3600,7 @@ fn extend_to_outside(
             }
         }
         let plain_distance = closest.map_or(distance, |(d, _, _)| d);
-        let in_frame_copy = plain_distance <= distance + 1e-9;
+        let in_frame_copy = plain_distance <= distance + 1e-9; // numeric-const: period-copy equivalence tolerance
         // Tangent extension first (the historical behaviour): it crosses the
         // boundary cleanly whenever the arc meets it transversally. Only when
         // the tangent extension fails to cross any loop segment (arc meeting

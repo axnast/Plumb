@@ -333,12 +333,13 @@ fn chamfer_rim_edge(
         return Err(scope_fail(lat_index));
     }
     let span = (edge_ref.t1 - edge_ref.t0).abs();
-    if (span - std::f64::consts::TAU).abs() > 1e-6 {
+    let full_circle_tol = 1e-6; // numeric-const: full-circle span tolerance (rad)
+    if (span - std::f64::consts::TAU).abs() > full_circle_tol {
         return Err(scope_fail(lat_index));
     }
     let lat_matches_rim = (circle.center - plane.origin).dot(plane.normal()).abs() <= tol.len * 4.0
-        && lat_axis.dot(plane.normal()).abs() >= 1.0 - 1e-6
-        && circle.normal().dot(lat_axis).abs() >= 1.0 - 1e-6
+        && lat_axis.dot(plane.normal()).abs() >= 1.0 - 1e-6 // numeric-const: axis perpendicularity tolerance
+        && circle.normal().dot(lat_axis).abs() >= 1.0 - 1e-6 // numeric-const: circle/axis alignment tolerance
         && match lat_geom {
             SurfaceGeom::Cylinder(cylinder) => {
                 (cylinder.radius - rim_radius).abs() <= tol.len * 4.0
@@ -449,7 +450,8 @@ fn chamfer_rim_edge(
     // direction (the generatrix) lies in the meridian plane, so it has
     // no component along the rim tangent. (For a cylinder it is purely
     // axial; for a cone it also has a radial component.)
-    if ic_dot.abs() < 0.5 || inward_lat.dot(tangent_dir).abs() > 1e-6 {
+    let meridian_tol = 1e-6; // numeric-const: meridian-plane tolerance
+    if ic_dot.abs() < 0.5 || inward_lat.dot(tangent_dir).abs() > meridian_tol {
         return Err(ChamferError::DegenerateEdge);
     }
 

@@ -43,7 +43,7 @@ use plumb_topo::{
 
 const DEFAULT_SEED: u64 = 0xFEED_5EED_1234_5678;
 const DEFAULT_COUNT: usize = 300;
-const REL_TOL: f64 = 1e-6;
+const REL_TOL: f64 = 1e-6; // numeric-const: volume identity relative tolerance
 
 // ---------------------------------------------------------------------------
 // splitmix64 PRNG (no external crates).
@@ -378,7 +378,7 @@ fn check_close(
     ctx: &CaseCtx,
     failures: &mut Vec<String>,
 ) {
-    let tol = REL_TOL * scale.abs() + 1e-9;
+    let tol = REL_TOL * scale.abs() + 1e-9; // numeric-const: absolute slack at zero scale
     if (lhs - rhs).abs() > tol {
         let msg = ctx.describe(
             "volume-identity",
@@ -569,7 +569,7 @@ fn boolean_fuzz_panic_freedom_and_volume_identities() {
         }
 
         // Cheap bounds from any single successful op.
-        let slack = |scale: f64| REL_TOL * scale.abs() + 1e-9;
+        let slack = |scale: f64| REL_TOL * scale.abs() + 1e-9; // numeric-const: absolute slack at zero scale
         if let Some(Outcome::Ok(vu)) = union {
             if vu + slack(va + vb) < va.max(vb) {
                 let msg = ctx.describe(

@@ -62,7 +62,7 @@ const DEFAULT_COUNT: usize = 200;
 /// can be ~1e-5 of the solid volume, and the sampled conic trims of
 /// slanted-end fillets limit absolute accuracy, so the direction is only
 /// asserted beyond this slack.
-const DIR_REL_TOL: f64 = 1e-6;
+const DIR_REL_TOL: f64 = 1e-6; // numeric-const: volume-direction relative slack
 
 // ---------------------------------------------------------------------------
 // splitmix64 PRNG (no external crates, same generator as boolean_fuzz).
@@ -567,7 +567,7 @@ fn fillet_chamfer_fuzz_panic_freedom_and_no_invalid_ok() {
             return;
         }
         if let Some(remove) = expect {
-            let slack = DIR_REL_TOL * orig_volume.abs() + 1e-12;
+            let slack = DIR_REL_TOL * orig_volume.abs() + 1e-12; // numeric-const: absolute slack at zero volume
             let bad = if remove {
                 volume > orig_volume + slack
             } else {
