@@ -1,23 +1,35 @@
-//! Edge fillets on convex, planar-faced edges (Phase 6, first slice).
+//! Edge fillets on straight, planar-faced edges: convex rounds and
+//! concave (reflex) rounds.
 //!
-//! A fillet replaces a straight convex edge shared by two planar faces with a
-//! cylindrical face tangent to both. The material to remove is the corner
-//! prism between the edge, the two tangent lines in the adjacent faces, and
-//! the arc joining them; that prism is built directly as a B-rep (two planar
-//! side faces in the adjacent face planes, two planar end caps, and one true
-//! cylindrical face) to fix the exact fillet geometry. A direct arrangement
-//! difference with that tool was tried first, but the tangent seams where
+//! A fillet replaces a straight edge shared by two planar faces with a
+//! cylindrical face tangent to both. On a convex edge the material to
+//! remove is the corner prism between the edge, the two tangent lines in
+//! the adjacent faces, and the arc joining them. On a reflex (concave)
+//! edge the same prism shape is added instead: its cross-section is the
+//! corner region between the two face planes beyond the tangent arc
+//! (bounded by the edge, the two tangent segments in the face planes,
+//! and the arc), with the cylinder centre on the empty (notch) side of
+//! the edge rather than inside the material. Either way the prism is
+//! built directly as a B-rep (two planar side faces in the adjacent face
+//! planes, two planar end caps, and one true cylindrical face) to fix
+//! the exact fillet geometry. A direct arrangement difference with that
+//! tool was tried first for the convex case, but the tangent seams where
 //! the cylinder meets the adjacent planes have no sign change for the
 //! marching intersector to seed, and the coincident end-cap planes leave
 //! sliver pieces that fail stitching, so the result is instead assembled
 //! from exact face pieces (adjacent faces clipped at the tangent lines,
-//! endpoint faces with the corner cut off along the arc, other faces
-//! unchanged, plus the tool's cylindrical face) and stitched with the same
-//! engine the chamfer uses.
+//! endpoint faces with the corner replaced along the arc, other faces
+//! unchanged, plus the tool's cylindrical face) and stitched with the
+//! same engine the chamfer uses. The assembly is identical in form for
+//! a round: clipping each adjacent face at its tangent line drops the
+//! strip that the prism shares with the face (internal after the union),
+//! and the endpoint faces gain the prism's end-cap region where the arc
+//! replaces the reflex corner chain.
 //!
 //! Limits of this slice: the edge must be straight, both adjacent faces
 //! planar, exactly two faces must meet at the edge, the dihedral must be
-//! convex, the tangent lines must lie inside both faces, and faces meeting
+//! convex or reflex (a flat 180-degree edge is degenerate), the tangent
+//! lines must lie inside both faces, and faces meeting
 //! the edge endpoints must be planar and not parallel to the edge. The
 //! endpoint faces can be slanted at any dihedral to the edge (as on a box
 //! their caps are perpendicular, but a slanted end plane cuts the fillet
@@ -52,8 +64,10 @@ pub enum FilletError {
     DegenerateEdge,
     /// The edge curve is not a straight line.
     NonStraightEdge,
-    /// The dihedral at the edge is not convex (interior angle >= 180 degrees
-    /// or reflex).
+    /// The dihedral at the edge is neither convex nor reflex: the two
+    /// faces step to opposite sides of each other's planes. (Reflex
+    /// edges are accepted as rounds; a flat 180-degree edge is
+    /// [`DegenerateEdge`](Self::DegenerateEdge) instead.)
     NonConvex,
     /// The radius was not positive and finite.
     InvalidRadius {
@@ -78,7 +92,7 @@ impl fmt::Display for FilletError {
             Self::NonPlanarFace { face } => write!(f, "face {} is not planar", face.0),
             Self::DegenerateEdge => write!(f, "degenerate fillet edge"),
             Self::NonStraightEdge => write!(f, "fillet edge is not straight"),
-            Self::NonConvex => write!(f, "fillet requires a convex edge"),
+            Self::NonConvex => write!(f, "fillet edge is neither convex nor reflex"),
             Self::InvalidRadius { value } => {
                 write!(f, "fillet radius {value} must be positive and finite")
             }
@@ -407,7 +421,12 @@ struct EndCap {
     same_sense: bool,
 }
 
-/// Build the corner-removal prism for one convex edge.
+/// Build the corner-removal prism for one convex edge, or the identical
+/// shaped addition prism for a reflex edge (`reflex == true`: the centre
+/// line lies on the empty side, the radial directions from the centre
+/// line to the tangent points are `-n1`/`-n2`, and the two planar side
+/// faces point opposite the adjacent faces' outward normals because the
+/// prism sits on the empty side of those planes).
 ///
 /// Vertices: `0=P_start, 1=Q1_start, 2=Q2_start, 3=P_end, 4=Q1_end,
 /// 5=Q2_end` where `P` is on the edge line and `Q1`/`Q2` are the points
@@ -415,7 +434,7 @@ struct EndCap {
 /// points themselves when those planes are perpendicular to the edge).
 /// Faces: two planar quadrilaterals in the adjacent face planes, two
 /// planar end caps in the endpoint planes, and the cylindrical fillet
-/// face (radius `r` about the centre line inside the material), bounded
+/// face (radius `r` about the centre line), bounded
 /// at each end by the plane–cylinder conic through the `Q` points — a
 /// circular arc for a perpendicular plane, an elliptical arc otherwise.
 /// Face orderings below assume the caller ordered the faces so
@@ -429,6 +448,9 @@ fn removal_tool(
     axis: Vec3,
     first: &AdjacentFace,
     second: &AdjacentFace,
+    radial_first: Vec3,
+    radial_second: Vec3,
+    reflex: bool,
     centre_offset: Vec3,
     radius: f64,
     tol: Tol,
@@ -441,8 +463,8 @@ fn removal_tool(
     mid_start: Vec3,
     mid_end: Vec3,
 ) -> Result<Brep, FilletError> {
-    let n1 = first.normal;
-    let n2 = second.normal;
+    let n1 = radial_first;
+    let n2 = radial_second;
     let centre_start = start + centre_offset;
 
     let mut builder = BrepBuilder::new();
@@ -576,8 +598,15 @@ fn removal_tool(
 
     let mut face_ids = Vec::with_capacity(5);
 
-    // Planar side face in the first adjacent face plane; outward is the
-    // original face's outward normal.
+    // Planar side faces in the adjacent face planes. For a convex edge
+    // the removal prism sits on the material side of each plane, so its
+    // outward there is the original face's outward normal. For a reflex
+    // edge the addition prism sits on the empty side, so outward is the
+    // opposite normal. The loop windings are unchanged: the reflex
+    // pairing of in-face directions to edge traversals is the mirror of
+    // the convex one, so the same windings already run counter-clockwise
+    // seen from the flipped outward side (verified by the tool's
+    // positive-volume check below); only the senses flip.
     let surface1 = builder.add_surface(first.surface);
     let loop1 = builder.add_loop(&[
         (e_p_ax, true),
@@ -585,9 +614,13 @@ fn removal_tool(
         (e_t1_ax, false),
         (e_pt1_s, false),
     ]);
-    face_ids.push(builder.add_face(surface1, first.same_sense, &[loop1], tol.len));
+    let sense1 = if reflex {
+        !first.same_sense
+    } else {
+        first.same_sense
+    };
+    face_ids.push(builder.add_face(surface1, sense1, &[loop1], tol.len));
 
-    // Planar side face in the second adjacent face plane.
     let surface2 = builder.add_surface(second.surface);
     let loop2 = builder.add_loop(&[
         (e_pt2_s, true),
@@ -595,12 +628,18 @@ fn removal_tool(
         (e_pt2_e, false),
         (e_p_ax, false),
     ]);
-    face_ids.push(builder.add_face(surface2, second.same_sense, &[loop2], tol.len));
+    let sense2 = if reflex {
+        !second.same_sense
+    } else {
+        second.same_sense
+    };
+    face_ids.push(builder.add_face(surface2, sense2, &[loop2], tol.len));
 
     // Cylindrical face. Its surface normal points radially out of the axis,
     // but the tool's outward normal on this face points toward the axis (the
-    // tool is the material outside the fillet cylinder), hence reversed sense
-    // in the tool; the difference boolean flips it back for the result.
+    // tool is the material outside the fillet cylinder in both the convex
+    // and reflex cases), hence reversed sense in the tool; the assembled
+    // result flips it back for a convex fillet and keeps it for a round.
     let cylinder = Cylinder::new(centre_start, axis, radius).ok_or(FilletError::DegenerateEdge)?;
     let cyl_surface = builder.add_surface(SurfaceGeom::Cylinder(cylinder));
     let cyl_loop = builder.add_loop(&[
@@ -829,11 +868,123 @@ fn corner_cut_outline(
     Ok(out)
 }
 
-/// Fillet the convex straight `edge` of `brep` with the given `radius`.
+/// Outline of the union of coplanar endpoint faces in one group (faces
+/// whose loops are consistently oriented, as parts of one boundary
+/// surface). Boolean results commonly split an endpoint face into
+/// several coplanar pieces along the cutting planes; the union boundary
+/// is the set of directed outline sub-segments not cancelled by an
+/// opposite sub-segment from a neighbouring piece, chained head to tail.
+/// Edges are split at every outline vertex lying on them so shared
+/// partial segments cancel exactly. Anything but a single chain —
+/// disjoint pieces, a pinch point, duplicate overlaps — is degenerate
+/// for the fillet assembly.
+fn merged_coplanar_outline(outlines: &[Vec<Vec3>], tol: Tol) -> Result<Vec<Vec3>, FilletError> {
+    let mut points: Vec<Vec3> = Vec::new();
+    let index_of = |point: Vec3, points: &mut Vec<Vec3>| -> u32 {
+        if let Some(existing) = points
+            .iter()
+            .position(|&candidate| candidate.distance(point) <= tol.len * 4.0)
+        {
+            existing as u32
+        } else {
+            points.push(point);
+            (points.len() - 1) as u32
+        }
+    };
+    // Register every outline vertex first so splits can use them all.
+    let registered: Vec<Vec<u32>> = outlines
+        .iter()
+        .map(|outline| {
+            outline
+                .iter()
+                .map(|&point| index_of(point, &mut points))
+                .collect()
+        })
+        .collect();
+    let mut directed: std::collections::BTreeMap<(u32, u32), i32> =
+        std::collections::BTreeMap::new();
+    for (outline, ids) in outlines.iter().zip(&registered) {
+        let n = outline.len();
+        for index in 0..n {
+            let a = outline[index];
+            let b = outline[(index + 1) % n];
+            let ab = b - a;
+            let length_squared = ab.length_squared();
+            if length_squared == 0.0 {
+                continue;
+            }
+            let mut chain: Vec<(u32, f64)> = vec![(ids[index], 0.0), (ids[(index + 1) % n], 1.0)];
+            for (candidate_index, &candidate) in points.iter().enumerate() {
+                let t = (candidate - a).dot(ab) / length_squared;
+                if t <= 0.0 || t >= 1.0 {
+                    continue;
+                }
+                if point_segment_distance(candidate, a, b) <= tol.len * 4.0 {
+                    chain.push((candidate_index as u32, t));
+                }
+            }
+            chain.sort_by(|x, y| x.1.total_cmp(&y.1));
+            for window in chain.windows(2) {
+                let (from, to) = (window[0].0, window[1].0);
+                if from != to {
+                    *directed.entry((from, to)).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut remaining: Vec<(u32, u32)> = Vec::new();
+    for (&(from, to), &count) in &directed {
+        let net = count - directed.get(&(to, from)).copied().unwrap_or(0);
+        if net < 0 {
+            return Err(FilletError::DegenerateEdge);
+        }
+        for _ in 0..net {
+            remaining.push((from, to));
+        }
+    }
+    if remaining.len() < 3 {
+        return Err(FilletError::DegenerateEdge);
+    }
+    let start = remaining.remove(0);
+    let total_edges = remaining.len() + 1;
+    let mut out: Vec<Vec3> = vec![points[start.0 as usize]];
+    let mut current = start.1;
+    let mut steps = 1usize;
+    loop {
+        out.push(points[current as usize]);
+        if current == start.0 {
+            break;
+        }
+        if steps >= total_edges {
+            return Err(FilletError::DegenerateEdge);
+        }
+        let mut matches = remaining
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| edge.0 == current);
+        let first = matches.next().ok_or(FilletError::DegenerateEdge)?;
+        if matches.next().is_some() {
+            return Err(FilletError::DegenerateEdge);
+        }
+        let edge = remaining.remove(first.0);
+        current = edge.1;
+        steps += 1;
+    }
+    if !remaining.is_empty() {
+        return Err(FilletError::DegenerateEdge);
+    }
+    out.pop();
+    Ok(out)
+}
+
+/// Fillet the straight `edge` of `brep` with the given `radius`: a convex
+/// edge loses its corner prism, a reflex (concave) edge gains the mirror
+/// prism as a round.
 ///
 /// The edge must be shared by exactly two planar faces whose dihedral is
-/// convex, and both tangent points (at distance `r / tan(phi/2)` from the edge
-/// along each face, `phi` the interior dihedral) must lie within the faces.
+/// convex or reflex, and both tangent points (at distance `r / tan(phi/2)`
+/// from the edge along each face, `phi` the interior dihedral, in
+/// magnitude) must lie within the faces.
 /// Faces at the edge endpoints must be planar, coplanar at each end, and
 /// not parallel to the edge; they may be slanted to it at any dihedral,
 /// in which case the cylinder is trimmed by the plane–cylinder conic
@@ -845,8 +996,8 @@ fn corner_cut_outline(
 ///
 /// Returns [`FilletError`] for invalid radius, dangling references,
 /// non-planar or multi-loop adjacent faces, a non-straight edge, a
-/// non-convex or degenerate dihedral, a radius reaching outside a face, or
-/// when the boolean result fails validation.
+/// neither-convex-nor-reflex or flat (degenerate) dihedral, a radius
+/// reaching outside a face, or when the boolean result fails validation.
 pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<Brep, FilletError> {
     if !(radius.is_finite() && radius > 0.0) {
         return Err(FilletError::InvalidRadius { value: radius });
@@ -949,26 +1100,38 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
         });
     }
     // Convexity: stepping from the edge into either face must stay on the
-    // material side of the other face's plane. A reflex edge reverses one
-    // of these, and a flat edge makes one of them zero.
+    // material side of the other face's plane for a convex edge (both
+    // products negative). A reflex edge reverses both products, a flat
+    // edge makes both zero, and mixed signs are neither.
     let [first_face, second_face] = [&faces[0], &faces[1]];
-    if first_face.inward.dot(second_face.normal) >= 0.0
-        || second_face.inward.dot(first_face.normal) >= 0.0
-    {
-        return Err(FilletError::NonConvex);
+    let step_first = first_face.inward.dot(second_face.normal);
+    let step_second = second_face.inward.dot(first_face.normal);
+    if step_first.abs() <= tol.ang || step_second.abs() <= tol.ang {
+        return Err(FilletError::DegenerateEdge);
     }
+    let reflex = if step_first < 0.0 && step_second < 0.0 {
+        false
+    } else if step_first > 0.0 && step_second > 0.0 {
+        true
+    } else {
+        return Err(FilletError::NonConvex);
+    };
 
     // Centre line of the fillet cylinder: at distance r from both face planes
-    // along the interior bisector, i.e. offset from the edge line by
-    // -(n1+n2) * 2r / |n1+n2|^2 (its length is r / sin(phi/2) for interior
-    // dihedral phi). Tangent points are then centre + n_i * r, each at
-    // distance r / tan(phi/2) from the edge along its face.
+    // along the bisector, i.e. offset from the edge line by
+    // -(n1+n2) * 2r / |n1+n2|^2 for a convex edge (inside the material;
+    // its length is r / sin(phi/2) for interior dihedral phi) and by the
+    // negated offset for a reflex edge (in the empty notch, at distance
+    // r / sin((2*pi-phi)/2) from the edge). Tangent points are then
+    // centre + n_i * r (convex) or centre - n_i * r (reflex), each at
+    // distance |r / tan(phi/2)| from the edge along its face.
     let normal_sum = first_face.normal + second_face.normal;
     let sum_length_squared = normal_sum.length_squared();
     if !(sum_length_squared > tol.ang) {
         return Err(FilletError::DegenerateEdge);
     }
-    let centre_offset = normal_sum * (-2.0 * radius / sum_length_squared);
+    let centre_offset =
+        normal_sum * (if reflex { 2.0 } else { -2.0 } * radius / sum_length_squared);
     let centre_start = start + centre_offset;
 
     // Order the faces so the tool's loop pattern (documented on
@@ -978,6 +1141,10 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     } else {
         (first_face, second_face)
     };
+    // Radial directions from the centre line to the tangent points.
+    let radial_sign = if reflex { -1.0 } else { 1.0 };
+    let radial_first = first.normal * radial_sign;
+    let radial_second = second.normal * radial_sign;
 
     // Faces incident to either edge endpoint (other than the adjacent two
     // are endpoint faces whose corner the fillet cuts off).
@@ -1069,7 +1236,7 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     let t1_start = tangent_plane_point(
         centre_start,
         axis,
-        first.normal,
+        radial_first,
         radius,
         start_cap.plane_point,
         start_cap.plane_normal,
@@ -1078,7 +1245,7 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     let t2_start = tangent_plane_point(
         centre_start,
         axis,
-        second.normal,
+        radial_second,
         radius,
         start_cap.plane_point,
         start_cap.plane_normal,
@@ -1087,7 +1254,7 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     let t1_end = tangent_plane_point(
         centre_start,
         axis,
-        first.normal,
+        radial_first,
         radius,
         end_cap.plane_point,
         end_cap.plane_normal,
@@ -1096,7 +1263,7 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     let t2_end = tangent_plane_point(
         centre_start,
         axis,
-        second.normal,
+        radial_second,
         radius,
         end_cap.plane_point,
         end_cap.plane_normal,
@@ -1143,8 +1310,8 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     let segments = conic_segment_count(
         centre_start,
         axis,
-        first.normal,
-        second.normal,
+        radial_first,
+        radial_second,
         radius,
         start_cap.plane_point,
         start_cap.plane_normal,
@@ -1153,8 +1320,8 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     .max(conic_segment_count(
         centre_start,
         axis,
-        first.normal,
-        second.normal,
+        radial_first,
+        radial_second,
         radius,
         end_cap.plane_point,
         end_cap.plane_normal,
@@ -1163,8 +1330,8 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     let chain_start = conic_points_with_segments(
         centre_start,
         axis,
-        first.normal,
-        second.normal,
+        radial_first,
+        radial_second,
         radius,
         start_cap.plane_point,
         start_cap.plane_normal,
@@ -1174,8 +1341,8 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     let chain_end = conic_points_with_segments(
         centre_start,
         axis,
-        first.normal,
-        second.normal,
+        radial_first,
+        radial_second,
         radius,
         end_cap.plane_point,
         end_cap.plane_normal,
@@ -1198,11 +1365,11 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
             return Err(FilletError::DegenerateEdge);
         }
     }
-    let (side, sweep) = radial_frame(first.normal, second.normal)?;
+    let (side, sweep) = radial_frame(radial_first, radial_second)?;
     let mid_start = conic_point(
         centre_start,
         axis,
-        first.normal,
+        radial_first,
         side,
         radius,
         start_cap.plane_point,
@@ -1213,7 +1380,7 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     let mid_end = conic_point(
         centre_start,
         axis,
-        first.normal,
+        radial_first,
         side,
         radius,
         end_cap.plane_point,
@@ -1228,6 +1395,9 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
         axis,
         first,
         second,
+        radial_first,
+        radial_second,
+        reflex,
         centre_offset,
         radius,
         tol,
@@ -1248,14 +1418,61 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     // coincident end-cap planes leave sliver pieces that fail stitching
     // with overused edges. The pieces here are exact instead: adjacent
     // faces clipped at their tangent lines, endpoint faces with the corner
-    // cut off along the trim conic (an arc for perpendicular planes, the
-    // sampled ellipse otherwise), all other faces unchanged, plus the
+    // replaced along the trim conic (an arc for perpendicular planes, the
+    // sampled ellipse otherwise; cut off for a fillet, extended by the
+    // tool's end cap for a round), all other faces unchanged, plus the
     // cylindrical fillet face.
     let cylinder_surface_id = tool
         .surfaces
         .iter()
         .position(|surface| matches!(surface, SurfaceGeom::Cylinder(_)))
         .ok_or(FilletError::DegenerateEdge)? as u32;
+
+    // Endpoint faces at one end may arrive as several coplanar pieces
+    // (boolean results split a face along the cutting planes, so neither
+    // piece alone contains both tangent points). When there is more than
+    // one, merge their outlines into the union outline and emit a single
+    // piece for the group, represented by its first face's surface.
+    let endpoint_group = |flags: &[bool]| -> Result<(Vec<usize>, Option<Vec<Vec3>>), FilletError> {
+        let indices: Vec<usize> = brep
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| flags[*index] && *index != first.index && *index != second.index)
+            .map(|(index, _)| index)
+            .collect();
+        if indices.len() <= 1 {
+            return Ok((indices, None));
+        }
+        let mut group_outward: Option<Vec3> = None;
+        let mut outlines: Vec<Vec<Vec3>> = Vec::with_capacity(indices.len());
+        for &index in &indices {
+            let face = &brep.faces[index];
+            if face.loops.len() != 1 {
+                return Err(FilletError::DegenerateEdge);
+            }
+            let surface = *brep
+                .surface(face.surface)
+                .ok_or(FilletError::DanglingReference)?;
+            let plane = surface.as_plane().ok_or(FilletError::DegenerateEdge)?;
+            let outward = if face.same_sense {
+                plane.normal()
+            } else {
+                -plane.normal()
+            };
+            match group_outward {
+                None => group_outward = Some(outward),
+                Some(reference) if reference.dot(outward) <= 0.0 => {
+                    return Err(FilletError::DegenerateEdge);
+                }
+                _ => {}
+            }
+            outlines.push(loop_outline(brep, face.loops[0], tol)?);
+        }
+        Ok((indices, Some(merged_coplanar_outline(&outlines, tol)?)))
+    };
+    let (start_group, start_merged) = endpoint_group(&at_start)?;
+    let (end_group, end_merged) = endpoint_group(&at_end)?;
 
     let mut pieces: Vec<Polygon> = Vec::with_capacity(brep.faces.len() + 1);
     for (index, face) in brep.faces.iter().enumerate() {
@@ -1323,9 +1540,25 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
             } else {
                 (end, t1_end, t2_end, &chain_end)
             };
-            let outline = loop_outline(brep, face.loops[0], tol)?;
-            let cut = corner_cut_outline(&outline, vertex_point, t1_point, t2_point, arc, tol)?;
-            push_piece(&mut pieces, make_piece(cut, holes));
+            let (group, merged) = if at_start[index] {
+                (&start_group, &start_merged)
+            } else {
+                (&end_group, &end_merged)
+            };
+            if group.len() > 1 {
+                // Only the group's representative piece emits the merged
+                // outline; the other pieces are covered by it.
+                if index == group[0] {
+                    let outline = merged.as_ref().ok_or(FilletError::DegenerateEdge)?;
+                    let cut =
+                        corner_cut_outline(outline, vertex_point, t1_point, t2_point, arc, tol)?;
+                    push_piece(&mut pieces, make_piece(cut, Vec::new()));
+                }
+            } else {
+                let outline = loop_outline(brep, face.loops[0], tol)?;
+                let cut = corner_cut_outline(&outline, vertex_point, t1_point, t2_point, arc, tol)?;
+                push_piece(&mut pieces, make_piece(cut, holes));
+            }
         } else {
             let outline = loop_outline(brep, face.loops[0], tol)?;
             push_piece(&mut pieces, make_piece(outline, holes));
@@ -1358,15 +1591,21 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
         cylinder_verts.push(*point);
     }
     // The vertex order above follows the tool's cylinder loop (outward
-    // toward the axis); the result face's outward is radially away from the
-    // axis, so reverse it to run counter-clockwise from outside.
-    cylinder_verts.reverse();
-    let mid_radial = (first.normal + second.normal)
+    // toward the axis). For a convex fillet the result face's outward is
+    // radially away from the axis, so reverse it to run counter-clockwise
+    // from outside; for a reflex round the result face keeps the tool's
+    // outward (toward the centre line in the notch). Either way the
+    // outward at the arc midpoint is (n1 + n2) normalized: radially away
+    // from the centre line for a fillet, toward it for a round.
+    if !reflex {
+        cylinder_verts.reverse();
+    }
+    let mid_outward = (first.normal + second.normal)
         .normalized()
         .ok_or(FilletError::DegenerateEdge)?;
-    if let Some(mut polygon) = Polygon::new(cylinder_verts, mid_radial) {
+    if let Some(mut polygon) = Polygon::new(cylinder_verts, mid_outward) {
         polygon.surface = Some((1, plumb_topo::SurfaceId(cylinder_surface_id)));
-        polygon.same_sense = Some(true);
+        polygon.same_sense = Some(!reflex);
         pieces.push(polygon);
     } else {
         return Err(FilletError::DegenerateEdge);
@@ -1685,7 +1924,7 @@ mod tests {
     }
 
     #[test]
-    fn concave_edge_is_rejected_as_non_convex() {
+    fn concave_edge_round_adds_the_corner_prism() {
         // L-shaped prism: the vertical edge at (1, 1) is reflex (270 degrees).
         let profile = [
             Vec2::new(0.0, 0.0),
@@ -1696,10 +1935,194 @@ mod tests {
             Vec2::new(0.0, 3.0),
         ];
         let brep = crate::features::extrude_wire(&profile, 2.0, Tol::STANDARD).expect("prism");
+        // L cross-section area: 3x3 square minus the 2x2 notch.
+        let original = volume(&brep);
+        assert!((original - 10.0).abs() / 10.0 < 1e-9, "{original} vs 10");
         let edge = find_edge(&brep, 1.0, 1.0);
+        let radius = 0.4;
+        let result = fillet_edge(&brep, edge, radius, Tol::STANDARD).expect("round must succeed");
+        validate(&result).expect("result must validate");
+        // The tool ends flush with the prism ends, so the added volume is
+        // exactly (square - quarter disk) * edge length.
+        let expected =
+            10.0 + (radius * radius - std::f64::consts::PI * radius * radius / 4.0) * 2.0;
+        let actual = volume(&result);
+        assert!(
+            (actual - expected).abs() / expected < 1e-6,
+            "{actual} vs {expected}"
+        );
+        assert!(
+            result
+                .surfaces
+                .iter()
+                .any(|surface| matches!(surface, SurfaceGeom::Cylinder(_))),
+            "round face must stay cylindrical"
+        );
+        let tol = Tol::new(1e-3, plumb_math::TOL_ANG); // numeric-const: coarse tolerance keeps the test fast
+        let mesh = tessellate(&result, tol).expect("tessellate");
+        assert!(
+            mesh.is_watertight(),
+            "rounded tessellation must be watertight"
+        );
+        // Tangent length 2.5 exceeds both adjacent faces' 2.0 extent
+        // from the reflex edge.
+        assert!(matches!(
+            fillet_edge(&brep, edge, 2.5, Tol::STANDARD),
+            Err(FilletError::RadiusTooLarge { .. })
+        ));
+    }
+
+    /// L cross-section capped by two parallel planes at 45 degrees to the
+    /// prism axis (the reflex analogue of [`slanted_end_prism`]): the
+    /// reflex edge at (1, 1) runs between `z - y = +/-2*sqrt(2)`, so from
+    /// `z = 1 - 2*sqrt(2)` to `z = 1 + 2*sqrt(2)`, length `4*sqrt(2)`.
+    fn slanted_reflex_prism() -> Brep {
+        let profile = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(3.0, 0.0),
+            Vec2::new(3.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(1.0, 3.0),
+            Vec2::new(0.0, 3.0),
+        ];
+        let prism = crate::features::extrude_wire(&profile, 20.0, Tol::STANDARD)
+            .expect("prism")
+            .transformed(plumb_math::Transform::from_parts(
+                plumb_math::Quat::IDENTITY,
+                Vec3::new(0.0, 0.0, -10.0),
+                1.0,
+            ));
+        let slab = box_brep(Vec3::new(40.0, 40.0, 4.0))
+            .expect("slab")
+            .transformed(plumb_math::Transform::from_parts(
+                plumb_math::Quat::from_axis_angle(Vec3::X, std::f64::consts::FRAC_PI_4),
+                Vec3::ZERO,
+                1.0,
+            ));
+        crate::bsp::boolean_solids(
+            &prism,
+            &slab,
+            crate::bsp::BooleanOp::Intersection,
+            Tol::STANDARD,
+        )
+        .expect("slanted reflex prism")
+    }
+
+    #[test]
+    fn concave_round_with_slanted_ends_adds_the_prism() {
+        let brep = slanted_reflex_prism();
+        // Fixture: L area 5 times the (constant) axial length 4*sqrt(2).
+        let fixture_expected = 20.0 * std::f64::consts::SQRT_2;
+        assert!(
+            (volume(&brep) - fixture_expected).abs() / fixture_expected < 1e-9,
+            "{} vs {fixture_expected}",
+            volume(&brep)
+        );
+        let dz = 2.0 * std::f64::consts::SQRT_2;
+        let edge = find_edge_between(
+            &brep,
+            Vec3::new(1.0, 1.0, 1.0 - dz),
+            Vec3::new(1.0, 1.0, 1.0 + dz),
+        );
+        let radius = 0.4;
+        let result = fillet_edge(&brep, edge, radius, Tol::STANDARD).expect("round");
+        validate(&result).expect("result must validate");
+        // By Cavalieri the added prism is the usual square-minus-quarter-
+        // disk cross-section times the axial length 4*sqrt(2) (constant
+        // in y between the parallel end planes), exactly as for a fillet.
+        let added_area = radius * radius - std::f64::consts::PI * radius * radius / 4.0;
+        let expected = fixture_expected + added_area * 4.0 * std::f64::consts::SQRT_2;
+        let actual = volume(&result);
+        assert!(
+            (actual - expected).abs() / expected < 1e-6,
+            "{actual} vs {expected}"
+        );
+        assert!(
+            result
+                .surfaces
+                .iter()
+                .any(|surface| matches!(surface, SurfaceGeom::Cylinder(_))),
+            "round face must stay cylindrical"
+        );
+        let tol = Tol::new(1e-3, plumb_math::TOL_ANG); // numeric-const: coarse tolerance keeps the test fast
+        let mesh = tessellate(&result, tol).expect("tessellate");
+        assert!(
+            mesh.is_watertight(),
+            "rounded tessellation must be watertight"
+        );
+    }
+
+    #[test]
+    fn box_minus_corner_reflex_edge_rounds() {
+        // Big box [-2,2]^3 minus the NE corner box x[0,4] y[0,4] z[-2,2]:
+        // an L prism (cross-section 16-4=12, volume 48) whose reflex edge
+        // at (0,0) runs the full height, z in [-2,2]. Built with the
+        // boolean engine, so its faces come from stitching, not from
+        // `extrude_wire`.
+        let big = box_brep(Vec3::splat(4.0)).expect("big box");
+        let corner = box_brep(Vec3::splat(4.0)).expect("corner box").transformed(
+            plumb_math::Transform::from_parts(
+                plumb_math::Quat::IDENTITY,
+                Vec3::new(2.0, 2.0, 0.0),
+                1.0,
+            ),
+        );
+        let brep = crate::bsp::boolean_solids(
+            &big,
+            &corner,
+            crate::bsp::BooleanOp::Difference,
+            Tol::STANDARD,
+        )
+        .expect("box minus corner");
+        validate(&brep).expect("fixture must validate");
+        assert!(
+            (volume(&brep) - 48.0).abs() / 48.0 < 1e-9,
+            "{} vs 48",
+            volume(&brep)
+        );
+        let edge = find_edge_between(&brep, Vec3::new(0.0, 0.0, -2.0), Vec3::new(0.0, 0.0, 2.0));
+        let radius = 0.4;
+        let result = fillet_edge(&brep, edge, radius, Tol::STANDARD).expect("round");
+        validate(&result).expect("result must validate");
+        let expected =
+            48.0 + (radius * radius - std::f64::consts::PI * radius * radius / 4.0) * 4.0;
+        let actual = volume(&result);
+        assert!(
+            (actual - expected).abs() / expected < 1e-6,
+            "{actual} vs {expected}"
+        );
+        assert!(
+            result
+                .surfaces
+                .iter()
+                .any(|surface| matches!(surface, SurfaceGeom::Cylinder(_))),
+            "round face must stay cylindrical"
+        );
+        let tol = Tol::new(1e-3, plumb_math::TOL_ANG); // numeric-const: coarse tolerance keeps the test fast
+        let mesh = tessellate(&result, tol).expect("tessellate");
+        assert!(
+            mesh.is_watertight(),
+            "rounded tessellation must be watertight"
+        );
+    }
+
+    #[test]
+    fn flat_edge_is_degenerate() {
+        // Rectangle profile with a collinear extra point: the vertical
+        // edge at (1, 0) is shared by two coplanar faces (flat 180
+        // degrees), which stays degenerate rather than a round.
+        let profile = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(2.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        let brep = crate::features::extrude_wire(&profile, 2.0, Tol::STANDARD).expect("prism");
+        let edge = find_edge_between(&brep, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 2.0));
         assert!(matches!(
             fillet_edge(&brep, edge, 0.2, Tol::STANDARD),
-            Err(FilletError::NonConvex)
+            Err(FilletError::DegenerateEdge)
         ));
     }
 
