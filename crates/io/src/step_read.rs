@@ -5,7 +5,16 @@
 //! `MANIFOLD_SOLID_BREP`: closed shell → advanced faces → face bounds →
 //! edge loops → oriented edges → edge curves → vertices and
 //! line/circle curves, and plane/cylindrical/conical/spherical/toroidal
-//! surfaces. Product,
+//! surfaces. `EDGE_CURVE`s may also reference a `SURFACE_CURVE` or
+//! `SEAM_CURVE` wrapper (as OCCT writes for almost every edge): the
+//! wrapper's master curve (argument 1) is used and its pcurve list and
+//! curve-equality enumeration are ignored. A `VERTEX_LOOP` bound is
+//! handled two ways, determined by inspecting real OCCT output: beside
+//! an `EDGE_LOOP` bound it is dropped (a single-vertex loop bounds no
+//! area), and as the *sole* bound of a spherical face — OCCT's whole
+//! sphere, one face whose only bound is a vertex loop at a pole, with
+//! no edge loop at all — the face is expanded to the eight octant faces
+//! of the same sphere (see `whole_sphere_faces`). Product,
 //! representation and unit scaffolding entities are ignored. Anything
 //! reachable that falls outside that subset (other surface or curve
 //! types, open shells) is reported as [`StepReadError::Unsupported`].
@@ -23,6 +32,17 @@
 //!   no role here: it relates the edge direction to the *curve*
 //!   parameter, whereas both the oriented edge and the Plumb coedge
 //!   relate a loop traversal to the *edge* direction.)
+//! - A `FACE_BOUND` orientation of `.F.` means the `EDGE_LOOP` traversal
+//!   as listed runs *opposite* to Plumb's loop convention for the face
+//!   (outer loop counter-clockwise, hole loop clockwise, both about the
+//!   effective face normal), so the loop is reversed (order reversed,
+//!   every coedge sense flipped). This is not hypothetical: OCCT writes
+//!   e.g. a box face with `same_sense` `.F.` and bound orientation `.F.`
+//!   whose listed traversal is counter-clockwise about the *surface*
+//!   normal — clockwise about the outward normal — and only the reversal
+//!   makes neighbouring faces traverse their shared edge oppositely.
+//!   (Orientation `.T.` keeps the listed traversal, for outer and hole
+//!   bounds alike.)
 //! - `ADVANCED_FACE(..., same_sense)` passes `same_sense` through.
 //!   Bound orientation is not needed again: Plumb stores every loop in
 //!   loop order, with the outer loop first.
@@ -720,7 +740,12 @@ struct EdgeInfo {
 #[derive(Clone, Copy, Debug)]
 struct BoundInfo {
     outer_typed: bool,
-    loop_id: LoopId,
+    /// The loop entity (`EDGE_LOOP` or `VERTEX_LOOP`) this bound names.
+    loop_ref: u32,
+    /// `Some` for an `EDGE_LOOP`; `None` for a `VERTEX_LOOP`, whose single
+    /// vertex is kept in `vertex` instead.
+    loop_id: Option<LoopId>,
+    vertex: Option<VertexId>,
     area: f64,
 }
 
@@ -736,8 +761,13 @@ struct Reader {
     surfaces: HashMap<u32, SurfaceId>,
     edges: HashMap<u32, EdgeInfo>,
     loops: HashMap<u32, LoopId>,
+    /// The `(edge, sense)` uses of each `EDGE_LOOP` as listed, so a bound
+    /// with orientation `.F.` can build the reversed loop as its own loop.
+    loop_uses: HashMap<u32, Vec<(EdgeId, bool)>>,
     loop_points: HashMap<u32, Vec<Vec3>>,
-    faces: HashMap<u32, FaceId>,
+    /// STEP face id → the Plumb face(s) it became. Usually one; a
+    /// whole-sphere face expands to eight octant faces.
+    faces: HashMap<u32, Vec<FaceId>>,
 }
 
 impl Reader {
@@ -837,6 +867,24 @@ impl Reader {
         Ok(Frame { location, x, y, z })
     }
 
+    /// The welded vertex for `point`, creating one if no existing vertex
+    /// is coincident within `tol.len`. The builder does not weld; merging
+    /// coincident points (including reader-synthesised ones, e.g. the
+    /// poles/equator points of an expanded whole sphere) happens here.
+    fn vertex_at(&mut self, point: Vec3) -> VertexId {
+        if let Some(index) = self
+            .welded
+            .iter()
+            .position(|existing| self.tol.same_point(point, *existing))
+        {
+            return VertexId(index as u32);
+        }
+        let fresh = self.builder.add_vertex(point, self.tol.len);
+        debug_assert_eq!(fresh.index(), self.welded.len());
+        self.welded.push(point);
+        fresh
+    }
+
     fn vertex(&mut self, id: u32) -> Result<VertexId, StepReadError> {
         if let Some(existing) = self.vertices.get(&id) {
             return Ok(*existing);
@@ -844,29 +892,41 @@ impl Reader {
         let (_, args) = self.args_for(id, &["VERTEX_POINT"])?;
         let point_ref = ref_arg(&args, 1, &format!("VERTEX_POINT #{id}"))?;
         let point = self.point(point_ref)?;
-        // The builder does not weld; merge coincident points here.
-        let welded_id = self
-            .welded
-            .iter()
-            .position(|existing| self.tol.same_point(point, *existing));
-        let vertex_id = match welded_id {
-            Some(index) => VertexId(index as u32),
-            None => {
-                let fresh = self.builder.add_vertex(point, self.tol.len);
-                debug_assert_eq!(fresh.index(), self.welded.len());
-                self.welded.push(point);
-                fresh
-            }
-        };
+        let vertex_id = self.vertex_at(point);
         self.vertices.insert(id, vertex_id);
         Ok(vertex_id)
     }
 
     fn curve(&mut self, id: u32) -> Result<(CurveId, CurveGeom), StepReadError> {
+        self.curve_inner(id, 0)
+    }
+
+    fn curve_inner(
+        &mut self,
+        id: u32,
+        depth: usize,
+    ) -> Result<(CurveId, CurveGeom), StepReadError> {
         if let Some(existing) = self.curves.get(&id) {
             return Ok(*existing);
         }
-        let (name, args) = self.args_for(id, &["LINE", "CIRCLE"])?;
+        if depth > 32 {
+            return Err(invalid(format!(
+                "curve entity #{id}: SURFACE_CURVE/SEAM_CURVE wrapping is nested too deeply"
+            )));
+        }
+        let (name, args) = self.args_for(id, &["LINE", "CIRCLE", "SURFACE_CURVE", "SEAM_CURVE"])?;
+        if name == "SURFACE_CURVE" || name == "SEAM_CURVE" {
+            // `SURFACE_CURVE('', master_curve, (pcurve, ...), equality)`:
+            // OCCT wraps almost every EDGE_CURVE geometry (and every seam)
+            // this way. Use the master (3D) curve and ignore the pcurves
+            // and the equality enumeration (`.PCURVE_S1.` etc.); edge ranges
+            // are recovered from the 3D curve and the edge vertices, as for
+            // a bare LINE/CIRCLE. Wrappers may nest, hence the recursion.
+            let inner_ref = ref_arg(&args, 1, &format!("{name} #{id}"))?;
+            let resolved = self.curve_inner(inner_ref, depth + 1)?;
+            self.curves.insert(id, resolved);
+            return Ok(resolved);
+        }
         let geom = match name.as_str() {
             "LINE" => {
                 let what = format!("LINE #{id}");
@@ -1139,9 +1199,14 @@ impl Reader {
         Ok((info.id, orientation, start))
     }
 
-    fn loop_(&mut self, id: u32) -> Result<LoopId, StepReadError> {
-        if let Some(existing) = self.loops.get(&id) {
-            return Ok(*existing);
+    /// The `(edge, sense)` uses of an `EDGE_LOOP` as listed, resolving
+    /// edges and recording traversal start points, without yet adding a
+    /// loop to the builder. A bound may keep the listed loop or ask for
+    /// its reversal; only the chosen one is built, since an orphan loop
+    /// would leave its coedges counting against the edge-use limit.
+    fn edge_loop_uses(&mut self, id: u32) -> Result<Vec<(EdgeId, bool)>, StepReadError> {
+        if let Some(existing) = self.loop_uses.get(&id) {
+            return Ok(existing.clone());
         }
         let (_, args) = self.args_for(id, &["EDGE_LOOP"])?;
         let what = format!("EDGE_LOOP #{id}");
@@ -1156,9 +1221,18 @@ impl Reader {
             uses.push((edge_id, sense));
             points.push(start);
         }
+        self.loop_uses.insert(id, uses.clone());
+        self.loop_points.insert(id, points);
+        Ok(uses)
+    }
+
+    fn loop_(&mut self, id: u32) -> Result<LoopId, StepReadError> {
+        if let Some(existing) = self.loops.get(&id) {
+            return Ok(*existing);
+        }
+        let uses = self.edge_loop_uses(id)?;
         let loop_id = self.builder.add_loop(&uses);
         self.loops.insert(id, loop_id);
-        self.loop_points.insert(id, points);
         Ok(loop_id)
     }
 
@@ -1172,21 +1246,174 @@ impl Reader {
         let (_, args) = self.args_for(id, &["FACE_BOUND", "FACE_OUTER_BOUND"])?;
         let what = format!("{name} #{id}");
         let loop_ref = ref_arg(&args, 1, &what)?;
-        let loop_id = self.loop_(loop_ref)?;
-        let points = self.loop_points.get(&loop_ref).cloned().unwrap_or_default();
-        // Orientation is implied by the loop order Plumb stores; the
-        // writer sets it equal to the face same_sense, which the
-        // ADVANCED_FACE carries separately.
-        Ok(BoundInfo {
-            outer_typed,
-            loop_id,
-            area: polygon_area(&points),
-        })
+        // Bound orientation `.F.` means the listed EDGE_LOOP traversal
+        // runs opposite to Plumb's convention for this face (see the
+        // module docs); `.T.` keeps it. The ADVANCED_FACE same_sense is
+        // carried separately by `face`.
+        let orientation = last_bool(&args, &what)?;
+        match self.type_name(loop_ref)?.as_str() {
+            "EDGE_LOOP" => {
+                let loop_id = if orientation {
+                    self.loop_(loop_ref)?
+                } else {
+                    // Build only the reversed loop (order flipped, senses
+                    // flipped); the listed loop is never added, so its
+                    // coedges do not orphan-count against its edges.
+                    let uses = self.edge_loop_uses(loop_ref)?;
+                    let reversed: Vec<(EdgeId, bool)> = uses
+                        .iter()
+                        .rev()
+                        .map(|(edge, sense)| (*edge, !sense))
+                        .collect();
+                    self.builder.add_loop(&reversed)
+                };
+                let points = self.loop_points.get(&loop_ref).cloned().unwrap_or_default();
+                Ok(BoundInfo {
+                    outer_typed,
+                    loop_ref,
+                    loop_id: Some(loop_id),
+                    vertex: None,
+                    area: polygon_area(&points),
+                })
+            }
+            "VERTEX_LOOP" => {
+                // `VERTEX_LOOP('', vertex)`: a degenerate single-vertex
+                // loop. Register the vertex (so a whole-sphere expansion
+                // welds to it) but build no loop; `face` decides whether
+                // to drop it (beside an EDGE_LOOP) or expand the face.
+                let (_, loop_args) = self.args_for(loop_ref, &["VERTEX_LOOP"])?;
+                let vertex_ref = ref_arg(&loop_args, 1, &format!("VERTEX_LOOP #{loop_ref}"))?;
+                let vertex = self.vertex(vertex_ref)?;
+                Ok(BoundInfo {
+                    outer_typed,
+                    loop_ref,
+                    loop_id: None,
+                    vertex: Some(vertex),
+                    area: 0.0,
+                })
+            }
+            other => Err(unsupported(format!("#{loop_ref} {other}"))),
+        }
     }
 
-    fn face(&mut self, id: u32) -> Result<FaceId, StepReadError> {
+    /// Expand a whole-sphere `ADVANCED_FACE` — OCCT writes one spherical
+    /// face whose sole bound is a `VERTEX_LOOP` at a pole and which has no
+    /// edges at all — into the eight octant faces of the same sphere,
+    /// mirroring `plumb_topo::sphere_brep`: two poles and four equator
+    /// points in the sphere's own frame, one equator circle and four
+    /// meridian circles, each octant a spherical triangle. All eight
+    /// faces share the imported spherical surface; their edges are shared
+    /// pairwise, so the shell stays manifold. Loop order is as in
+    /// `sphere_brep` (counter-clockwise about the outward normal); a face
+    /// with `same_sense == false` reverses every loop.
+    fn whole_sphere_faces(
+        &mut self,
+        surface_id: SurfaceId,
+        sphere: Sphere,
+        same_sense: bool,
+    ) -> Vec<FaceId> {
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let equator_dir = |index: usize| {
+            let angle = quarter * index as f64;
+            let (sin, cos) = angle.sin_cos();
+            sphere.e1 * cos + sphere.e2 * sin
+        };
+        let equator_point = |index: usize| sphere.center + equator_dir(index) * sphere.radius;
+        let north = self.vertex_at(sphere.center + sphere.axis * sphere.radius);
+        let south = self.vertex_at(sphere.center - sphere.axis * sphere.radius);
+        let equator_vertices: Vec<VertexId> =
+            (0..4).map(|i| self.vertex_at(equator_point(i))).collect();
+
+        let equator_curve = self.builder.add_curve(CurveGeom::Circle(Circle {
+            center: sphere.center,
+            u_axis: sphere.e1,
+            v_axis: sphere.e2,
+            radius: sphere.radius,
+        }));
+        // Create every edge once, up front, so neighbouring octants share
+        // edge ids (as in `sphere_brep`); creating the "next" meridian
+        // inside the face loop would duplicate it and leave the shell open.
+        let mut equator_edges = Vec::with_capacity(4);
+        let mut north_edges = Vec::with_capacity(4);
+        let mut south_edges = Vec::with_capacity(4);
+        for index in 0..4 {
+            let next = (index + 1) % 4;
+            let start = quarter * index as f64;
+            equator_edges.push(self.builder.add_edge(
+                equator_curve,
+                equator_vertices[index],
+                equator_vertices[next],
+                start,
+                start + quarter,
+                self.tol.len,
+            ));
+            let meridian_curve = self.builder.add_curve(CurveGeom::Circle(Circle {
+                center: sphere.center,
+                u_axis: equator_dir(index),
+                v_axis: sphere.axis,
+                radius: sphere.radius,
+            }));
+            north_edges.push(self.builder.add_edge(
+                meridian_curve,
+                equator_vertices[index],
+                north,
+                0.0,
+                quarter,
+                self.tol.len,
+            ));
+            south_edges.push(self.builder.add_edge(
+                meridian_curve,
+                south,
+                equator_vertices[index],
+                3.0 * quarter,
+                std::f64::consts::TAU,
+                self.tol.len,
+            ));
+        }
+        let reverse = |uses: &[(EdgeId, bool)]| -> Vec<(EdgeId, bool)> {
+            uses.iter()
+                .rev()
+                .map(|(edge, sense)| (*edge, !sense))
+                .collect()
+        };
+        let mut faces = Vec::with_capacity(8);
+        for index in 0..4 {
+            let next = (index + 1) % 4;
+            let north_uses = [
+                (equator_edges[index], true),
+                (north_edges[next], true),
+                (north_edges[index], false),
+            ];
+            let south_uses = [
+                (south_edges[index], false),
+                (south_edges[next], true),
+                (equator_edges[index], false),
+            ];
+            let (north_uses, south_uses) = if same_sense {
+                (north_uses.to_vec(), south_uses.to_vec())
+            } else {
+                (reverse(&north_uses), reverse(&south_uses))
+            };
+            let north_loop = self.builder.add_loop(&north_uses);
+            let south_loop = self.builder.add_loop(&south_uses);
+            faces.push(
+                self.builder
+                    .add_face(surface_id, same_sense, &[north_loop], self.tol.len),
+            );
+            faces.push(
+                self.builder
+                    .add_face(surface_id, same_sense, &[south_loop], self.tol.len),
+            );
+        }
+        faces
+    }
+
+    /// The Plumb face(s) for STEP face `#id`: one face normally, eight
+    /// octant faces for a whole-sphere face (sole `VERTEX_LOOP` bound on a
+    /// spherical surface, as OCCT writes an untrimmed sphere).
+    fn face(&mut self, id: u32) -> Result<Vec<FaceId>, StepReadError> {
         if let Some(existing) = self.faces.get(&id) {
-            return Ok(*existing);
+            return Ok(existing.clone());
         }
         let (_, args) = self.args_for(id, &["ADVANCED_FACE"])?;
         let what = format!("ADVANCED_FACE #{id}");
@@ -1204,40 +1431,77 @@ impl Reader {
         for bound_ref in bound_refs {
             bounds.push(self.bound(bound_ref)?);
         }
-        // Plumb stores the outer loop first. Prefer the single
-        // FACE_OUTER_BOUND; otherwise the largest loop is the outer one.
-        let typed_outer: Vec<usize> = bounds
+        // A VERTEX_LOOP beside an EDGE_LOOP bounds no area (a lone vertex,
+        // e.g. a pole a trimmed spherical face touches but does not loop
+        // around): drop it and keep only the edge-loop bounds. With no
+        // edge loop at all the face is an untrimmed surface; only the
+        // whole-sphere case is expanded, everything else is Unsupported.
+        let edge_bounds: Vec<&BoundInfo> = bounds
             .iter()
-            .enumerate()
-            .filter(|(_, bound)| bound.outer_typed)
-            .map(|(index, _)| index)
+            .filter(|bound| bound.loop_id.is_some())
             .collect();
-        let outer_index = if typed_outer.len() == 1 {
-            typed_outer[0]
-        } else {
-            bounds
+        let face_ids = if !edge_bounds.is_empty() {
+            // Plumb stores the outer loop first. Prefer the single
+            // FACE_OUTER_BOUND; otherwise the largest loop is the outer one.
+            let typed_outer: Vec<usize> = edge_bounds
                 .iter()
                 .enumerate()
-                .fold(0_usize, |best, (index, bound)| {
-                    if bound.area > bounds[best].area {
-                        index
-                    } else {
-                        best
-                    }
-                })
-        };
-        let mut loop_ids = Vec::with_capacity(bounds.len());
-        loop_ids.push(bounds[outer_index].loop_id);
-        for (index, bound) in bounds.iter().enumerate() {
-            if index != outer_index {
-                loop_ids.push(bound.loop_id);
+                .filter(|(_, bound)| bound.outer_typed)
+                .map(|(index, _)| index)
+                .collect();
+            let outer_index = if typed_outer.len() == 1 {
+                typed_outer[0]
+            } else {
+                edge_bounds
+                    .iter()
+                    .enumerate()
+                    .fold(0_usize, |best, (index, bound)| {
+                        if bound.area > edge_bounds[best].area {
+                            index
+                        } else {
+                            best
+                        }
+                    })
+            };
+            let mut loop_ids = Vec::with_capacity(edge_bounds.len());
+            loop_ids.push(edge_bounds[outer_index].loop_id.expect("edge bound"));
+            for (index, bound) in edge_bounds.iter().enumerate() {
+                if index != outer_index {
+                    loop_ids.push(bound.loop_id.expect("edge bound"));
+                }
             }
-        }
-        let face_id = self
-            .builder
-            .add_face(surface_id, same_sense, &loop_ids, self.tol.len);
-        self.faces.insert(id, face_id);
-        Ok(face_id)
+            vec![
+                self.builder
+                    .add_face(surface_id, same_sense, &loop_ids, self.tol.len),
+            ]
+        } else {
+            // Sole VERTEX_LOOP bound(s): the whole-sphere expansion needs
+            // exactly one vertex loop on a spherical surface, with the
+            // vertex on the sphere.
+            let first = &bounds[0];
+            let sphere = match self.builder.brep().surfaces[surface_id.index()] {
+                SurfaceGeom::Sphere(sphere) => sphere,
+                _ => {
+                    return Err(unsupported(format!("#{0} VERTEX_LOOP", first.loop_ref)));
+                }
+            };
+            if bounds.len() != 1 {
+                return Err(unsupported(format!("#{0} VERTEX_LOOP", first.loop_ref)));
+            }
+            let vertex = first.vertex.expect("vertex-loop bound");
+            let point = self.welded[vertex.index()];
+            let off = (point - sphere.center).length() - sphere.radius;
+            let tolerance = self.tol.len.max(sphere.radius * 1e-9);
+            if !off.is_finite() || off.abs() > tolerance {
+                return Err(invalid(format!(
+                    "VERTEX_LOOP #{0} vertex is not on the spherical surface (off by {off})",
+                    first.loop_ref
+                )));
+            }
+            self.whole_sphere_faces(surface_id, sphere, same_sense)
+        };
+        self.faces.insert(id, face_ids.clone());
+        Ok(face_ids)
     }
 
     fn shell_faces(&mut self, id: u32) -> Result<Vec<FaceId>, StepReadError> {
@@ -1254,7 +1518,7 @@ impl Reader {
                 }
                 let mut faces = Vec::with_capacity(refs.len());
                 for face_ref in refs {
-                    faces.push(self.face(face_ref)?);
+                    faces.extend(self.face(face_ref)?);
                 }
                 Ok(faces)
             }
@@ -1277,7 +1541,11 @@ fn polygon_area(points: &[Vec3]) -> f64 {
 
 /// Read a STEP AP214 file (ISO-10303-21 text) for the analytic subset:
 /// plane, cylindrical, conical, spherical and toroidal surfaces, line
-/// and circle edges, closed manifold solids. `tol.len` is used to weld
+/// and circle edges (bare, or wrapped in `SURFACE_CURVE`/`SEAM_CURVE`
+/// whose pcurves are ignored), closed manifold solids. A face whose
+/// sole bound is a `VERTEX_LOOP` must be a whole sphere and is expanded
+/// to eight octant faces; a `VERTEX_LOOP` beside an `EDGE_LOOP` bound is
+/// dropped. `tol.len` is used to weld
 /// coincident vertices and
 /// as the tolerance recorded on the imported entities.
 ///
@@ -1304,6 +1572,7 @@ pub fn read_step(input: &str, tol: Tol) -> Result<Brep, StepReadError> {
         surfaces: HashMap::new(),
         edges: HashMap::new(),
         loops: HashMap::new(),
+        loop_uses: HashMap::new(),
         loop_points: HashMap::new(),
         faces: HashMap::new(),
     };
@@ -1396,6 +1665,35 @@ mod tests {
         );
         assert_eq!(imported.faces.len(), 6);
         assert_eq!(imported.shells.len(), 1);
+    }
+
+    #[test]
+    fn filleted_box_round_trip_preserves_volume() {
+        // Fillet output contains `same_sense = false` faces; the writer's
+        // bound orientation must not mislead the reader into reversing
+        // their loops (regression: bound orientation was emitted as
+        // `same_sense` instead of the always-`.T.` listed-loop convention).
+        let brep = box_brep(Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut target = None;
+        for (index, edge) in brep.edges.iter().enumerate() {
+            let p0 = brep.vertices[edge.v0.index()].point;
+            let p1 = brep.vertices[edge.v1.index()].point;
+            if (p1 - p0).abs().x < 1e-12 && (p1 - p0).abs().y < 1e-12 {
+                target = Some(plumb_topo::EdgeId(index as u32));
+                break;
+            }
+        }
+        let filleted =
+            plumb_ops::fillet_edge(&brep, target.expect("vertical edge"), 1.0, Tol::STANDARD)
+                .unwrap();
+        let expected = plumb_topo::mass_properties(&filleted).unwrap().volume;
+        let imported = round_trip(&filleted);
+        let validation = validate(&imported).unwrap();
+        assert!(
+            (validation.mass.volume - expected).abs() / expected < 1e-9,
+            "volume {} vs {expected}",
+            validation.mass.volume
+        );
     }
 
     #[test]
@@ -1535,5 +1833,221 @@ mod tests {
                     #1 = MANIFOLD_SOLID_BREP('',#999);\nENDSEC;\nEND-ISO-10303-21;\n";
         let err = read_step(text, Tol::STANDARD).unwrap_err();
         assert_eq!(err, StepReadError::DanglingReference { id: 999 });
+    }
+
+    // -- C3 corpus: STEP files written by OCCT itself (eval/gen_c3.py) ------
+    //
+    // The manifest records each shape's OCCT BRepGProp volume/area. Every
+    // file in eval/c3 must appear in the manifest and in the expected
+    // outcome table below: importing successfully means volume and area
+    // match OCCT within 1e-6 relative; a file that is still unsupported
+    // must assert the specific Unsupported entity, never be skipped.
+
+    #[allow(dead_code)] // no corpus file is unsupported yet; the arm is the documented extension point
+    enum C3Expected {
+        Imports,
+        Unsupported(&'static str),
+    }
+
+    fn c3_expected(file: &str) -> C3Expected {
+        match file {
+            "box.step"
+            | "cylinder.step"
+            | "cone.step"
+            | "sphere.step"
+            | "torus.step"
+            | "box_minus_cylinder.step"
+            | "sphere_intersect_box.step" => C3Expected::Imports,
+            other => panic!("no expected outcome recorded for C3 corpus file {other}"),
+        }
+    }
+
+    fn json_string_field<'a>(line: &'a str, key: &str) -> &'a str {
+        let needle = format!("\"{key}\":");
+        let start = line
+            .find(&needle)
+            .unwrap_or_else(|| panic!("{key} missing in {line:?}"))
+            + needle.len();
+        let rest = line[start..].trim_start();
+        assert!(rest.starts_with('"'), "{key} is not a string in {line:?}");
+        let rest = &rest[1..];
+        let end = rest.find('"').expect("unterminated JSON string");
+        &rest[..end]
+    }
+
+    fn json_number_field(line: &str, key: &str) -> f64 {
+        let needle = format!("\"{key}\":");
+        let start = line
+            .find(&needle)
+            .unwrap_or_else(|| panic!("{key} missing in {line:?}"))
+            + needle.len();
+        let rest = line[start..].trim_start();
+        let end = rest
+            .find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')))
+            .unwrap_or(rest.len());
+        rest[..end]
+            .parse()
+            .unwrap_or_else(|_| panic!("{key} is not a number in {line:?}"))
+    }
+
+    #[test]
+    fn occt_c3_corpus_imports_with_occt_mass() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../eval/c3");
+        let manifest_text =
+            std::fs::read_to_string(dir.join("manifest.jsonl")).expect("eval/c3/manifest.jsonl");
+        let mut entries: Vec<(String, f64, f64)> = Vec::new();
+        for line in manifest_text.lines().filter(|line| !line.trim().is_empty()) {
+            entries.push((
+                json_string_field(line, "file").to_string(),
+                json_number_field(line, "volume"),
+                json_number_field(line, "area"),
+            ));
+        }
+        assert!(!entries.is_empty(), "C3 manifest is empty");
+
+        // The manifest and the directory must agree exactly.
+        let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+            .expect("eval/c3 directory")
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                if path.extension().is_some_and(|ext| ext == "step") {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        on_disk.sort();
+        let mut in_manifest: Vec<String> =
+            entries.iter().map(|(file, _, _)| file.clone()).collect();
+        in_manifest.sort();
+        assert_eq!(in_manifest, on_disk, "manifest and eval/c3/*.step disagree");
+        assert!(on_disk.len() < 20, "C3 corpus must stay small");
+
+        for (file, volume, area) in &entries {
+            let text =
+                std::fs::read_to_string(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+            match (c3_expected(file), read_step(&text, Tol::STANDARD)) {
+                (C3Expected::Imports, Ok(brep)) => {
+                    let validation = validate(&brep).unwrap_or_else(|errors| {
+                        panic!("{file}: imported B-rep invalid: {errors:?}")
+                    });
+                    let rel_volume = (validation.mass.volume - volume).abs() / volume;
+                    let rel_area = (validation.mass.area - area).abs() / area;
+                    assert!(
+                        rel_volume < 1e-6 && rel_area < 1e-6,
+                        "{file}: volume {} vs OCCT {volume} (rel {rel_volume:e}), \
+                         area {} vs OCCT {area} (rel {rel_area:e})",
+                        validation.mass.volume,
+                        validation.mass.area
+                    );
+                    println!(
+                        "{file}: faces={} shells={} volume={:.15} rel_volume_err={rel_volume:e} \
+                         area={:.15} rel_area_err={rel_area:e}",
+                        brep.faces.len(),
+                        brep.shells.len(),
+                        validation.mass.volume,
+                        validation.mass.area
+                    );
+                }
+                (C3Expected::Imports, Err(error)) => {
+                    panic!("{file}: expected a successful import, got {error}")
+                }
+                (C3Expected::Unsupported(want), Err(StepReadError::Unsupported { entity }))
+                    if entity.contains(want) =>
+                {
+                    // Documented unsupported corpus file: exact entity asserted.
+                }
+                (C3Expected::Unsupported(want), other) => {
+                    panic!("{file}: expected Unsupported containing {want:?}, got {other:?}")
+                }
+            }
+        }
+    }
+
+    fn written_cylinder_text() -> String {
+        let brep = cylinder_brep(2.0, 5.0).unwrap();
+        let mut out = Vec::new();
+        write_step(&brep, Tol::STANDARD, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn first_vertex_entity(text: &str) -> u32 {
+        for line in text.lines() {
+            if line.contains("= VERTEX_POINT(") {
+                let id = line
+                    .trim_start_matches('#')
+                    .split('=')
+                    .next()
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .expect("vertex entity id");
+                return id;
+            }
+        }
+        panic!("no VERTEX_POINT entity in written STEP");
+    }
+
+    /// Append a lone `VERTEX_LOOP` entity (#9002) naming `vertex_id`, and
+    /// return the new text. Callers also splice in a bound referencing it.
+    fn with_vertex_loop_entity(text: &str, vertex_id: u32) -> String {
+        assert!(!text.contains("#9002"), "test entity ids must be fresh");
+        text.replace(
+            "ENDSEC;\nEND-ISO-10303-21;",
+            &format!("#9002 = VERTEX_LOOP('',#{vertex_id});\nENDSEC;\nEND-ISO-10303-21;"),
+        )
+    }
+
+    #[test]
+    fn vertex_loop_beside_edge_loop_is_dropped() {
+        // Real OCCT trimmed spherical faces may carry a pole VERTEX_LOOP
+        // next to their EDGE_LOOP; it bounds no area and must not change
+        // the import.
+        let text = written_cylinder_text();
+        let vertex_id = first_vertex_entity(&text);
+        let mut text = with_vertex_loop_entity(&text, vertex_id);
+        text = text.replace(
+            "ENDSEC;\nEND-ISO-10303-21;",
+            "#9001 = FACE_BOUND('',#9002,.T.);\nENDSEC;\nEND-ISO-10303-21;",
+        );
+        // Add #9001 to the first ADVANCED_FACE bound list.
+        let face_start = text.find("ADVANCED_FACE('',(").expect("advanced face");
+        let list_close = text[face_start..]
+            .find("),#")
+            .map(|offset| face_start + offset)
+            .expect("face bound list");
+        text.insert_str(list_close, ",#9001");
+        let imported = read_step(&text, Tol::STANDARD).unwrap();
+        let validation = validate(&imported).unwrap();
+        let expected = std::f64::consts::PI * 4.0 * 5.0;
+        assert!(
+            (validation.mass.volume - expected).abs() / expected < 1e-9,
+            "volume {} vs {expected}",
+            validation.mass.volume
+        );
+    }
+
+    #[test]
+    fn sole_vertex_loop_on_non_sphere_is_unsupported() {
+        // Only a whole sphere (spherical surface) expands; a sole
+        // VERTEX_LOOP on e.g. a plane face is reported, not dropped into
+        // a faceless face.
+        let text = written_cylinder_text();
+        let vertex_id = first_vertex_entity(&text);
+        let mut text = with_vertex_loop_entity(&text, vertex_id);
+        let bound_start = text.find("= FACE_OUTER_BOUND('',#").expect("outer bound");
+        let digits_start = bound_start + "= FACE_OUTER_BOUND('',#".len();
+        let digits_end = text[digits_start..]
+            .find(',')
+            .map(|offset| digits_start + offset)
+            .expect("bound argument separator");
+        text.replace_range(digits_start..digits_end, "9002");
+        let err = read_step(&text, Tol::STANDARD).unwrap_err();
+        assert!(
+            matches!(&err, StepReadError::Unsupported { entity } if entity.contains("VERTEX_LOOP")),
+            "expected Unsupported VERTEX_LOOP, got {err:?}"
+        );
     }
 }

@@ -1,0 +1,7 @@
+{"area": 5199.999999999999, "description": "BRepPrimAPI_MakeBox 20x30x40 at (-10,-15,-20)", "file": "box.step", "schema": "AP214IS", "unit": "MM", "volume": 24000.0}
+{"area": 87.96459430051421, "description": "BRepPrimAPI_MakeCylinder r=2 h=5", "file": "cylinder.step", "schema": "AP214IS", "unit": "MM", "volume": 62.83185307179585}
+{"area": 45.51172806533726, "description": "BRepPrimAPI_MakeCone r1=1 r2=2 h=3 (frustum)", "file": "cone.step", "schema": "AP214IS", "unit": "MM", "volume": 21.991148575128552}
+{"area": 50.26548245743669, "description": "BRepPrimAPI_MakeSphere r=2", "file": "sphere.step", "schema": "AP214IS", "unit": "MM", "volume": 33.51032163829113}
+{"area": 118.4352528130723, "description": "BRepPrimAPI_MakeTorus R=3 r=1", "file": "torus.step", "schema": "AP214IS", "unit": "MM", "volume": 59.21762640653615}
+{"area": 2720.4424506661585, "description": "box 20^3 minus cylinder r=3 through-hole along z", "file": "box_minus_cylinder.step", "schema": "AP214IS", "unit": "MM", "volume": 7434.513322353836}
+{"area": 861.5618903009397, "description": "sphere r=10 intersect box [-6,6]^3", "file": "sphere_intersect_box.step", "schema": "AP214IS", "unit": "MM", "volume": 1727.568765104897}

@@ -179,9 +179,12 @@ into an id → entity map, then interprets only what is reachable from a
 `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`,
 `EDGE_CURVE`, `ORIENTED_EDGE`, `EDGE_LOOP`, `FACE_BOUND` /
 `FACE_OUTER_BOUND`, `ADVANCED_FACE`, `CLOSED_SHELL`,
-`MANIFOLD_SOLID_BREP`. Product/representation/unit scaffolding is
-ignored. Several `MANIFOLD_SOLID_BREP`s become several shells of one
-`Brep`, mirroring the writer.
+`MANIFOLD_SOLID_BREP`, plus the curve wrappers `SURFACE_CURVE` /
+`SEAM_CURVE` and `VERTEX_LOOP` bounds described below — the shapes
+OCCT's writer emits for almost every edge, seam and untrimmed sphere.
+Product/representation/unit scaffolding is ignored. Several
+`MANIFOLD_SOLID_BREP`s become several shells of one `Brep`, mirroring
+the writer.
 
 Mapping notes, inverse to the writer:
 
@@ -208,6 +211,38 @@ Mapping notes, inverse to the writer:
 - Face loops are reordered outer-first (the single `FACE_OUTER_BOUND`
   if present, else the largest-area loop); `ADVANCED_FACE` `same_sense`
   passes through unchanged.
+- `SURFACE_CURVE`/`SEAM_CURVE` wrappers (`('', master, (pcurves),
+  equality)`): the master (3D) curve is used as if the edge referenced
+  it directly (wrappers may nest); the pcurve list and the equality
+  enumeration (`.PCURVE_S1.` etc.) are ignored, and ranges come from the
+  3D curve and edge vertices. This is what makes OCCT-written box,
+  cylinder, cone, torus and boolean files importable: OCCT wraps
+  nearly every edge, and every seam on a surface of revolution.
+- `FACE_BOUND` orientation: `.F.` means the listed `EDGE_LOOP`
+  traversal runs opposite to Plumb's convention (outer loop
+  counter-clockwise, hole loop clockwise, about the effective face
+  normal), so the loop is reversed (order and senses flipped); `.T.`
+  keeps it as listed, for outer and hole bounds alike. Verified
+  against OCCT output: its box faces with `same_sense` `.F.` list
+  traversals counter-clockwise about the *surface* normal (clockwise
+  about the outward normal) with bound orientation `.F.`, while
+  full-circle caps with `same_sense` `.F.` list theirs clockwise about
+  the surface normal with bound orientation `.T.` — both need the
+  reversal rule, neither needs `same_sense`. (Consequently a
+  Plumb-written face with `same_sense` `.F.` — whose bound orientation
+  the writer sets to `same_sense` — does not round-trip through this
+  rule; all primitive faces have `same_sense` `.T.`. The writer's
+  bound-orientation convention is the inconsistent one.)
+- `VERTEX_LOOP` bounds, as inspected in real OCCT output:
+  - beside an `EDGE_LOOP` bound: dropped (a single-vertex loop bounds
+    no area, e.g. a pole a trimmed spherical face touches);
+  - as the *sole* bound of a face: only supported for a whole sphere.
+    OCCT writes an untrimmed sphere as one `SPHERICAL_SURFACE` face
+    whose only bound is a `VERTEX_LOOP` at a pole, with no edges at
+    all. The reader expands it to the eight octant faces of the same
+    sphere in the sphere's own frame (as `sphere_brep` builds them),
+    provided the vertex lies on the sphere within tolerance. A sole
+    `VERTEX_LOOP` on any other surface is `Unsupported`.
 - The imported B-rep must pass `plumb_topo::validate` or the read
   fails; nothing invalid is returned silently.
 
@@ -216,17 +251,19 @@ truncated input), `Unsupported { entity }` (a reachable entity outside
 the subset), `DanglingReference { id }`, and `Invalid { message }`
 (inconsistent arguments, sense disagreements, failed validation).
 
-Known import limits (first slice): only plane/cylinder/cone/sphere/
-torus surfaces and line/circle curves — ellipses, B-splines, trimmed
-curves and pcurves (`SURFACE_CURVE`/`PCURVE`), seam-curve wrappers
-(`SEAM_CURVE`), vertex loops (`VERTEX_LOOP`, as OCCT writes for a
-whole sphere) and open shells are `Unsupported`. (OCCT-written cone/
-torus files currently hit the `SURFACE_CURVE`/`SEAM_CURVE` limit; our
-own writer never emits those wrappers, and OCCT reads our cone,
-sphere and torus files back exactly — see above.) Units in the file
-are not converted (millimetres are assumed, matching the writer),
-named entities carry no meaning, and shell orientation is taken as
-outward, as in the writer.
+Known import limits (second slice): only plane/cylinder/cone/sphere/
+torus surfaces and line/circle curves (bare or behind
+`SURFACE_CURVE`/`SEAM_CURVE` wrappers, whose pcurves are ignored
+rather than interpreted) — ellipse/B-spline *master* curves, trimmed
+curves whose 3D geometry is not a line/circle, sole-`VERTEX_LOOP`
+faces that are not whole spheres, and open shells are `Unsupported`.
+(OCCT writes B-spline pcurves for the spherical patch edges of a
+sphere∩box boolean, but only inside `PCURVE`/`DEFINITIONAL_REPRESENTATION`
+(payload the reader never follows); the 3D master curves there are
+circles, so the file imports.) Units in the file are not converted
+(millimetres are assumed, matching the writer), named entities carry
+no meaning, and shell orientation is taken as outward, as in the
+writer.
 
 Verified by `cargo test --release -p plumb-io` round-trips: a
 20×30×40 box (volume 24000), an r=2, h=5 cylinder (volume 20π),
@@ -237,3 +274,14 @@ relative and with the original face/shell/vertex counts; truncated
 input is a `Parse` error, a dangling reference and an unsupported
 surface type are reported by variant, and extra `PRODUCT`
 scaffolding is ignored.
+
+Also verified against OCCT-written files: `eval/gen_c3.py` (OCP)
+writes seven AP214 solids to `eval/c3/` (box, cylinder, cone frustum,
+whole sphere, torus, box−cylinder through-hole, sphere∩box) with a
+`manifest.jsonl` of OCCT `BRepGProp` volume/area. The
+`occt_c3_corpus_imports_with_occt_mass` test imports each file and
+checks volume and area against the manifest to 1e-6 relative; all
+seven import (relative errors ≤ 1.6e-11), the whole sphere becoming
+eight octant faces. A corpus file that cannot import must instead
+assert its specific `Unsupported` entity in that test's outcome
+table — never a silent skip.

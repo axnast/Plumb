@@ -574,10 +574,12 @@ pub fn write_step(brep: &Brep, tol: Tol, out: &mut impl Write) -> Result<(), Ste
         loop_ids[index] = Some(id);
     }
 
-    // Faces. The first loop of a face is its outer boundary. A bound's
-    // orientation records whether its loop agrees with the *surface*
-    // normal, so it follows the face's same_sense (B-rep loops are stored
-    // CCW/CW about the effective face normal, outer and holes alike).
+    // Faces. The first loop of a face is its outer boundary. Bound
+    // orientation is always `.T.`: loops are listed already following the
+    // face-bound convention (CCW about the effective face normal for the
+    // outer loop, CW for holes), which is what the orientation flag
+    // asserts. (Emitting `same_sense` here instead misleads readers that
+    // reverse `.F.` bounds — verified against OCCT.)
     let mut face_ids: Vec<Option<usize>> = vec![None; brep.faces.len()];
     for &index in &used.faces {
         let face = &brep.faces[index];
@@ -594,10 +596,7 @@ pub fn write_step(brep: &Brep, tol: Tol, out: &mut impl Write) -> Result<(), Ste
             } else {
                 "FACE_BOUND"
             };
-            bounds.push(entities.push(format!(
-                "{kind}('',#{loop_ref},{})",
-                fmt_bool(face.same_sense)
-            )));
+            bounds.push(entities.push(format!("{kind}('',#{loop_ref},.T.)")));
         }
         let id = entities.push(format!(
             "ADVANCED_FACE('',({}),#{surface},{})",

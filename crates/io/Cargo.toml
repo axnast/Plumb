@@ -19,3 +19,4 @@ plumb-topo.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+plumb-ops.workspace = true
