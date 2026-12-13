@@ -117,9 +117,14 @@ pub fn tessellate(brep: &Brep, tol: Tol) -> Result<Mesh, TessError> {
             normals.extend(std::iter::repeat_n(outward, ordered_points.len()));
             for triangle in triangles {
                 let p = triangle.map(|i| ordered_points[i as usize]);
+                // Zero-length edges and collinear triples (a vertex on a
+                // straight boundary edge, split at a neighbouring vertex)
+                // are degenerate: they cover no area and invalidate the
+                // mesh they ride in.
                 if p[0].distance(p[1]) == 0.0
                     || p[1].distance(p[2]) == 0.0
                     || p[2].distance(p[0]) == 0.0
+                    || (p[1] - p[0]).cross(p[2] - p[0]).length_squared() == 0.0
                 {
                     continue;
                 }
@@ -974,13 +979,15 @@ fn structured_grid(
         return None;
     }
     if !u_full {
-        // Partial-period parameter rectangle: no side is a seam of this
-        // face, so every side is external (see `partial_rectangle_grid`).
-        // A v-full-only rectangle (seam in v rather than u) keeps the
-        // zip + refiner fallback for now.
-        if v_full {
-            return None;
-        }
+        // Partial-period parameter rectangle (see
+        // `partial_rectangle_grid`): ordinarily no side is a seam of
+        // this face, so every side is external. A v-full-only rectangle
+        // (seam in v rather than u, e.g. a torus tube-angle wedge) is
+        // delegated there too: its two v-end sides are the two copies
+        // of one seam edge and coincide after evaluation. A sphere
+        // rectangle whose v span runs pole to pole is likewise
+        // delegated there, where both collapsed pole sides become
+        // single vertices.
         return partial_rectangle_grid(surface, polygon, points, tol_len);
     }
     // Full period in u, bounded or full in v: a cylinder/cone
@@ -1217,15 +1224,25 @@ fn structured_grid(
 
 /// Structured-grid tessellation for a partial-period parameter
 /// rectangle: a single-loop face whose unwrapped loop samples lie on a
-/// uv-rectangle perimeter, neither span covering a full period (so no
-/// side is a seam of this same face and all four sides are external).
+/// uv-rectangle perimeter, the `u` span not covering a full period.
+/// Ordinarily no side is a seam of this same face and all four sides
+/// are external. Two cases have identified `v` sides instead:
+///
+/// - a v-full-only rectangle (`span_v` a full period, `span_u`
+///   partial), e.g. a torus patch whose tube angle wraps the whole
+///   way round a partial-azimuth wedge: the two `v`-end sides are the
+///   two copies of one seam edge, carried as dense outer chains on a
+///   harmonised (union) sample set and coinciding after evaluation;
+/// - a sphere rectangle running pole to pole in `v` (`v` reaching
+///   both `+-pi/2`) with partial `u`: both `v` ends collapse to single
+///   pole vertices, as in `sphere_pole_grid`'s fan.
+///
 /// This covers torus patches (for example a quarter-azimuth wedge
 /// patch, including one straddling the `v` wrap at `pi`, whose samples
 /// `loop_samples` has already unwrapped into a contiguous rectangle)
 /// and, generally, trimmed cylinder/cone/sphere panel faces. Sphere
-/// faces reaching a pole are rejected here (vanishing parameter
-/// metric) and keep `sphere_pole_grid`; a v-full-only rectangle is
-/// rejected by the caller and keeps the zip + refiner fallback.
+/// faces reaching exactly one pole are rejected here (vanishing
+/// parameter metric) and keep `sphere_pole_grid`.
 ///
 /// Boundary fidelity follows `sphere_pole_grid`'s frame approach: the
 /// dense outer boundary loop carries every side's exact sample
@@ -1265,14 +1282,27 @@ fn partial_rectangle_grid(
     let full = |span: f64, period: Option<f64>| {
         period.is_some_and(|p| span >= 0.999 * p && span <= 1.001 * p)
     };
+    // A full `u` period belongs to `structured_grid`'s product grid.
+    // A full `v` period with partial `u` is handled here (the `v`-end
+    // sides are seam copies of one another); an over-wrapped span in
+    // either direction is not a single patch.
+    let v_full = full(span_v, period_v);
     if full(span_u, period_u)
-        || full(span_v, period_v)
         || period_u.is_some_and(|p| span_u > 1.001 * p)
         || period_v.is_some_and(|p| span_v > 1.001 * p)
     {
         return None;
     }
     let (eps_u, eps_v) = (1e-6 * span_u.max(1.0), 1e-6 * span_v.max(1.0)); // numeric-const: perimeter tolerance in parameter units, scaled to the span
+    // A sphere rectangle running pole to pole in `v` (see the
+    // degenerate-metric check below). Detected here because its
+    // collapsed pole sides need not carry both corner copies: a
+    // lune loop starting at a pole yields only one copy of the
+    // closing corner, the other being the popped loop duplicate.
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    let both_poles = matches!(surface, SurfaceGeom::Sphere(_))
+        && (vmin + half_pi).abs() <= eps_v
+        && (vmax - half_pi).abs() <= eps_v;
     let (mut bottom_u, mut top_u, mut left_v, mut right_v) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut corners = [false; 4];
@@ -1301,25 +1331,70 @@ fn partial_rectangle_grid(
         corners[2] |= on_right && on_top;
         corners[3] |= on_left && on_top;
     }
-    if bottom_u.len() < 2
-        || top_u.len() < 2
-        || left_v.len() < 2
-        || right_v.len() < 2
-        || !corners.iter().all(|&present| present)
-    {
+    // For a both-poles rectangle the pole sides need only be present
+    // (one closing corner copy may be the popped loop duplicate, see
+    // above) and the corner test relaxes to the meridian sides plus
+    // one corner on each pole side.
+    let sides_ok = if both_poles {
+        !bottom_u.is_empty()
+            && !top_u.is_empty()
+            && left_v.len() >= 2
+            && right_v.len() >= 2
+            && corners[1]
+            && corners[2]
+            && corners[3]
+    } else {
+        bottom_u.len() >= 2
+            && top_u.len() >= 2
+            && left_v.len() >= 2
+            && right_v.len() >= 2
+            && corners.iter().all(|&present| present)
+    };
+    if !sides_ok {
         return None;
     }
-    // A pole/apex on the loop is not a regular grid (`sphere_pole_grid`
-    // owns sphere poles); threshold mirrors `loop_samples`.
+    // A sphere rectangle running pole to pole in `v` has both `v`
+    // ends collapsed to single 3D points; those two rows become
+    // single pole vertices below (the `sphere_pole_grid` fan, at both
+    // ends). Any other pole/apex on the loop is not a regular grid
+    // (`sphere_pole_grid` owns one-pole sphere faces); threshold
+    // mirrors `loop_samples`.
+    if both_poles {
+        // Each pole side must collapse to one 3D point (within tol),
+        // as in `sphere_pole_grid`.
+        let (mut pole_bottom, mut pole_top) = (None, None);
+        for (p, point) in polygon.iter().zip(points) {
+            if (p.y - vmin).abs() <= eps_v {
+                match pole_bottom {
+                    None => pole_bottom = Some(*point),
+                    Some(first) if point.distance(first) > tol_len => return None,
+                    Some(_) => {}
+                }
+            }
+            if (p.y - vmax).abs() <= eps_v {
+                match pole_top {
+                    None => pole_top = Some(*point),
+                    Some(first) if point.distance(first) > tol_len => return None,
+                    Some(_) => {}
+                }
+            }
+        }
+        if pole_bottom.is_none() || pole_top.is_none() {
+            return None;
+        }
+    }
     const DEGENERATE_METRIC: f64 = 1e-9; // numeric-const: relative degeneracy threshold for the parameter metric
     let max_metric = polygon
         .iter()
         .map(|&p| surface.param_metric(p))
         .fold(0.0_f64, f64::max);
     if max_metric <= 0.0
-        || polygon
-            .iter()
-            .any(|&p| surface.param_metric(p) <= max_metric * DEGENERATE_METRIC)
+        || polygon.iter().any(|&p| {
+            // Both pole rows of a pole-to-pole sphere rectangle are
+            // degenerate by construction and collapse to vertices.
+            !(both_poles && ((p.y - vmin).abs() <= eps_v || (p.y - vmax).abs() <= eps_v))
+                && surface.param_metric(p) <= max_metric * DEGENERATE_METRIC
+        })
     {
         return None;
     }
@@ -1338,21 +1413,54 @@ fn partial_rectangle_grid(
     let mut top_boundary = dedupe_sorted(top_u.clone(), weld_u);
     let mut left_boundary = dedupe_sorted(left_v.clone(), weld_v);
     let mut right_boundary = dedupe_sorted(right_v.clone(), weld_v);
-    if bottom_boundary.len() < 2
-        || top_boundary.len() < 2
+    // Pole rows of a both-poles rectangle carry only their two corner
+    // copies, and become single vertices below, so their boundary
+    // chains need no length; the meridian sides still do.
+    if (!both_poles && (bottom_boundary.len() < 2 || top_boundary.len() < 2))
         || left_boundary.len() < 2
         || right_boundary.len() < 2
+        || (both_poles && (left_boundary.len() < 3 || right_boundary.len() < 3))
     {
         return None;
     }
-    bottom_boundary[0] = umin;
-    *bottom_boundary.last_mut()? = umax;
-    top_boundary[0] = umin;
-    *top_boundary.last_mut()? = umax;
-    left_boundary[0] = vmin;
-    *left_boundary.last_mut()? = vmax;
-    right_boundary[0] = vmin;
-    *right_boundary.last_mut()? = vmax;
+    if !both_poles {
+        if v_full {
+            // The `v`-end sides are two copies of one seam edge:
+            // harmonise them onto the union of both sample sets, so
+            // their segments coincide pairwise even if the copies
+            // were sampled independently. (For the usual single
+            // seam edge used twice the sets are already equal.)
+            let mut seam_u = bottom_u.clone();
+            seam_u.extend(top_u.iter().copied());
+            let seam_u = dedupe_sorted(seam_u, weld_u);
+            bottom_boundary = seam_u.clone();
+            top_boundary = seam_u;
+        }
+        bottom_boundary[0] = umin;
+        *bottom_boundary.last_mut()? = umax;
+        top_boundary[0] = umin;
+        *top_boundary.last_mut()? = umax;
+        left_boundary[0] = vmin;
+        *left_boundary.last_mut()? = vmax;
+        right_boundary[0] = vmin;
+        *right_boundary.last_mut()? = vmax;
+    } else {
+        // A meridian side may lack its closing pole corner (the
+        // popped loop duplicate): insert the pole end instead of
+        // overwriting the first/last real sample, whose segment a
+        // neighbouring face still carries.
+        for side in [&mut left_boundary, &mut right_boundary] {
+            if side.first().is_none_or(|&v| (v - vmin).abs() > weld_v) {
+                side.insert(0, vmin);
+            }
+            if side.last().is_none_or(|&v| (vmax - v).abs() > weld_v) {
+                side.push(vmax);
+            }
+            side[0] = vmin;
+            let last = side.len() - 1;
+            side[last] = vmax;
+        }
+    }
 
     // numeric-const: refuse absurd grids rather than exhaust memory
     const MAX_GRID_POINTS: usize = 4_000_000;
@@ -1402,49 +1510,87 @@ fn partial_rectangle_grid(
     }
 
     // Dense outer boundary vertices, corners shared between their sides.
+    // A both-poles sphere rectangle instead has one vertex per pole
+    // (each meridian side's first/last entries), and no bottom/top
+    // chains: those rows are the collapsed pole points.
     let mut grid_points: Vec<Vec3> = Vec::new();
     let mut grid_uv: Vec<Vec2> = Vec::new();
-    let mut bottom_idx: Vec<u32> = Vec::with_capacity(bottom_boundary.len());
-    for &u in &bottom_boundary {
-        let uv = Vec2::new(u, vmin);
-        bottom_idx.push(grid_points.len() as u32);
-        grid_uv.push(uv);
-        grid_points.push(surface.eval(uv));
-    }
-    let mut top_idx: Vec<u32> = Vec::with_capacity(top_boundary.len());
-    for &u in &top_boundary {
-        let uv = Vec2::new(u, vmax);
-        top_idx.push(grid_points.len() as u32);
-        grid_uv.push(uv);
-        grid_points.push(surface.eval(uv));
-    }
+    let mut bottom_idx: Vec<u32> = Vec::new();
+    let mut top_idx: Vec<u32> = Vec::new();
     let mut left_idx: Vec<u32> = Vec::with_capacity(left_boundary.len());
-    left_idx.push(bottom_idx[0]);
-    for &v in &left_boundary[1..left_boundary.len() - 1] {
-        let uv = Vec2::new(umin, v);
-        left_idx.push(grid_points.len() as u32);
-        grid_uv.push(uv);
-        grid_points.push(surface.eval(uv));
-    }
-    left_idx.push(top_idx[0]);
     let mut right_idx: Vec<u32> = Vec::with_capacity(right_boundary.len());
-    right_idx.push(*bottom_idx.last().expect("non-empty bottom"));
-    for &v in &right_boundary[1..right_boundary.len() - 1] {
-        let uv = Vec2::new(umax, v);
-        right_idx.push(grid_points.len() as u32);
-        grid_uv.push(uv);
-        grid_points.push(surface.eval(uv));
+    let (mut south_idx, mut north_idx) = (0_u32, 0_u32);
+    if both_poles {
+        let south_uv = Vec2::new((umin + umax) * 0.5, vmin);
+        south_idx = grid_points.len() as u32;
+        grid_uv.push(south_uv);
+        grid_points.push(surface.eval(south_uv));
+        let north_uv = Vec2::new((umin + umax) * 0.5, vmax);
+        north_idx = grid_points.len() as u32;
+        grid_uv.push(north_uv);
+        grid_points.push(surface.eval(north_uv));
+        left_idx.push(south_idx);
+        for &v in &left_boundary[1..left_boundary.len() - 1] {
+            let uv = Vec2::new(umin, v);
+            left_idx.push(grid_points.len() as u32);
+            grid_uv.push(uv);
+            grid_points.push(surface.eval(uv));
+        }
+        left_idx.push(north_idx);
+        right_idx.push(south_idx);
+        for &v in &right_boundary[1..right_boundary.len() - 1] {
+            let uv = Vec2::new(umax, v);
+            right_idx.push(grid_points.len() as u32);
+            grid_uv.push(uv);
+            grid_points.push(surface.eval(uv));
+        }
+        right_idx.push(north_idx);
+    } else {
+        bottom_idx.reserve(bottom_boundary.len());
+        for &u in &bottom_boundary {
+            let uv = Vec2::new(u, vmin);
+            bottom_idx.push(grid_points.len() as u32);
+            grid_uv.push(uv);
+            grid_points.push(surface.eval(uv));
+        }
+        top_idx.reserve(top_boundary.len());
+        for &u in &top_boundary {
+            let uv = Vec2::new(u, vmax);
+            top_idx.push(grid_points.len() as u32);
+            grid_uv.push(uv);
+            grid_points.push(surface.eval(uv));
+        }
+        left_idx.push(bottom_idx[0]);
+        for &v in &left_boundary[1..left_boundary.len() - 1] {
+            let uv = Vec2::new(umin, v);
+            left_idx.push(grid_points.len() as u32);
+            grid_uv.push(uv);
+            grid_points.push(surface.eval(uv));
+        }
+        left_idx.push(top_idx[0]);
+        right_idx.push(*bottom_idx.last().expect("non-empty bottom"));
+        for &v in &right_boundary[1..right_boundary.len() - 1] {
+            let uv = Vec2::new(umax, v);
+            right_idx.push(grid_points.len() as u32);
+            grid_uv.push(uv);
+            grid_points.push(surface.eval(uv));
+        }
+        right_idx.push(*top_idx.last().expect("non-empty top"));
     }
-    right_idx.push(*top_idx.last().expect("non-empty top"));
 
     // Boundary vertices carry the neighbours' exact sample points.
+    // (For a both-poles rectangle the pole points reach their single
+    // vertices through the meridian sides below, whose first/last
+    // entries are the poles.)
     for (p, point) in polygon.iter().zip(points) {
-        if (p.y - vmin).abs() <= eps_v
+        if !both_poles
+            && (p.y - vmin).abs() <= eps_v
             && let Some(col) = nearest_line_index(&bottom_boundary, p.x, eps_u)
         {
             grid_points[bottom_idx[col] as usize] = *point;
         }
-        if (p.y - vmax).abs() <= eps_v
+        if !both_poles
+            && (p.y - vmax).abs() <= eps_v
             && let Some(col) = nearest_line_index(&top_boundary, p.x, eps_u)
         {
             grid_points[top_idx[col] as usize] = *point;
@@ -1479,21 +1625,40 @@ fn partial_rectangle_grid(
     // their bottom-left corners, tagged with a corner-normalised
     // perimeter parameter s in [0, 1): each side owns a quarter.
     let (mut outer_loop, mut outer_s) = (Vec::new(), Vec::new());
-    for (k, &u) in bottom_boundary.iter().enumerate() {
-        outer_loop.push(bottom_idx[k]);
-        outer_s.push(0.25 * (u - umin) / span_u);
-    }
-    for k in 1..right_boundary.len() {
-        outer_loop.push(right_idx[k]);
-        outer_s.push(0.25 + 0.25 * (right_boundary[k] - vmin) / span_v);
-    }
-    for k in (0..top_boundary.len() - 1).rev() {
-        outer_loop.push(top_idx[k]);
-        outer_s.push(0.5 + 0.25 * (umax - top_boundary[k]) / span_u);
-    }
-    for k in (1..left_boundary.len() - 1).rev() {
-        outer_loop.push(left_idx[k]);
-        outer_s.push(0.75 + 0.25 * (vmax - left_boundary[k]) / span_v);
+    if both_poles {
+        // The south pole stands for the whole bottom side (its
+        // quarter of `s` starts at the loop origin, matching the
+        // interior loop's bottom-left corner); the north pole sits
+        // at the top side's midpoint, as in `sphere_pole_grid`.
+        outer_loop.push(south_idx);
+        outer_s.push(0.0_f64);
+        for k in 1..right_boundary.len() - 1 {
+            outer_loop.push(right_idx[k]);
+            outer_s.push(0.25 + 0.25 * (right_boundary[k] - vmin) / span_v);
+        }
+        outer_loop.push(north_idx);
+        outer_s.push(0.625); // numeric-const: midpoint of the top side's quarter of the perimeter parameter
+        for k in (1..left_boundary.len() - 1).rev() {
+            outer_loop.push(left_idx[k]);
+            outer_s.push(0.75 + 0.25 * (vmax - left_boundary[k]) / span_v);
+        }
+    } else {
+        for (k, &u) in bottom_boundary.iter().enumerate() {
+            outer_loop.push(bottom_idx[k]);
+            outer_s.push(0.25 * (u - umin) / span_u);
+        }
+        for k in 1..right_boundary.len() {
+            outer_loop.push(right_idx[k]);
+            outer_s.push(0.25 + 0.25 * (right_boundary[k] - vmin) / span_v);
+        }
+        for k in (0..top_boundary.len() - 1).rev() {
+            outer_loop.push(top_idx[k]);
+            outer_s.push(0.5 + 0.25 * (umax - top_boundary[k]) / span_u);
+        }
+        for k in (1..left_boundary.len() - 1).rev() {
+            outer_loop.push(left_idx[k]);
+            outer_s.push(0.75 + 0.25 * (vmax - left_boundary[k]) / span_v);
+        }
     }
 
     let (inner_u0, inner_u1) = (inner_u[0], inner_u[inner_cols - 1]);
@@ -2249,11 +2414,13 @@ mod tests {
 
 /// Hand-built arrangement-shaped solids (boolean-result shapes built with
 /// the topo builder only, since topo cannot depend on ops): a trimmed
-/// sphere octant, a torus patch closed by planes, and a hollow tube.
-/// Each is validated (exact mass vs analytic) and tessellated at both
-/// audit tolerances, asserting watertightness, mesh validity and signed
-/// volume within 1% of the analytic volume. Case B's partial-period
-/// torus patches go through the structured frame grid (see that test).
+/// sphere octant, a torus patch closed by planes, a hollow tube, and
+/// the v-full wedges (a pole-to-pole sphere lune and a torus
+/// tube-angle wedge). Each is validated (exact mass vs analytic) and
+/// tessellated at both audit tolerances, asserting watertightness,
+/// mesh validity and signed volume within 1% of the analytic volume.
+/// Case B's partial-period torus patches go through the structured
+/// frame grid (see that test); cases D and E are its v-full analogues.
 #[cfg(test)]
 mod arrangement_shape_tests {
     use super::*;
@@ -2685,6 +2852,161 @@ mod arrangement_shape_tests {
         // and its exact mass matches the analytic slab volume.
         let (brep, analytic) = case_b_torus_wedge();
         validate_case("B-torus-wedge", &brep, analytic, 0);
+    }
+
+    /// Sphere pole-to-pole wedge: `u` in `[0, pi/2]`, `v` in
+    /// `[-pi/2, pi/2]` (both poles), closed by two half-disk planes.
+    fn sphere_vfull_wedge_solid(radius: f64) -> Brep {
+        let r = radius;
+        let origin = Vec3::ZERO;
+        let s_pt = Vec3::new(0.0, 0.0, -r);
+        let n_pt = Vec3::new(0.0, 0.0, r);
+        let mut b = BrepBuilder::new();
+        let vs = vtx(&mut b, s_pt);
+        let vn = vtx(&mut b, n_pt);
+        let m0 = circle_edge(
+            &mut b,
+            origin,
+            Vec3::X,
+            Vec3::Z,
+            r,
+            vs,
+            vn,
+            -FRAC_PI_2,
+            FRAC_PI_2,
+        );
+        let m1 = circle_edge(
+            &mut b,
+            origin,
+            Vec3::Y,
+            Vec3::Z,
+            r,
+            vs,
+            vn,
+            -FRAC_PI_2,
+            FRAC_PI_2,
+        );
+        // The two wedge planes meet along the single diameter edge.
+        let diam = line_edge(&mut b, s_pt, vs, vn);
+        let sphere_surface = b.add_surface(SurfaceGeom::Sphere(Sphere::new(origin, r).unwrap()));
+        let sphere_loop = b.add_loop(&[(m1, true), (m0, false)]);
+        let sphere_face = b.add_face(sphere_surface, true, &[sphere_loop], TOL_LEN);
+        let y_surf = plane_surface(&mut b, origin, -Vec3::Y);
+        let y_loop = b.add_loop(&[(m0, true), (diam, false)]);
+        let y_face = b.add_face(y_surf, true, &[y_loop], TOL_LEN);
+        let x_surf = plane_surface(&mut b, origin, -Vec3::X);
+        let x_loop = b.add_loop(&[(m1, false), (diam, true)]);
+        let x_face = b.add_face(x_surf, true, &[x_loop], TOL_LEN);
+        b.add_shell(&[sphere_face, y_face, x_face], true);
+        b.finish().unwrap()
+    }
+
+    /// Torus v-full wedge: `v` (tube angle) spans a full period,
+    /// `u` (azimuth) in `[0, pi/2]`, closed by two tube-disk planes.
+    fn torus_vfull_wedge_solid(major: f64, minor: f64) -> Brep {
+        let (maj, min) = (major, minor);
+        let rho = maj + min;
+        let mut b = BrepBuilder::new();
+        let v0 = vtx(&mut b, Vec3::new(rho, 0.0, 0.0));
+        let v90 = vtx(&mut b, Vec3::new(0.0, rho, 0.0));
+        let outer_arc = circle_edge(
+            &mut b,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            rho,
+            v0,
+            v90,
+            0.0,
+            FRAC_PI_2,
+        );
+        let tube0 = circle_edge(
+            &mut b,
+            Vec3::new(maj, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Z,
+            min,
+            v0,
+            v0,
+            0.0,
+            TAU,
+        );
+        let tube90 = circle_edge(
+            &mut b,
+            Vec3::new(0.0, maj, 0.0),
+            Vec3::Y,
+            Vec3::Z,
+            min,
+            v90,
+            v90,
+            0.0,
+            TAU,
+        );
+        let torus_surf = b.add_surface(SurfaceGeom::Torus(Torus {
+            center: Vec3::ZERO,
+            axis: Vec3::Z,
+            major: maj,
+            minor: min,
+            e1: Vec3::X,
+            e2: Vec3::Y,
+        }));
+        let torus_loop = b.add_loop(&[
+            (outer_arc, true),
+            (tube90, true),
+            (outer_arc, false),
+            (tube0, false),
+        ]);
+        let torus_face = b.add_face(torus_surf, true, &[torus_loop], TOL_LEN);
+        let w0_surf = plane_surface(&mut b, Vec3::new(maj, 0.0, 0.0), -Vec3::Y);
+        let w0_loop = b.add_loop(&[(tube0, true)]);
+        let w0_face = b.add_face(w0_surf, true, &[w0_loop], TOL_LEN);
+        let w90_surf = plane_surface(&mut b, Vec3::new(0.0, maj, 0.0), -Vec3::X);
+        let w90_loop = b.add_loop(&[(tube90, false)]);
+        let w90_face = b.add_face(w90_surf, true, &[w90_loop], TOL_LEN);
+        b.add_shell(&[torus_face, w0_face, w90_face], true);
+        b.finish().unwrap()
+    }
+
+    /// Case D: sphere pole-to-pole wedge (case A grown to a full
+    /// latitude span): the sphere face is a `u`-partial, pole-to-pole
+    /// rectangle whose two pole sides collapse to single vertices in
+    /// `partial_rectangle_grid`, closed by two half-disk planes.
+    #[test]
+    fn case_d_sphere_vfull_wedge() {
+        let r = 2.0_f64; // numeric-const: wedge radius
+        let brep = sphere_vfull_wedge_solid(r);
+        assert_eq!(brep.faces.len(), 3);
+        let analytic = PI * r * r * r / 3.0;
+        validate_case("D-sphere-vfull", &brep, analytic, 0);
+        let coarse = Tol::new(1e-3, TOL_ANG); // numeric-const: audit tolerance 1e-3 mm
+        let mesh = tessellate(&brep, coarse).expect("case D coarse tessellation");
+        assert!(
+            mesh.triangle_count() < 200_000, // numeric-const: triangle-count tripwire at 1e-3 for this wedge
+            "D-sphere-vfull tol=1e-3: {} triangles exceeds tripwire",
+            mesh.triangle_count()
+        );
+        tessellate_case("D-sphere-vfull", &brep, analytic);
+    }
+
+    /// Case E: torus tube-angle wedge: the torus face spans a full
+    /// period in `v` with partial `u`, closed by two tube-disk planes.
+    /// Its `v`-end sides are seam copies in `partial_rectangle_grid`.
+    #[test]
+    fn case_e_torus_vfull_wedge() {
+        let (major, minor) = (3.0_f64, 1.0_f64); // numeric-const: torus radii
+        let brep = torus_vfull_wedge_solid(major, minor);
+        assert_eq!(brep.faces.len(), 3);
+        // Quarter of the full torus volume 2*pi*pi*R*r^2.
+        let analytic = PI * PI * major * minor * minor / 2.0;
+        validate_case("E-torus-vfull", &brep, analytic, 0);
+        let coarse = Tol::new(1e-3, TOL_ANG); // numeric-const: audit tolerance 1e-3 mm
+        let mesh = tessellate(&brep, coarse).expect("case E coarse tessellation");
+        assert!(
+            mesh.triangle_count() < 200_000, // numeric-const: triangle-count tripwire at 1e-3 for this wedge
+            "E-torus-vfull tol=1e-3: {} triangles exceeds tripwire",
+            mesh.triangle_count()
+        );
+        tessellate_case("E-torus-vfull", &brep, analytic);
     }
 
     #[test]

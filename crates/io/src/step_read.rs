@@ -28,11 +28,20 @@
 //! between consecutive grid-line parameters *before* any face loop is
 //! built (see `Reader::prepare_bspline_face`), so neighbouring faces
 //! expand the same refined chain and the shell stays watertight. A
-//! B-spline face that is not parameter-rectangle-aligned, has holes, or
-//! whose boundary edge cannot be re-chained (a conflicting chain was
-//! already consumed by an earlier loop, or the edge is not a line /
-//! B-spline master curve lying on the surface iso-curve) is
-//! `Unsupported` with the surface entity named. A `VERTEX_LOOP` bound is
+//! single outer loop that is not parameter-rectangle-aligned is also
+//! supported when its parameter-space polygon (every boundary edge
+//! sampled and inverted onto the surface) is convex, every edge is a
+//! line or B-spline master curve monotone in `u` or `v`, and every
+//! clipped boundary point lies on its master curve: grid cells are
+//! clipped by the loop polygon (Sutherland–Hodgman in parameter
+//! space), boundary sub-segments are re-chained at grid-line crossings
+//! exactly as for rectangles, and interior sub-segments are shared
+//! through a per-face edge cache, so the shell stays watertight. A
+//! B-spline face with holes, a non-convex or otherwise
+//! unrechainable boundary (a conflicting chain was already consumed
+//! by an earlier loop, or the edge is not a line / B-spline master
+//! curve lying on the surface) is `Unsupported` with the surface
+//! entity named. A `VERTEX_LOOP` bound is
 //! handled two ways, determined by inspecting real OCCT output: beside
 //! an `EDGE_LOOP` bound it is dropped (a single-vertex loop bounds no
 //! area), and as the *sole* bound of a spherical face — OCCT's whole
@@ -1186,6 +1195,92 @@ fn bspline_grid_lines(
     (u_lines, v_lines)
 }
 
+/// Sample a straight (LINE) master edge into parameter-space points:
+/// `out` already holds `uv_a`; appends `uv_b`. The midpoint is inverted
+/// onto the surface and the segment subdivides while the surface point
+/// over the parameter chord deviates from the 3D midpoint by more than
+/// `tol_len / 4`, so the polyline in `(u, v)` tracks the true edge.
+#[allow(clippy::too_many_arguments)]
+fn sample_straight_edge_uv(
+    surface: &BSplineSurface,
+    pa: Vec3,
+    pb: Vec3,
+    uv_a: (f64, f64),
+    uv_b: (f64, f64),
+    tol_len: f64,
+    depth: usize,
+    out: &mut Vec<(f64, f64)>,
+) {
+    let pm = (pa + pb) * 0.5;
+    let (mu, mv, dist) = surface.invert(pm);
+    let depth_cap = 12_usize; // numeric-const: recursion depth cap for straight-edge uv sampling
+    if depth >= depth_cap || !dist.is_finite() {
+        out.push(uv_b);
+        return;
+    }
+    let du = uv_b.0 - uv_a.0;
+    let dv = uv_b.1 - uv_a.1;
+    let len2 = du * du + dv * dv;
+    let frac = if len2 > 0.0 {
+        (((mu - uv_a.0) * du + (mv - uv_a.1) * dv) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0 // numeric-const: degenerate parameter chord projects to its start
+    };
+    let chord = (uv_a.0 + frac * du, uv_a.1 + frac * dv);
+    let on_surface = surface.eval(chord.0, chord.1);
+    if on_surface.distance(pm) <= tol_len / 4.0 {
+        out.push(uv_b);
+        return;
+    }
+    sample_straight_edge_uv(surface, pa, pm, uv_a, (mu, mv), tol_len, depth + 1, out);
+    sample_straight_edge_uv(surface, pm, pb, (mu, mv), uv_b, tol_len, depth + 1, out);
+}
+
+/// Signed double area of a parameter-space polygon.
+fn uv_polygon_area2(polygon: &[(f64, f64)]) -> f64 {
+    let mut area2 = 0.0_f64;
+    for index in 0..polygon.len() {
+        let (ua, va) = polygon[index];
+        let (ub, vb) = polygon[(index + 1) % polygon.len()];
+        area2 += ua * vb - ub * va;
+    }
+    area2
+}
+
+/// Clip a parameter-space polygon by the half-plane left of the directed
+/// edge `a -> b` (Sutherland–Hodgman for one convex clip edge). Points
+/// with cross product at least `-eps` count as inside.
+fn clip_uv_half_plane(
+    polygon: &[(f64, f64)],
+    a: (f64, f64),
+    b: (f64, f64),
+    eps: f64,
+) -> Vec<(f64, f64)> {
+    if polygon.is_empty() {
+        return Vec::new();
+    }
+    let edge = (b.0 - a.0, b.1 - a.1);
+    let cross = |p: (f64, f64)| edge.0 * (p.1 - a.1) - edge.1 * (p.0 - a.0);
+    let mut out = Vec::with_capacity(polygon.len() + 1);
+    for index in 0..polygon.len() {
+        let current = polygon[index];
+        let previous = polygon[(index + polygon.len() - 1) % polygon.len()];
+        let (cur_in, prev_in) = (cross(current) >= -eps, cross(previous) >= -eps);
+        if cur_in != prev_in {
+            let (cp, cc) = (cross(previous), cross(current));
+            let frac = if cc != cp { cp / (cp - cc) } else { 0.0 }; // numeric-const: fallback crossing fraction
+            out.push((
+                previous.0 + frac * (current.0 - previous.0),
+                previous.1 + frac * (current.1 - previous.1),
+            ));
+        }
+        if cur_in {
+            out.push(current);
+        }
+    }
+    out
+}
+
 /// Which side of a parameter rectangle a boundary segment lies on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RectSide {
@@ -1205,6 +1300,19 @@ struct BoundarySegmentInfo {
     ascending: bool,
 }
 
+/// Trimmed-boundary data for a prepared B-spline surface face whose
+/// single loop is not a parameter rectangle: the convex loop polygon
+/// in parameter space (counter-clockwise), the re-chained boundary
+/// segment edges keyed by sorted endpoint vertex indices, and every
+/// boundary chain point with its vertex (for snapping clipped facet
+/// corners onto the shared chain vertices).
+#[derive(Clone, Debug)]
+struct TrimmedBsplinePrep {
+    polygon_uv: Vec<(f64, f64)>,
+    boundary_edges: HashMap<(u32, u32), EdgeId>,
+    boundary_points: Vec<((f64, f64), VertexId)>,
+}
+
 /// A prepared B-spline surface face: parsed surface, structured grid
 /// lines, and the refined boundary segment edges (already inserted in
 /// the reader's edge cache, before any loop was built).
@@ -1216,6 +1324,9 @@ struct BsplineFacePrep {
     u_lines: Vec<f64>,
     v_lines: Vec<f64>,
     segments: HashMap<EdgeId, BoundarySegmentInfo>,
+    /// `Some` for a trimmed (non-rectangular convex loop) face; the
+    /// rectangle `segments` are then unused.
+    trimmed: Option<TrimmedBsplinePrep>,
 }
 
 /// A master curve with no kernel `CurveGeom` counterpart, imported by
@@ -2666,26 +2777,40 @@ impl Reader {
             return Err(unsupported(label));
         }
         let mut descs: Vec<Desc> = Vec::new();
+        // Listed loop traversal: `(desc index, EDGE_CURVE direction)` per
+        // oriented edge, in listed order (the trimmed path needs the
+        // loop order; the rectangle path does not).
+        let mut loop_order: Vec<(usize, bool)> = Vec::new();
+        let mut loop_repeat = false;
         for oriented_ref in oriented_refs {
-            let (edge_curve_id, _orientation) = self.oriented_edge_ref(oriented_ref)?;
-            if descs.iter().any(|desc| desc.edge_curve_id == edge_curve_id) {
-                continue;
+            let (edge_curve_id, orientation) = self.oriented_edge_ref(oriented_ref)?;
+            let desc_index = if let Some(existing) = descs
+                .iter()
+                .position(|desc| desc.edge_curve_id == edge_curve_id)
+            {
+                existing
+            } else {
+                let (_, edge_args) = self.args_for(edge_curve_id, &["EDGE_CURVE"])?;
+                let edge_what = format!("EDGE_CURVE #{edge_curve_id}");
+                let start_ref = ref_arg(&edge_args, 1, &edge_what)?;
+                let end_ref = ref_arg(&edge_args, 2, &edge_what)?;
+                let curve_ref = ref_arg(&edge_args, 3, &edge_what)?;
+                let v0 = self.vertex(start_ref)?;
+                let v1 = self.vertex(end_ref)?;
+                descs.push(Desc {
+                    edge_curve_id,
+                    v0,
+                    v1,
+                    p0: self.welded[v0.index()],
+                    p1: self.welded[v1.index()],
+                    curve_ref,
+                });
+                descs.len() - 1
+            };
+            if loop_order.iter().any(|(index, _)| *index == desc_index) {
+                loop_repeat = true;
             }
-            let (_, edge_args) = self.args_for(edge_curve_id, &["EDGE_CURVE"])?;
-            let edge_what = format!("EDGE_CURVE #{edge_curve_id}");
-            let start_ref = ref_arg(&edge_args, 1, &edge_what)?;
-            let end_ref = ref_arg(&edge_args, 2, &edge_what)?;
-            let curve_ref = ref_arg(&edge_args, 3, &edge_what)?;
-            let v0 = self.vertex(start_ref)?;
-            let v1 = self.vertex(end_ref)?;
-            descs.push(Desc {
-                edge_curve_id,
-                v0,
-                v1,
-                p0: self.welded[v0.index()],
-                p1: self.welded[v1.index()],
-                curve_ref,
-            });
+            loop_order.push((desc_index, orientation));
         }
         if descs.is_empty() {
             return Err(unsupported(label));
@@ -2771,61 +2896,470 @@ impl Reader {
         };
         let eps_u = param_eps(true);
         let eps_v = param_eps(false);
-        // All four corners present, and every endpoint on the rectangle.
-        for (cu, cv) in [(u0, v0), (u0, v1), (u1, v0), (u1, v1)] {
-            let present = endpoints
-                .iter()
-                .any(|(_, u, v)| (u - cu).abs() <= eps_u && (v - cv).abs() <= eps_v);
-            if !present {
-                return Err(unsupported(label));
-            }
-        }
-        for (_, u, v) in &endpoints {
-            let on_side = (u - u0).abs() <= eps_u
+        // Rectangle test: all four corners present, every endpoint on
+        // the rectangle, and every boundary edge along one side. A
+        // failed test falls through to the trimmed-convex path below
+        // (and finally to `Unsupported` there).
+        let corners_present = [(u0, v0), (u0, v1), (u1, v0), (u1, v1)]
+            .iter()
+            .all(|(cu, cv)| {
+                endpoints
+                    .iter()
+                    .any(|(_, u, v)| (u - cu).abs() <= eps_u && (v - cv).abs() <= eps_v)
+            });
+        let endpoints_on_rect = endpoints.iter().all(|(_, u, v)| {
+            (u - u0).abs() <= eps_u
                 || (u - u1).abs() <= eps_u
                 || (v - v0).abs() <= eps_v
-                || (v - v1).abs() <= eps_v;
-            if !on_side {
-                return Err(unsupported(label));
-            }
-        }
-        // Every boundary edge must run along one rectangle side.
-        let mut plans: Vec<Plan> = Vec::with_capacity(descs.len());
-        for (desc_index, desc) in descs.iter().enumerate() {
-            let Some((ua, va)) = uv_of(desc.v0) else {
-                return Err(unsupported(label));
-            };
-            let Some((ub, vb)) = uv_of(desc.v1) else {
-                return Err(unsupported(label));
-            };
-            let (side, start_param, end_param) =
-                if (va - v0).abs() <= eps_v && (vb - v0).abs() <= eps_v {
-                    (RectSide::Bottom, ua, ub)
-                } else if (va - v1).abs() <= eps_v && (vb - v1).abs() <= eps_v {
-                    (RectSide::Top, ua, ub)
-                } else if (ua - u0).abs() <= eps_u && (ub - u0).abs() <= eps_u {
-                    (RectSide::Left, va, vb)
-                } else if (ua - u1).abs() <= eps_u && (ub - u1).abs() <= eps_u {
-                    (RectSide::Right, va, vb)
-                } else {
-                    return Err(unsupported(label));
+                || (v - v1).abs() <= eps_v
+        });
+        let mut rect_plans: Option<Vec<Plan>> = if corners_present && endpoints_on_rect {
+            Some(Vec::with_capacity(descs.len()))
+        } else {
+            None
+        };
+        if rect_plans.is_some() {
+            for (desc_index, desc) in descs.iter().enumerate() {
+                let Some((ua, va)) = uv_of(desc.v0) else {
+                    rect_plans = None;
+                    break;
                 };
-            let eps_axis = if matches!(side, RectSide::Bottom | RectSide::Top) {
-                eps_u
-            } else {
-                eps_v
-            };
-            if (end_param - start_param).abs() <= eps_axis {
+                let Some((ub, vb)) = uv_of(desc.v1) else {
+                    rect_plans = None;
+                    break;
+                };
+                let side_params = if (va - v0).abs() <= eps_v && (vb - v0).abs() <= eps_v {
+                    Some((RectSide::Bottom, ua, ub))
+                } else if (va - v1).abs() <= eps_v && (vb - v1).abs() <= eps_v {
+                    Some((RectSide::Top, ua, ub))
+                } else if (ua - u0).abs() <= eps_u && (ub - u0).abs() <= eps_u {
+                    Some((RectSide::Left, va, vb))
+                } else if (ua - u1).abs() <= eps_u && (ub - u1).abs() <= eps_u {
+                    Some((RectSide::Right, va, vb))
+                } else {
+                    None
+                };
+                let Some((side, start_param, end_param)) = side_params else {
+                    rect_plans = None;
+                    break;
+                };
+                let eps_axis = if matches!(side, RectSide::Bottom | RectSide::Top) {
+                    eps_u
+                } else {
+                    eps_v
+                };
+                if (end_param - start_param).abs() <= eps_axis {
+                    rect_plans = None;
+                    break;
+                }
+                if let Some(plans) = rect_plans.as_mut() {
+                    plans.push(Plan {
+                        desc_index,
+                        side,
+                        ascending: end_param > start_param,
+                        start_param,
+                        end_param,
+                    });
+                }
+            }
+        }
+        if rect_plans.is_none() {
+            // Trimmed path: a single convex loop (in parameter space)
+            // whose edges are line / B-spline master curves, each
+            // monotone in `u` or `v`. Anything else is `Unsupported`.
+            if loop_repeat || loop_order.len() < 3 || descs.iter().any(|desc| desc.v0 == desc.v1) {
                 return Err(unsupported(label));
             }
-            plans.push(Plan {
-                desc_index,
-                side,
-                ascending: end_param > start_param,
-                start_param,
-                end_param,
-            });
+            let traversal: Vec<(VertexId, VertexId)> = loop_order
+                .iter()
+                .map(|&(desc_index, orientation)| {
+                    let desc = &descs[desc_index];
+                    if orientation {
+                        (desc.v0, desc.v1)
+                    } else {
+                        (desc.v1, desc.v0)
+                    }
+                })
+                .collect();
+            let chained = traversal.windows(2).all(|w| w[0].1 == w[1].0)
+                && traversal
+                    .last()
+                    .is_some_and(|last| last.1 == traversal[0].0);
+            if !chained {
+                return Err(unsupported(label));
+            }
+            #[derive(Clone)]
+            enum TrimKind {
+                Line,
+                BSpline(BSplineCurve),
+            }
+            // Parameter-space samples of every boundary edge, in
+            // EDGE_CURVE direction (`v0 -> v1`).
+            let mut edge_uv: Vec<Vec<(f64, f64)>> = Vec::with_capacity(descs.len());
+            let mut edge_kind: Vec<TrimKind> = Vec::with_capacity(descs.len());
+            for desc in &descs {
+                let Some(uv_a) = uv_of(desc.v0) else {
+                    return Err(unsupported(label.clone()));
+                };
+                let Some(uv_b) = uv_of(desc.v1) else {
+                    return Err(unsupported(label.clone()));
+                };
+                let master_ref = self.master_curve_ref(desc.curve_ref, 0)?;
+                let master_name = self.type_name(master_ref)?;
+                let mut uv_samples: Vec<(f64, f64)>;
+                let kind = match master_name.as_str() {
+                    "LINE" => {
+                        uv_samples = vec![uv_a];
+                        sample_straight_edge_uv(
+                            &surface,
+                            desc.p0,
+                            desc.p1,
+                            uv_a,
+                            uv_b,
+                            self.tol.len,
+                            0,
+                            &mut uv_samples,
+                        );
+                        TrimKind::Line
+                    }
+                    "B_SPLINE_CURVE"
+                    | "B_SPLINE_CURVE_WITH_KNOTS"
+                    | "RATIONAL_B_SPLINE_CURVE"
+                    | "RATIONAL_B_SPLINE_CURVE_WITH_KNOTS" => {
+                        let Some(SampledCurve::BSpline(curve)) = self.sampled_curve(master_ref)?
+                        else {
+                            return Err(unsupported(label.clone()));
+                        };
+                        let curve = (*curve).clone();
+                        let prepared = PreparedCurve::BSpline(Box::new(curve.clone()));
+                        let ta = curve.param_of(desc.p0);
+                        let tb = curve.param_of(desc.p1);
+                        if !ta.is_finite() || !tb.is_finite() || ta == tb {
+                            return Err(unsupported(label.clone()));
+                        }
+                        let descending = tb < ta;
+                        let (lo, hi) = if descending { (tb, ta) } else { (ta, tb) };
+                        let start_point = prepared.eval(lo);
+                        let mut points = vec![start_point];
+                        subdivide_sampled(
+                            &prepared,
+                            lo,
+                            start_point,
+                            hi,
+                            prepared.eval(hi),
+                            self.tol.len / 4.0,
+                            MAX_SEGMENTS_PER_EDGE / 4,
+                            0,
+                            &mut points,
+                        );
+                        if descending {
+                            points.reverse();
+                        }
+                        if points.len() < 2 {
+                            return Err(unsupported(label.clone()));
+                        }
+                        points[0] = desc.p0;
+                        if let Some(last) = points.last_mut() {
+                            *last = desc.p1;
+                        }
+                        uv_samples = Vec::with_capacity(points.len());
+                        for (index, point) in points.iter().enumerate() {
+                            if index == 0 {
+                                uv_samples.push(uv_a);
+                            } else if index + 1 == points.len() {
+                                uv_samples.push(uv_b);
+                            } else {
+                                let (u, v, dist) = surface.invert(*point);
+                                if !dist.is_finite() || dist > self.tol.len {
+                                    return Err(unsupported(label.clone()));
+                                }
+                                uv_samples.push((u, v));
+                            }
+                        }
+                        TrimKind::BSpline(curve)
+                    }
+                    _ => return Err(unsupported(label.clone())),
+                };
+                let u_inc = uv_samples.windows(2).all(|w| w[1].0 >= w[0].0 - eps_u);
+                let u_dec = uv_samples.windows(2).all(|w| w[1].0 <= w[0].0 + eps_u);
+                let v_inc = uv_samples.windows(2).all(|w| w[1].1 >= w[0].1 - eps_v);
+                let v_dec = uv_samples.windows(2).all(|w| w[1].1 <= w[0].1 + eps_v);
+                if !(u_inc || u_dec || v_inc || v_dec) {
+                    return Err(unsupported(label.clone()));
+                }
+                // The parameter chords between samples must track the
+                // master curve on the surface, or the clipped facets
+                // would not lie on the true boundary.
+                for window in uv_samples.windows(2) {
+                    // numeric-const: chord probe fractions between samples
+                    for &frac in &[0.25_f64, 0.5, 0.75] {
+                        let point = surface.eval(
+                            window[0].0 + frac * (window[1].0 - window[0].0),
+                            window[0].1 + frac * (window[1].1 - window[0].1),
+                        );
+                        let on_master = match &kind {
+                            TrimKind::Line => {
+                                point_segment_distance(point, desc.p0, desc.p1) <= self.tol.len
+                            }
+                            TrimKind::BSpline(curve) => {
+                                curve.eval(curve.param_of(point)).distance(point) <= self.tol.len
+                            }
+                        };
+                        if !on_master {
+                            return Err(unsupported(label.clone()));
+                        }
+                    }
+                }
+                edge_uv.push(uv_samples);
+                edge_kind.push(kind);
+            }
+            // Loop polygon in listed traversal order, normalised to
+            // counter-clockwise in parameter space.
+            let mut polygon_uv: Vec<(f64, f64)> = Vec::new();
+            for &(desc_index, orientation) in &loop_order {
+                let samples = &edge_uv[desc_index];
+                if orientation {
+                    polygon_uv.extend_from_slice(&samples[..samples.len() - 1]);
+                } else {
+                    let mut reversed: Vec<(f64, f64)> = samples.iter().rev().copied().collect();
+                    reversed.pop();
+                    polygon_uv.extend(reversed);
+                }
+            }
+            let mut deduped: Vec<(f64, f64)> = Vec::with_capacity(polygon_uv.len());
+            for point in polygon_uv {
+                let duplicate = deduped.last().is_some_and(|last: &(f64, f64)| {
+                    (last.0 - point.0).abs() <= eps_u && (last.1 - point.1).abs() <= eps_v
+                });
+                if !duplicate {
+                    deduped.push(point);
+                }
+            }
+            if deduped.len() > 1
+                && (deduped[0].0 - deduped.last().map_or(0.0, |p| p.0)).abs() <= eps_u
+                && (deduped[0].1 - deduped.last().map_or(0.0, |p| p.1)).abs() <= eps_v
+            {
+                deduped.pop();
+            }
+            let mut polygon_uv = deduped;
+            if polygon_uv.len() < 3 {
+                return Err(unsupported(label));
+            }
+            let area2 = uv_polygon_area2(&polygon_uv);
+            if !area2.is_finite() || area2 == 0.0 {
+                return Err(unsupported(label));
+            }
+            if area2 < 0.0 {
+                polygon_uv.reverse();
+            }
+            let pu0 = polygon_uv.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+            let pu1 = polygon_uv
+                .iter()
+                .map(|p| p.0)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let pv0 = polygon_uv.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+            let pv1 = polygon_uv
+                .iter()
+                .map(|p| p.1)
+                .fold(f64::NEG_INFINITY, f64::max);
+            if !(pu1 > pu0 && pv1 > pv0) {
+                return Err(unsupported(label));
+            }
+            // Convexity (counter-clockwise turns only, collinearity
+            // allowed): Sutherland–Hodgman cell clipping by half-planes
+            // is only valid for a convex clip polygon.
+            let cross_eps = 1e-9_f64 * (pu1 - pu0) * (pv1 - pv0); // numeric-const: convexity tolerance, fraction of bbox area
+            let n_poly = polygon_uv.len();
+            for index in 0..n_poly {
+                let a = polygon_uv[(index + n_poly - 1) % n_poly];
+                let b = polygon_uv[index];
+                let c = polygon_uv[(index + 1) % n_poly];
+                let cross = (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0);
+                if !cross.is_finite() || cross < -cross_eps {
+                    return Err(unsupported(label));
+                }
+            }
+            // Mandatory grid lines: loop bbox plus every boundary
+            // vertex parameter, then deviation subdivision as usual.
+            let mut u_lines_trim: Vec<f64> = vec![pu0, pu1];
+            let mut v_lines_trim: Vec<f64> = vec![pv0, pv1];
+            for (_, u, v) in &endpoints {
+                u_lines_trim.push(*u);
+                v_lines_trim.push(*v);
+            }
+            let (u_lines_trim, v_lines_trim) =
+                bspline_grid_lines(&surface, &u_lines_trim, &v_lines_trim, self.tol.len / 4.0);
+            // Re-chain every boundary edge at sample points and at
+            // crossings with grid lines, so each clipped facet boundary
+            // sub-segment is exactly one chain segment.
+            let mut boundary_edges: HashMap<(u32, u32), EdgeId> = HashMap::new();
+            let mut boundary_points: Vec<((f64, f64), VertexId)> = Vec::new();
+            for (desc_index, desc) in descs.iter().enumerate() {
+                let samples = &edge_uv[desc_index];
+                let mut keyed: Vec<(usize, f64, (f64, f64))> = Vec::new();
+                for (seg, sample) in samples.iter().enumerate() {
+                    keyed.push((seg, 0.0, *sample)); // numeric-const: segment start fraction
+                }
+                for seg in 0..samples.len() - 1 {
+                    let (a, b) = (samples[seg], samples[seg + 1]);
+                    if a.0 != b.0 {
+                        let (lo, hi) = if a.0 < b.0 { (a.0, b.0) } else { (b.0, a.0) };
+                        for &line in &u_lines_trim {
+                            if line > lo && line < hi {
+                                let frac = (line - a.0) / (b.0 - a.0);
+                                keyed.push((seg, frac, (line, a.1 + frac * (b.1 - a.1))));
+                            }
+                        }
+                    }
+                    if a.1 != b.1 {
+                        let (lo, hi) = if a.1 < b.1 { (a.1, b.1) } else { (b.1, a.1) };
+                        for &line in &v_lines_trim {
+                            if line > lo && line < hi {
+                                let frac = (line - a.1) / (b.1 - a.1);
+                                keyed.push((seg, frac, (a.0 + frac * (b.0 - a.0), line)));
+                            }
+                        }
+                    }
+                }
+                if let Some(last) = samples.last() {
+                    keyed.push((samples.len() - 1, 1.0, *last)); // numeric-const: segment end fraction
+                }
+                keyed.sort_by(|x, y| {
+                    x.0.cmp(&y.0)
+                        .then_with(|| x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal))
+                });
+                let mut chain_uv: Vec<(f64, f64)> = Vec::new();
+                for (_, _, uv) in keyed {
+                    let duplicate = chain_uv.last().is_some_and(|last: &(f64, f64)| {
+                        (last.0 - uv.0).abs() <= eps_u && (last.1 - uv.1).abs() <= eps_v
+                    });
+                    if !duplicate {
+                        chain_uv.push(uv);
+                    }
+                }
+                if let (Some(first), Some(sample_first)) = (chain_uv.first_mut(), samples.first()) {
+                    *first = *sample_first;
+                }
+                if let (Some(last), Some(sample_last)) = (chain_uv.last_mut(), samples.last()) {
+                    *last = *sample_last;
+                }
+                if chain_uv.len() < 2 {
+                    return Err(unsupported(label.clone()));
+                }
+                let count = chain_uv.len();
+                let mut chain_points: Vec<Vec3> = Vec::with_capacity(count);
+                for (position, uv) in chain_uv.iter().enumerate() {
+                    let point = if position == 0 {
+                        desc.p0
+                    } else if position + 1 == count {
+                        desc.p1
+                    } else {
+                        surface.eval(uv.0, uv.1)
+                    };
+                    chain_points.push(point);
+                }
+                for point in &chain_points[1..count - 1] {
+                    let on_master = match &edge_kind[desc_index] {
+                        TrimKind::Line => {
+                            point_segment_distance(*point, desc.p0, desc.p1) <= self.tol.len
+                        }
+                        TrimKind::BSpline(curve) => {
+                            curve.eval(curve.param_of(*point)).distance(*point) <= self.tol.len
+                        }
+                    };
+                    if !on_master {
+                        return Err(unsupported(label.clone()));
+                    }
+                }
+                let mut vertices: Vec<VertexId> = Vec::with_capacity(count);
+                for (position, point) in chain_points.iter().enumerate() {
+                    let vertex = if position == 0 {
+                        desc.v0
+                    } else if position + 1 == count {
+                        desc.v1
+                    } else {
+                        self.vertex_at(*point)
+                    };
+                    vertices.push(vertex);
+                }
+                for (uv, vertex) in chain_uv.iter().zip(vertices.iter()) {
+                    boundary_points.push((*uv, *vertex));
+                }
+                let chain_edges: Vec<EdgeId> = if let Some(existing) =
+                    self.edges.get(&desc.edge_curve_id).cloned()
+                {
+                    let used_by_loop = existing
+                        .chain
+                        .iter()
+                        .any(|edge| self.builder.brep().coedges.iter().any(|c| c.edge == *edge));
+                    if used_by_loop || existing.points != chain_points {
+                        return Err(unsupported(label.clone()));
+                    }
+                    existing.chain
+                } else {
+                    let mut fresh = Vec::with_capacity(count - 1);
+                    let mut fresh_points = vec![chain_points[0]];
+                    for position in 0..count - 1 {
+                        let (va, vb) = (vertices[position], vertices[position + 1]);
+                        let (pa, pb) = (chain_points[position], chain_points[position + 1]);
+                        let delta = pb - pa;
+                        let len = delta.length();
+                        if va == vb || len == 0.0 {
+                            return Err(unsupported(label.clone()));
+                        }
+                        let curve_id = self.builder.add_curve(CurveGeom::Line(Line {
+                            origin: pa,
+                            direction: delta / len,
+                        }));
+                        fresh.push(
+                            self.builder
+                                .add_edge(curve_id, va, vb, 0.0, len, self.tol.len),
+                        );
+                        fresh_points.push(pb);
+                    }
+                    self.edges.insert(
+                        desc.edge_curve_id,
+                        EdgeInfo {
+                            chain: fresh.clone(),
+                            points: fresh_points,
+                        },
+                    );
+                    fresh
+                };
+                if chain_edges.len() + 1 != vertices.len() {
+                    return Err(unsupported(label.clone()));
+                }
+                for (position, seg_edge) in chain_edges.iter().enumerate() {
+                    let (va, vb) = (vertices[position], vertices[position + 1]);
+                    let key = (
+                        va.index().min(vb.index()) as u32,
+                        va.index().max(vb.index()) as u32,
+                    );
+                    boundary_edges.insert(key, *seg_edge);
+                }
+            }
+            self.bspline_preps.insert(
+                face_id,
+                BsplineFacePrep {
+                    surface,
+                    surface_label: label,
+                    u_lines: u_lines_trim,
+                    v_lines: v_lines_trim,
+                    segments: HashMap::new(),
+                    trimmed: Some(TrimmedBsplinePrep {
+                        polygon_uv,
+                        boundary_edges,
+                        boundary_points,
+                    }),
+                },
+            );
+            return Ok(true);
         }
+        let plans = rect_plans.ok_or_else(|| {
+            invalid(format!(
+                "ADVANCED_FACE #{face_id}: B-spline boundary was neither rectangular nor trimmed"
+            ))
+        })?;
         // Mandatory grid lines: rectangle bounds plus every boundary
         // endpoint parameter along its side.
         let mut u_lines: Vec<f64> = vec![u0, u1];
@@ -3056,6 +3590,7 @@ impl Reader {
                 u_lines,
                 v_lines,
                 segments,
+                trimmed: None,
             },
         );
         Ok(true)
@@ -3110,6 +3645,9 @@ impl Reader {
             return Err(invalid(format!(
                 "{what}: B-spline bound orientation is inconsistent with the face same_sense"
             )));
+        }
+        if prep.trimmed.is_some() {
+            return self.bspline_trimmed_faces(face_id, prep, same_sense);
         }
 
         let nu = prep.u_lines.len().saturating_sub(1);
@@ -3236,6 +3774,188 @@ impl Reader {
                         .add_face(surface_id, true, &[loop_id], self.tol.len),
                 );
             }
+        }
+        Ok(faces)
+    }
+
+    /// Build the planar facet faces for a prepared trimmed B-spline
+    /// surface face: clip every grid cell (counter-clockwise in
+    /// parameter space) by the convex loop polygon, evaluate the
+    /// clipped corners on the surface, and emit one planar facet per
+    /// surviving clipped polygon. Boundary sub-segments reuse the
+    /// re-chained segment edges from the prep; interior sub-segments
+    /// along grid lines are shared between neighbouring cells through
+    /// a vertex-pair edge cache, so the shell stays watertight. Loop
+    /// order is counter-clockwise in parameter space when
+    /// `same_sense`, reversed otherwise (mirroring the rectangle grid).
+    fn bspline_trimmed_faces(
+        &mut self,
+        face_id: u32,
+        prep: &BsplineFacePrep,
+        same_sense: bool,
+    ) -> Result<Vec<FaceId>, StepReadError> {
+        let what = format!("ADVANCED_FACE #{face_id}");
+        let trimmed = prep
+            .trimmed
+            .clone()
+            .ok_or_else(|| invalid(format!("{what}: B-spline face has no trimmed prep")))?;
+        let polygon = trimmed.polygon_uv.clone();
+        let pu0 = polygon.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let pu1 = polygon
+            .iter()
+            .map(|p| p.0)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let pv0 = polygon.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let pv1 = polygon
+            .iter()
+            .map(|p| p.1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let span_u = pu1 - pu0;
+        let span_v = pv1 - pv0;
+        let cross_eps = 1e-9_f64 * span_u * span_v; // numeric-const: clip tolerance, fraction of bbox area
+        let snap_u = span_u * 1e-7; // numeric-const: snapped boundary-point tolerance, fraction of span
+        let snap_v = span_v * 1e-7; // numeric-const: snapped boundary-point tolerance, fraction of span
+        let nu = prep.u_lines.len().saturating_sub(1);
+        let nv = prep.v_lines.len().saturating_sub(1);
+        if nu == 0 || nv == 0 {
+            return Err(invalid(format!("{what}: empty B-spline grid")));
+        }
+        let mut shared_edges: HashMap<(u32, u32), EdgeId> = HashMap::new();
+        let mut faces: Vec<FaceId> = Vec::new();
+        for j in 0..nv {
+            for i in 0..nu {
+                let (cu0, cu1) = (prep.u_lines[i], prep.u_lines[i + 1]);
+                let (cv0, cv1) = (prep.v_lines[j], prep.v_lines[j + 1]);
+                let mut clipped = vec![(cu0, cv0), (cu1, cv0), (cu1, cv1), (cu0, cv1)];
+                for index in 0..polygon.len() {
+                    let a = polygon[index];
+                    let b = polygon[(index + 1) % polygon.len()];
+                    clipped = clip_uv_half_plane(&clipped, a, b, cross_eps);
+                    if clipped.is_empty() {
+                        break;
+                    }
+                }
+                if clipped.len() < 3 {
+                    continue;
+                }
+                let mut deduped: Vec<(f64, f64)> = Vec::with_capacity(clipped.len());
+                for point in clipped {
+                    let duplicate = deduped.last().is_some_and(|last: &(f64, f64)| {
+                        (last.0 - point.0).abs() <= snap_u && (last.1 - point.1).abs() <= snap_v
+                    });
+                    if !duplicate {
+                        deduped.push(point);
+                    }
+                }
+                if deduped.len() > 1
+                    && (deduped[0].0 - deduped.last().map_or(0.0, |p| p.0)).abs() <= snap_u
+                    && (deduped[0].1 - deduped.last().map_or(0.0, |p| p.1)).abs() <= snap_v
+                {
+                    deduped.pop();
+                }
+                if deduped.len() < 3 || uv_polygon_area2(&deduped).abs() <= cross_eps {
+                    continue;
+                }
+                let mut vertices: Vec<VertexId> = Vec::with_capacity(deduped.len());
+                for uv in &deduped {
+                    let snapped = trimmed
+                        .boundary_points
+                        .iter()
+                        .find(|(buv, _)| {
+                            (buv.0 - uv.0).abs() <= snap_u && (buv.1 - uv.1).abs() <= snap_v
+                        })
+                        .map(|(_, vertex)| *vertex);
+                    let vertex = match snapped {
+                        Some(vertex) => vertex,
+                        None => {
+                            let point = prep.surface.eval(uv.0, uv.1);
+                            self.vertex_at(point)
+                        }
+                    };
+                    if vertices.last() != Some(&vertex) {
+                        vertices.push(vertex);
+                    }
+                }
+                if vertices.len() > 1 && vertices[0] == vertices[vertices.len() - 1] {
+                    vertices.pop();
+                }
+                if vertices.len() < 3 {
+                    continue;
+                }
+                let ordered: Vec<VertexId> = if same_sense {
+                    vertices.clone()
+                } else {
+                    vertices.iter().rev().copied().collect()
+                };
+                let ordered_points: Vec<Vec3> = ordered
+                    .iter()
+                    .map(|vertex| self.welded[vertex.index()])
+                    .collect();
+                let mut plane = None;
+                'plane_search: for second in 1..ordered_points.len() {
+                    for third in 0..ordered_points.len() {
+                        if third == second || third == 0 {
+                            continue;
+                        }
+                        if let Some(candidate) = Plane::new(
+                            ordered_points[0],
+                            ordered_points[second] - ordered_points[0],
+                            ordered_points[third] - ordered_points[0],
+                        ) {
+                            plane = Some(candidate);
+                            break 'plane_search;
+                        }
+                    }
+                }
+                let plane = plane
+                    .ok_or_else(|| invalid(format!("{what}: degenerate planar facet cell")))?;
+                let mut uses: Vec<(EdgeId, bool)> = Vec::with_capacity(ordered.len());
+                for position in 0..ordered.len() {
+                    let va = ordered[position];
+                    let vb = ordered[(position + 1) % ordered.len()];
+                    if va == vb {
+                        return Err(invalid(format!("{what}: degenerate clipped facet")));
+                    }
+                    let key = (
+                        va.index().min(vb.index()) as u32,
+                        va.index().max(vb.index()) as u32,
+                    );
+                    let edge_id = if let Some(edge) = trimmed.boundary_edges.get(&key) {
+                        *edge
+                    } else if let Some(edge) = shared_edges.get(&key) {
+                        *edge
+                    } else {
+                        let (pa, pb) = (self.welded[va.index()], self.welded[vb.index()]);
+                        let delta = pb - pa;
+                        let len = delta.length();
+                        if len == 0.0 {
+                            return Err(invalid(format!("{what}: degenerate clipped facet edge")));
+                        }
+                        let curve_id = self.builder.add_curve(CurveGeom::Line(Line {
+                            origin: pa,
+                            direction: delta / len,
+                        }));
+                        let fresh = self
+                            .builder
+                            .add_edge(curve_id, va, vb, 0.0, len, self.tol.len);
+                        shared_edges.insert(key, fresh);
+                        fresh
+                    };
+                    let intrinsic_v0 = self.builder.brep().edges[edge_id.index()].v0;
+                    uses.push((edge_id, va == intrinsic_v0));
+                }
+                let surface_id = self.builder.add_surface(SurfaceGeom::Plane(plane));
+                let loop_id = self.builder.add_loop(&uses);
+                faces.push(
+                    self.builder
+                        .add_face(surface_id, true, &[loop_id], self.tol.len),
+                );
+            }
+        }
+        if faces.is_empty() {
+            return Err(invalid(format!(
+                "{what}: trimmed B-spline face has no facets"
+            )));
         }
         Ok(faces)
     }
@@ -4169,6 +4889,189 @@ mod tests {
         )
     }
 
+    /// A 10x10x10 box whose top (z = 10) is a planar B-spline surface
+    /// trimmed to the diamond inscribed in the top square: the diamond
+    /// meets each top square edge at its midpoint, the four corner
+    /// triangles of the top square are plane faces, and the side walls
+    /// are pentagons using the split top edges. The solid is the exact
+    /// box, so volume must be 1000.
+    fn bspline_diamond_box_step(bspline_edges: bool) -> String {
+        let points: [[f64; 3]; 12] = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0, 0.0, 10.0],
+            [10.0, 10.0, 10.0],
+            [0.0, 10.0, 10.0],
+            [5.0, 0.0, 10.0],
+            [10.0, 5.0, 10.0],
+            [5.0, 10.0, 10.0],
+            [0.0, 5.0, 10.0],
+        ];
+        let mut synth = SynthStep::new();
+        let vertices: Vec<u32> = points.iter().map(|point| synth.vertex(*point)).collect();
+        let edge = |synth: &mut SynthStep, a: usize, b: usize| {
+            synth.line_edge(points[a], points[b], vertices[a], vertices[b])
+        };
+        let bottom_front = edge(&mut synth, 0, 1);
+        let bottom_right = edge(&mut synth, 1, 2);
+        let bottom_back = edge(&mut synth, 2, 3);
+        let bottom_left = edge(&mut synth, 3, 0);
+        let vert0 = edge(&mut synth, 0, 4);
+        let vert1 = edge(&mut synth, 1, 5);
+        let vert2 = edge(&mut synth, 2, 6);
+        let vert3 = edge(&mut synth, 3, 7);
+        let a_s = edge(&mut synth, 4, 8);
+        let s_b = edge(&mut synth, 8, 5);
+        let b_e = edge(&mut synth, 5, 9);
+        let e_c = edge(&mut synth, 9, 6);
+        let c_n = edge(&mut synth, 6, 10);
+        let n_d = edge(&mut synth, 10, 7);
+        let d_w = edge(&mut synth, 7, 11);
+        let w_a = edge(&mut synth, 11, 4);
+        // Diamond edges optionally as degree-1 B-spline master curves
+        // (the form OCCT writes for trimmed edges) instead of lines.
+        let bspline_edge = |synth: &mut SynthStep, a: usize, b: usize| {
+            let pa = synth.point(points[a][0], points[a][1], points[a][2]);
+            let pb = synth.point(points[b][0], points[b][1], points[b][2]);
+            let curve = synth.add(format!(
+                "(B_SPLINE_CURVE(1,(#{pa},#{pb})) \
+                 B_SPLINE_CURVE_WITH_KNOTS((2,2),(0.0,1.0),.UNSPECIFIED.))"
+            ));
+            synth.add(format!(
+                "EDGE_CURVE('',#{},#{},#{curve},.T.)",
+                vertices[a], vertices[b]
+            ))
+        };
+        let s_e = if bspline_edges {
+            bspline_edge(&mut synth, 8, 9)
+        } else {
+            edge(&mut synth, 8, 9)
+        };
+        let e_n = if bspline_edges {
+            bspline_edge(&mut synth, 9, 10)
+        } else {
+            edge(&mut synth, 9, 10)
+        };
+        let n_w = if bspline_edges {
+            bspline_edge(&mut synth, 10, 11)
+        } else {
+            edge(&mut synth, 10, 11)
+        };
+        let w_s = if bspline_edges {
+            bspline_edge(&mut synth, 11, 8)
+        } else {
+            edge(&mut synth, 11, 8)
+        };
+
+        let bottom_surface = synth.plane_surface(points[0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let front_surface = synth.plane_surface(points[0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        let back_surface = synth.plane_surface(points[3], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        let left_surface = synth.plane_surface(points[0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let right_surface = synth.plane_surface(points[1], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let corner_surface = synth.plane_surface(points[4], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+
+        let mut grid_rows: Vec<String> = Vec::new();
+        for i in 0..4 {
+            let mut row_refs = Vec::new();
+            for j in 0..4 {
+                let point = synth.point(i as f64 * 10.0 / 3.0, j as f64 * 10.0 / 3.0, 10.0);
+                row_refs.push(format!("#{point}"));
+            }
+            grid_rows.push(format!("({})", row_refs.join(",")));
+        }
+        let grid = grid_rows.join(",");
+        let top_surface = synth.add(format!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',3,3,({grid}),.UNSPECIFIED.,.F.,.F.,.F.,\
+             (4,4),(4,4),(0.0,1.0),(0.0,1.0),.UNSPECIFIED.)"
+        ));
+
+        let top_face = synth.face(
+            &[(s_e, true), (e_n, true), (n_w, true), (w_s, true)],
+            top_surface,
+        );
+        let corner_front_right =
+            synth.face(&[(s_b, true), (b_e, true), (s_e, false)], corner_surface);
+        let corner_back_right =
+            synth.face(&[(e_c, true), (c_n, true), (e_n, false)], corner_surface);
+        let corner_back_left =
+            synth.face(&[(n_d, true), (d_w, true), (n_w, false)], corner_surface);
+        let corner_front_left =
+            synth.face(&[(w_a, true), (a_s, true), (w_s, false)], corner_surface);
+        let bottom_face = synth.face(
+            &[
+                (bottom_left, false),
+                (bottom_back, false),
+                (bottom_right, false),
+                (bottom_front, false),
+            ],
+            bottom_surface,
+        );
+        let front_face = synth.face(
+            &[
+                (bottom_front, true),
+                (vert1, true),
+                (s_b, false),
+                (a_s, false),
+                (vert0, false),
+            ],
+            front_surface,
+        );
+        let back_face = synth.face(
+            &[
+                (bottom_back, true),
+                (vert3, true),
+                (n_d, false),
+                (c_n, false),
+                (vert2, false),
+            ],
+            back_surface,
+        );
+        let left_face = synth.face(
+            &[
+                (bottom_left, true),
+                (vert0, true),
+                (w_a, false),
+                (d_w, false),
+                (vert3, false),
+            ],
+            left_surface,
+        );
+        let right_face = synth.face(
+            &[
+                (bottom_right, true),
+                (vert2, true),
+                (e_c, false),
+                (b_e, false),
+                (vert1, false),
+            ],
+            right_surface,
+        );
+        let face_refs: Vec<String> = [
+            top_face,
+            corner_front_right,
+            corner_back_right,
+            corner_back_left,
+            corner_front_left,
+            bottom_face,
+            front_face,
+            back_face,
+            left_face,
+            right_face,
+        ]
+        .iter()
+        .map(|id| format!("#{id}"))
+        .collect();
+        let shell = synth.add(format!("CLOSED_SHELL('',({}))", face_refs.join(",")));
+        let _ = synth.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+        format!(
+            "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n{}\nENDSEC;\nEND-ISO-10303-21;\n",
+            synth.entities.join("\n")
+        )
+    }
+
     #[test]
     fn bspline_surface_eval_matches_tensor_bezier() {
         // Bicubic Bezier patch over control points (i, j, i*j).
@@ -4314,14 +5217,54 @@ mod tests {
     }
 
     #[test]
-    fn non_rectangular_bspline_boundary_is_unsupported() {
-        // Triangular top boundary (diagonal cut): not a parameter
-        // rectangle, so the import reports the surface entity.
+    fn diamond_trimmed_bspline_top_box_imports_with_exact_volume() {
+        // Planar top trimmed to the inscribed diamond: mandatory grid
+        // lines at u/v = 0, 0.5, 1 give four square cells clipped to
+        // four triangles, each sharing its hypotenuse segment with a
+        // corner plane face. The solid is the exact 10x10x10 box.
+        let text = bspline_diamond_box_step(false);
+        let imported = read_step(&text, Tol::STANDARD).unwrap();
+        let validation = validate(&imported).unwrap();
+        let expected = 1000.0_f64;
+        assert!(
+            (validation.mass.volume - expected).abs() / expected < 1e-9,
+            "volume {} vs {expected}",
+            validation.mass.volume
+        );
+        // 4 diamond facets + 4 corner triangles + bottom + 4 side walls.
+        assert_eq!(imported.faces.len(), 13);
+        assert_eq!(imported.shells.len(), 1);
+    }
+
+    #[test]
+    fn diamond_trimmed_bspline_edges_box_imports_with_exact_volume() {
+        // Same diamond top, but its four edges are B-spline master
+        // curves (OCCT's usual trimmed-edge form): the trimmed path
+        // must sample and re-chain them exactly like line edges.
+        let text = bspline_diamond_box_step(true);
+        let imported = read_step(&text, Tol::STANDARD).unwrap();
+        let validation = validate(&imported).unwrap();
+        let expected = 1000.0_f64;
+        assert!(
+            (validation.mass.volume - expected).abs() / expected < 1e-9,
+            "volume {} vs {expected}",
+            validation.mass.volume
+        );
+        assert_eq!(imported.faces.len(), 13);
+        assert_eq!(imported.shells.len(), 1);
+    }
+
+    #[test]
+    fn triangular_bspline_boundary_open_solid_is_rejected() {
+        // Triangular top boundary (diagonal cut): the trimmed triangle
+        // imports as facets, but this synthetic solid is missing the
+        // other half of its top, so the shell is open. The reader must
+        // reject it as invalid, never emit a non-watertight shell.
         let text = bspline_box_step(0.0, true, false);
         let err = read_step(&text, Tol::STANDARD).unwrap_err();
         assert!(
-            matches!(&err, StepReadError::Unsupported { entity } if entity.contains("B_SPLINE_SURFACE_WITH_KNOTS")),
-            "expected Unsupported B_SPLINE_SURFACE_WITH_KNOTS, got {err:?}"
+            matches!(err, StepReadError::Invalid { .. }),
+            "expected Invalid for the open synthetic solid, got {err:?}"
         );
     }
 

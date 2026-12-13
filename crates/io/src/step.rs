@@ -46,6 +46,13 @@ pub enum StepError {
         /// Number of entries in the colours slice.
         actual: usize,
     },
+    /// The product-names slice is neither empty nor one entry per shell.
+    NameCountMismatch {
+        /// Number of shells in the B-rep.
+        expected: usize,
+        /// Number of entries in the names slice.
+        actual: usize,
+    },
     /// A reachable entity is outside the supported AP214 subset.
     Unsupported {
         /// The entity, e.g. `surface 0` or `curve 2`.
@@ -90,6 +97,10 @@ impl fmt::Display for StepError {
             Self::ColourCountMismatch { expected, actual } => write!(
                 f,
                 "colour count mismatch: expected one colour per shell ({expected}), got {actual}"
+            ),
+            Self::NameCountMismatch { expected, actual } => write!(
+                f,
+                "product name count mismatch: expected empty slice or one name per shell ({expected}), got {actual}"
             ),
             Self::Unsupported { entity } => {
                 write!(f, "unsupported STEP geometry: {entity}")
@@ -150,6 +161,64 @@ fn validate_colours(brep: &Brep, colours: &[Option<(f64, f64, f64)>]) -> Result<
         }
     }
     Ok(())
+}
+
+/// Resolve the effective per-shell product/solid names for
+/// [`write_step_multi_product`]: an empty slice (or an empty entry) keeps
+/// the default `PlumbSolidN` name for that shell.
+fn resolve_product_names(brep: &Brep, names: &[String]) -> Result<Vec<String>, StepError> {
+    if !names.is_empty() && names.len() != brep.shells.len() {
+        return Err(StepError::NameCountMismatch {
+            expected: brep.shells.len(),
+            actual: names.len(),
+        });
+    }
+    Ok((0..brep.shells.len())
+        .map(|index| {
+            let default = format!("PlumbSolid{}", index + 1);
+            match names.get(index) {
+                Some(name) if !name.is_empty() => name.clone(),
+                _ => default,
+            }
+        })
+        .collect())
+}
+
+/// The `DRAUGHTING_PRE_DEFINED_COLOUR` name OCCT's STEPCAF writer emits for
+/// an exact corner colour, verified empirically against OCP: only the
+/// eight `0`/`1` component combinations are named; every other colour is
+/// written as `COLOUR_RGB`.
+fn predefined_colour_name(colour: (f64, f64, f64)) -> Option<&'static str> {
+    let (red, green, blue) = colour;
+    let corner = |c: f64| c == 0.0 || c == 1.0;
+    if !(corner(red) && corner(green) && corner(blue)) {
+        return None;
+    }
+    Some(match (red == 1.0, green == 1.0, blue == 1.0) {
+        (true, false, false) => "red",
+        (false, true, false) => "green",
+        (false, false, true) => "blue",
+        (true, true, false) => "yellow",
+        (true, false, true) => "magenta",
+        (false, true, true) => "cyan",
+        (false, false, false) => "black",
+        (true, true, true) => "white",
+    })
+}
+
+/// Encode a linear RGB component as sRGB, matching OCCT's STEP
+/// `COLOUR_RGB` output (its XCAF reader decodes sRGB back to linear, so
+/// this round-trips the caller's linear colour through OCCT).
+fn linear_to_srgb(component: f64) -> f64 {
+    // numeric-const: sRGB EOTF breakpoint between the linear and power segments
+    const SRGB_BREAK: f64 = 0.0031308;
+    if component <= SRGB_BREAK {
+        // numeric-const: sRGB EOTF linear-segment slope
+        12.92 * component
+    } else {
+        // numeric-const: sRGB EOTF offset, scale and exponent (1/2.4)
+        1.055 * component.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 /// Collect every entity reachable from a shell, checking index ranges.
@@ -810,31 +879,81 @@ impl Entities {
 /// B-rep writes nothing. No styling entities are emitted; see
 /// [`write_step_with_colours`] for optional per-solid colours.
 pub fn write_step(brep: &Brep, tol: Tol, out: &mut impl Write) -> Result<(), StepError> {
-    write_step_inner(brep, tol, None, out)
+    write_step_inner(brep, tol, None, None, out)
 }
 
 /// Write `brep` as a STEP AP214 file like [`write_step`], with optional
 /// per-solid colours given in shell order.
 ///
 /// `colours` must have exactly one entry per shell: `Some((red, green,
-/// blue))` styles that shell's `MANIFOLD_SOLID_BREP` with a `COLOUR_RGB`,
-/// a `PRESENTATION_STYLE_ASSIGNMENT` referencing it and a `STYLED_ITEM`
-/// referencing the solid (the three linked by a
-/// `MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION` sharing the
-/// file's geometric context, mirroring OCCT's own coloured AP214 export);
+/// blue))` styles that shell's `MANIFOLD_SOLID_BREP` with the styling
+/// chain OCCT's `STEPCAFControl_Writer` emits for a coloured XCAF label
+/// (verified against OCP): a `STYLED_ITEM('color', ...)` whose
+/// `PRESENTATION_STYLE_ASSIGNMENT` holds a `SURFACE_STYLE_USAGE(.BOTH.,
+/// ...)` -> `SURFACE_SIDE_STYLE` -> `SURFACE_STYLE_FILL_AREA` ->
+/// `FILL_AREA_STYLE` -> `FILL_AREA_STYLE_COLOUR` chain and a matching
+/// `CURVE_STYLE`, both referencing one colour entity, linked by a
+/// per-styled-item `MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION`
+/// sharing the file's geometric context. (A bare `COLOUR_RGB` directly in
+/// the assignment — the previous form — is not recovered by OCCT's XCAF
+/// reader.) The colour entity is a `DRAUGHTING_PRE_DEFINED_COLOUR` for
+/// the eight exact `0`/`1` corner colours OCCT names (`red`, `green`,
+/// `blue`, `yellow`, `magenta`, `cyan`, `black`, `white`) and otherwise a
+/// `COLOUR_RGB` whose components are the sRGB encoding of the caller's
+/// linear values, which is what OCCT writes and decodes back. When at
+/// least one entry is `Some`, the file uses the per-shell product
+/// structure of [`write_step_multi_product`] (with default
+/// `PlumbSolidN` names): verified against OCP, a colour styled onto a
+/// solid inside a single shared product is recovered by
+/// `XCAFDoc_ColorTool.GetColor` only for that solid subshape, whereas
+/// with one product per shell each XCAF label's shape is the solid
+/// itself and `GetColor` recovers the colour for the label. An
+/// all-`None` slice keeps the single-product form.
 /// `None` leaves the solid unstyled. Components are linear RGB values and
 /// must be finite and within `0..=1`. A wrong slice length is
 /// [`StepError::ColourCountMismatch`] and an out-of-range component is
 /// [`StepError::InvalidColour`]; both are rejected (nothing is written),
 /// as are all the rejections documented on [`write_step`]. An all-`None`
-/// slice (or a slice with no `Some` at all) emits no styling entities.
+/// slice (or a slice with no `Some` at all) emits no styling entities and
+/// is byte-identical to [`write_step`].
 pub fn write_step_with_colours(
     brep: &Brep,
     tol: Tol,
     colours: &[Option<(f64, f64, f64)>],
     out: &mut impl Write,
 ) -> Result<(), StepError> {
-    write_step_inner(brep, tol, Some(colours), out)
+    // Any styled solid: per-shell products (OCCT's coloured-export
+    // structure) so XCAF colours attach to root labels; all-None keeps
+    // the byte-identical single-product default form.
+    let names: Option<&[String]> = if colours.iter().any(|colour| colour.is_some()) {
+        Some(&[])
+    } else {
+        None
+    };
+    write_step_inner(brep, tol, Some(colours), names, out)
+}
+
+/// Write `brep` as a STEP AP214 file with one `PRODUCT` per shell, like
+/// OCCT's `STEPCAFControl_Writer` export of multiple XCAF shape labels:
+/// each shell gets its own `PRODUCT`, `ADVANCED_BREP_SHAPE_REPRESENTATION`
+/// (placement + that shell's solid) and `SHAPE_DEFINITION_REPRESENTATION`,
+/// so AP214 readers see one root per shell (`NbRootsForTransfer` equals
+/// the shell count) with volumes summing to the whole B-rep. The products
+/// are not linked by any assembly (`NEXT_ASSEMBLY_USAGE_OCCURRENCE`)
+/// structure, mirroring OCCT's `AsIs` transfer of top-level labels.
+///
+/// `names` gives each product's name in shell order; it may be empty
+/// (every product takes the default `PlumbSolidN` name, also used for an
+/// empty entry) or have exactly one entry per shell, otherwise
+/// [`StepError::NameCountMismatch`] is returned and nothing is written.
+/// All other rejections are as documented on [`write_step`].
+pub fn write_step_multi_product(
+    brep: &Brep,
+    tol: Tol,
+    names: &[String],
+    out: &mut impl Write,
+) -> Result<(), StepError> {
+    write_step_inner(brep, tol, None, Some(names), out)
 }
 
 #[allow(clippy::type_complexity)]
@@ -842,6 +961,7 @@ fn write_step_inner(
     brep: &Brep,
     tol: Tol,
     colours: Option<&[Option<(f64, f64, f64)>]>,
+    names: Option<&[String]>,
     out: &mut impl Write,
 ) -> Result<(), StepError> {
     if !tol.len.is_finite() || tol.len <= 0.0 {
@@ -850,6 +970,12 @@ fn write_step_inner(
     if let Some(colours) = colours {
         validate_colours(brep, colours)?;
     }
+    let solid_names = match names {
+        Some(names) => resolve_product_names(brep, names)?,
+        None => (0..brep.shells.len())
+            .map(|index| format!("PlumbSolid{}", index + 1))
+            .collect(),
+    };
     let used = collect_used(brep)?;
     validate_geometry(brep, &used)?;
 
@@ -1192,28 +1318,46 @@ fn write_step_inner(
         }
         // Deterministic product/solid name in shell (append) order; the
         // shell and the solid wrapping it carry the same name.
-        let name = fmt_step_string(&format!("PlumbSolid{}", shell_index + 1));
+        let name = fmt_step_string(&solid_names[shell_index]);
         let closed_shell = entities.push(format!("CLOSED_SHELL({name},({}))", fmt_refs(&faces)));
         solid_ids.push(entities.push(format!("MANIFOLD_SOLID_BREP({name},#{closed_shell})")));
     }
 
-    // Optional per-solid colour styling: one COLOUR_RGB ->
-    // PRESENTATION_STYLE_ASSIGNMENT -> STYLED_ITEM chain per coloured
-    // solid, in shell order. The styled items are linked into a
-    // presentation representation below (after the context exists).
+    // Optional per-solid colour styling, mirroring the chain OCCT's
+    // STEPCAF writer emits per coloured label (verified against OCP):
+    // one colour entity shared by a SURFACE_STYLE_USAGE(-> ... ->
+    // FILL_AREA_STYLE_COLOUR) chain and a CURVE_STYLE, combined in a
+    // PRESENTATION_STYLE_ASSIGNMENT under a STYLED_ITEM('color', ...)
+    // referencing the solid. The styled items are linked into
+    // presentation representations below (after the context exists).
     let mut styled_ids: Vec<usize> = Vec::new();
     if let Some(colours) = colours {
         for (shell_index, colour) in colours.iter().enumerate() {
-            if let Some((red, green, blue)) = colour {
-                let rgb = entities.push(format!(
-                    "COLOUR_RGB('',{},{},{})",
-                    fmt_real(*red),
-                    fmt_real(*green),
-                    fmt_real(*blue)
+            if let Some(colour) = colour {
+                let colour_id = match predefined_colour_name(*colour) {
+                    Some(name) => entities.push(format!("DRAUGHTING_PRE_DEFINED_COLOUR('{name}')")),
+                    None => entities.push(format!(
+                        "COLOUR_RGB('',{},{},{})",
+                        fmt_real(linear_to_srgb(colour.0)),
+                        fmt_real(linear_to_srgb(colour.1)),
+                        fmt_real(linear_to_srgb(colour.2))
+                    )),
+                };
+                let fill_colour = entities.push(format!("FILL_AREA_STYLE_COLOUR('',#{colour_id})"));
+                let fill_style = entities.push(format!("FILL_AREA_STYLE('',(#{fill_colour}))"));
+                let fill_area = entities.push(format!("SURFACE_STYLE_FILL_AREA(#{fill_style})"));
+                let side_style = entities.push(format!("SURFACE_SIDE_STYLE('',(#{fill_area}))"));
+                let usage = entities.push(format!("SURFACE_STYLE_USAGE(.BOTH.,#{side_style})"));
+                let font =
+                    entities.push("DRAUGHTING_PRE_DEFINED_CURVE_FONT('continuous')".to_string());
+                let curve_style = entities.push(format!(
+                    "CURVE_STYLE('',#{font},POSITIVE_LENGTH_MEASURE(0.1),#{colour_id})"
                 ));
-                let assignment = entities.push(format!("PRESENTATION_STYLE_ASSIGNMENT((#{rgb}))"));
+                let assignment = entities.push(format!(
+                    "PRESENTATION_STYLE_ASSIGNMENT((#{usage},#{curve_style}))"
+                ));
                 styled_ids.push(entities.push(format!(
-                    "STYLED_ITEM('',(#{assignment}),#{})",
+                    "STYLED_ITEM('color',(#{assignment}),#{})",
                     solid_ids[shell_index]
                 )));
             }
@@ -1236,49 +1380,76 @@ fn write_step_inner(
         "( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_MEASUREMENT((#{length_unit},#{plane_angle_unit},#{solid_angle_unit})) GLOBAL_UNCERTAINTY_ASSIGNED_MEASUREMENT((#{uncertainty})) REPRESENTATION_CONTEXT('Context #1', '3D Context with UNIT and UNCERTAINTY') )"
     ));
 
-    let mut items = solid_ids.clone();
-    items.push(global_placement);
-    let representation = entities.push(format!(
-        "ADVANCED_BREP_SHAPE_REPRESENTATION('',({}),#{context})",
-        fmt_refs(&items)
-    ));
+    // Shape representations: one carrying every solid for the default
+    // single-product form, or one per solid (placement + solid, as OCCT
+    // emits per label) for the multi-product form.
+    let representations: Vec<usize> = if names.is_some() {
+        solid_ids
+            .iter()
+            .map(|solid| {
+                entities.push(format!(
+                    "ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{global_placement},#{solid}),#{context})"
+                ))
+            })
+            .collect()
+    } else {
+        let mut items = solid_ids;
+        items.push(global_placement);
+        vec![entities.push(format!(
+            "ADVANCED_BREP_SHAPE_REPRESENTATION('',({}),#{context})",
+            fmt_refs(&items)
+        ))]
+    };
 
-    // Link any styled items into a presentation representation sharing
-    // the geometric context, as OCCT's coloured AP214 export does; the
-    // solids themselves stay in the shape representation above.
-    if !styled_ids.is_empty() {
+    // Link each styled item into its own presentation representation
+    // sharing the geometric context, as OCCT's coloured AP214 export
+    // does (one per coloured product); the solids themselves stay in
+    // the shape representations above.
+    for styled in &styled_ids {
         entities.push(format!(
-            "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',({}),#{context})",
-            fmt_refs(&styled_ids)
+            "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(#{styled}),#{context})"
         ));
     }
 
-    // Product linkage: without a SHAPE_DEFINITION_REPRESENTATION tying the
+    // Product linkage: without a SHAPE_DEFINITION_REPRESENTATION tying a
     // representation to a PRODUCT, STEP readers (verified against OCCT)
-    // find no root shape to transfer. One product carries every solid.
+    // find no root shape to transfer. The default form has one product
+    // carrying every solid; the multi-product form has one product (and
+    // representation linkage) per shell, with no assembly linkage
+    // between them, mirroring OCCT's AsIs transfer of top-level labels.
     let application_context = entities.push(
         "APPLICATION_CONTEXT('core data for automotive mechanical design processes')".to_string(),
     );
     entities.push(format!(
         "APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#{application_context})"
     ));
-    let product_context = entities.push(format!(
-        "PRODUCT_CONTEXT('',#{application_context},'mechanical')"
-    ));
-    let product = entities.push(format!(
-        "PRODUCT('plumb 1','plumb 1','',(#{product_context}))"
-    ));
-    let formation = entities.push(format!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
-    let definition_context = entities.push(format!(
-        "PRODUCT_DEFINITION_CONTEXT('part definition',#{application_context},'design')"
-    ));
-    let definition = entities.push(format!(
-        "PRODUCT_DEFINITION('design','',#{formation},#{definition_context})"
-    ));
-    let definition_shape = entities.push(format!("PRODUCT_DEFINITION_SHAPE('','',#{definition})"));
-    entities.push(format!(
-        "SHAPE_DEFINITION_REPRESENTATION(#{definition_shape},#{representation})"
-    ));
+    let product_names: Vec<String> = if names.is_some() {
+        solid_names
+    } else {
+        vec!["plumb 1".to_string()]
+    };
+    for (index, product_name) in product_names.iter().enumerate() {
+        let product_context = entities.push(format!(
+            "PRODUCT_CONTEXT('',#{application_context},'mechanical')"
+        ));
+        let quoted = fmt_step_string(product_name);
+        let product = entities.push(format!(
+            "PRODUCT({quoted},{quoted},'',(#{product_context}))"
+        ));
+        let formation = entities.push(format!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
+        let definition_context = entities.push(format!(
+            "PRODUCT_DEFINITION_CONTEXT('part definition',#{application_context},'design')"
+        ));
+        let definition = entities.push(format!(
+            "PRODUCT_DEFINITION('design','',#{formation},#{definition_context})"
+        ));
+        let definition_shape =
+            entities.push(format!("PRODUCT_DEFINITION_SHAPE('','',#{definition})"));
+        entities.push(format!(
+            "SHAPE_DEFINITION_REPRESENTATION(#{definition_shape},#{})",
+            representations[index]
+        ));
+    }
 
     let mut text = String::with_capacity(entities.bodies.len() * 48 + 512);
     text.push_str("ISO-10303-21;\nHEADER;\n");
@@ -1648,7 +1819,13 @@ mod tests {
         let red = Some((1.0, 0.0, 0.0));
         let text = write_with_colours(&brep, &[red, None]).unwrap();
 
-        assert_eq!(text.matches("COLOUR_RGB(").count(), 1, "{text}");
+        // Exact corner colour (1, 0, 0): OCCT names it, no COLOUR_RGB.
+        assert_eq!(text.matches("COLOUR_RGB(").count(), 0, "{text}");
+        assert_eq!(
+            text.matches("DRAUGHTING_PRE_DEFINED_COLOUR('red')").count(),
+            1,
+            "{text}"
+        );
         assert_eq!(
             text.matches("PRESENTATION_STYLE_ASSIGNMENT(").count(),
             1,
@@ -1661,22 +1838,63 @@ mod tests {
             1,
             "{text}"
         );
-        assert!(text.contains("COLOUR_RGB('',1.0,0.0,0.0)"), "{text}");
+        // A coloured export uses one PRODUCT per shell (OCCT's
+        // per-label structure), so each XCAF root label carries its
+        // solid's colour.
+        assert_eq!(text.matches("PRODUCT(").count(), 2, "{text}");
+        assert!(
+            text.contains("PRODUCT('PlumbSolid1','PlumbSolid1',''"),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("SHAPE_DEFINITION_REPRESENTATION(").count(),
+            2,
+            "{text}"
+        );
+        // The OCCT STEPCAF chain: surface usage -> ... -> fill-area
+        // colour, plus a curve style, both sharing the one colour.
+        for entity in [
+            "SURFACE_STYLE_USAGE(.BOTH.,",
+            "SURFACE_SIDE_STYLE('',(",
+            "SURFACE_STYLE_FILL_AREA(",
+            "FILL_AREA_STYLE('',(",
+            "FILL_AREA_STYLE_COLOUR('',",
+            "CURVE_STYLE('',",
+            "DRAUGHTING_PRE_DEFINED_CURVE_FONT('continuous')",
+            "POSITIVE_LENGTH_MEASURE(0.1)",
+        ] {
+            assert_eq!(text.matches(entity).count(), 1, "{entity} in:\n{text}");
+        }
 
         let solid1 = line_id(&text, "MANIFOLD_SOLID_BREP('PlumbSolid1',");
         let solid2 = line_id(&text, "MANIFOLD_SOLID_BREP('PlumbSolid2',");
-        let rgb = line_id(&text, "COLOUR_RGB(");
+        let colour = line_id(&text, "DRAUGHTING_PRE_DEFINED_COLOUR('red')");
+        let usage = line_id(&text, "SURFACE_STYLE_USAGE(");
+        let curve_style = line_id(&text, "CURVE_STYLE(");
         let assignment = line_id(&text, "PRESENTATION_STYLE_ASSIGNMENT(");
         assert!(
-            text.contains(&format!("PRESENTATION_STYLE_ASSIGNMENT((#{rgb}))")),
+            text.contains(&format!("FILL_AREA_STYLE_COLOUR('',#{colour})")),
             "{text}"
         );
         assert!(
-            text.contains(&format!("STYLED_ITEM('',(#{assignment}),#{solid1})")),
+            text.contains(&format!(
+                "CURVE_STYLE('',#{},POSITIVE_LENGTH_MEASURE(0.1),#{colour})",
+                line_id(&text, "DRAUGHTING_PRE_DEFINED_CURVE_FONT(")
+            )),
             "{text}"
         );
         assert!(
-            !text.contains(&format!("STYLED_ITEM('',(#{assignment}),#{solid2})")),
+            text.contains(&format!(
+                "PRESENTATION_STYLE_ASSIGNMENT((#{usage},#{curve_style}))"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("STYLED_ITEM('color',(#{assignment}),#{solid1})")),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&format!("STYLED_ITEM('color',(#{assignment}),#{solid2})")),
             "{text}"
         );
         assert_references_resolve(&text);
@@ -1694,12 +1912,111 @@ mod tests {
     }
 
     #[test]
+    fn arbitrary_colour_is_srgb_encoded_colour_rgb_in_fill_area_chain() {
+        let brep = box_brep(Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        // linear (0.2, 0.4, 0.6) -> sRGB (0.4845..., 0.6651..., 0.7977...)
+        let text = write_with_colours(&brep, &[Some((0.2, 0.4, 0.6))]).unwrap();
+        assert_eq!(
+            text.matches("DRAUGHTING_PRE_DEFINED_COLOUR(").count(),
+            0,
+            "{text}"
+        );
+        assert_eq!(text.matches("COLOUR_RGB(").count(), 1, "{text}");
+        assert!(text.contains("COLOUR_RGB('',0.4845292"), "{text}");
+        assert!(text.contains(",0.66518508"), "{text}");
+        assert!(text.contains(",0.7977377"), "{text}");
+        assert!(text.contains("FILL_AREA_STYLE_COLOUR('',"), "{text}");
+        assert_references_resolve(&text);
+
+        // The eight corner colours are the only named ones.
+        for (colour, name) in [
+            ((1.0, 0.0, 0.0), "red"),
+            ((0.0, 1.0, 0.0), "green"),
+            ((0.0, 0.0, 1.0), "blue"),
+            ((1.0, 1.0, 0.0), "yellow"),
+            ((1.0, 0.0, 1.0), "magenta"),
+            ((0.0, 1.0, 1.0), "cyan"),
+            ((0.0, 0.0, 0.0), "black"),
+            ((1.0, 1.0, 1.0), "white"),
+        ] {
+            assert_eq!(predefined_colour_name(colour), Some(name), "{colour:?}");
+        }
+        assert_eq!(predefined_colour_name((0.5, 0.5, 0.5)), None);
+        assert_eq!(linear_to_srgb(0.0), 0.0);
+        assert!((linear_to_srgb(1.0) - 1.0).abs() < 1e-12); // numeric-const: sRGB(1) == 1 up to rounding
+    }
+
+    #[test]
+    fn multi_product_emits_one_product_and_representation_per_shell() {
+        let brep = two_box_brep();
+        let names = vec!["Alpha".to_string(), "Beta's".to_string()];
+        let mut out = Vec::new();
+        write_step_multi_product(&brep, Tol::STANDARD, &names, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches("PRODUCT(").count(), 2, "{text}");
+        assert!(text.contains("PRODUCT('Alpha','Alpha',''"), "{text}");
+        // Apostrophe doubled per STEP string rules.
+        assert!(text.contains("PRODUCT('Beta''s','Beta''s',''"), "{text}");
+        assert_eq!(
+            text.matches("ADVANCED_BREP_SHAPE_REPRESENTATION(").count(),
+            2,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("SHAPE_DEFINITION_REPRESENTATION(").count(),
+            2,
+            "{text}"
+        );
+        assert_references_resolve(&text);
+
+        let imported = crate::step_read::read_step(&text, Tol::STANDARD).unwrap();
+        assert_eq!(imported.shells.len(), 2);
+        let expected = validate(&brep).unwrap().mass.volume;
+        let actual = validate(&imported).unwrap().mass.volume;
+        assert!(
+            (actual - expected).abs() / expected < 1e-9,
+            "{actual} vs {expected}"
+        ); // numeric-const: round-trip volume gate
+
+        // Empty slice: defaults, matching the solid names.
+        let mut out = Vec::new();
+        write_step_multi_product(&brep, Tol::STANDARD, &[], &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("PRODUCT('PlumbSolid1','PlumbSolid1',''"),
+            "{text}"
+        );
+        assert!(
+            text.contains("PRODUCT('PlumbSolid2','PlumbSolid2',''"),
+            "{text}"
+        );
+        assert_references_resolve(&text);
+
+        // Wrong count: rejected, nothing written.
+        let mut out = Vec::new();
+        let err = write_step_multi_product(&brep, Tol::STANDARD, &["only".to_string()], &mut out)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            StepError::NameCountMismatch {
+                expected: 2,
+                actual: 1
+            }
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn default_and_all_none_writes_have_no_styling_entities() {
         let brep = two_box_brep();
         let text = write(&brep).unwrap();
         for styled in [
             "COLOUR_RGB(",
+            "DRAUGHTING_PRE_DEFINED_COLOUR(",
             "PRESENTATION_STYLE_ASSIGNMENT(",
+            "SURFACE_STYLE_USAGE(",
+            "FILL_AREA_STYLE_COLOUR(",
+            "CURVE_STYLE(",
             "STYLED_ITEM(",
             "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION(",
         ] {
