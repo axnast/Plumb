@@ -43,17 +43,20 @@
 //! endpoint faces.
 //!
 //! A second configuration is supported: a full circular rim edge between
-//! one planar cap and one cylindrical face whose axis is perpendicular
-//! to the cap plane and passes through the circle centre (the rim of a
-//! `cylinder_brep`, of a revolved tube, of a stepped shaft's shoulder,
-//! ...). The fillet surface is the corresponding quarter torus patch
-//! (major radius `R ± r`, minor radius `r`); there are no endpoint caps
-//! because the edge is closed. Both the convex case (material wedge
-//! 90 degrees: an external rim, or a bore rim in a tube) and the reflex
-//! case (material wedge 270 degrees: a boss or shoulder base) follow
-//! from the same cross-section signs. Every other rim shape keeps the
-//! errors of the straight path above (in particular a non-perpendicular
-//! cylinder/plane rim still reports [`FilletError::NonPlanarFace`]).
+//! one planar cap and one cylindrical or conical face whose axis is
+//! perpendicular to the cap plane and passes through the circle centre
+//! (the rim of a `cylinder_brep`, of a `cone_brep` frustum, of a revolved
+//! tube, of a stepped shaft's shoulder, ...). The fillet surface is the
+//! corresponding torus patch (minor radius `r`, major radius the radial
+//! coordinate of the arc centre in the meridian cross-section —
+//! `R ± r` for a cylinder, and shifted by the cone generatrix angle for
+//! a cone); there are no endpoint caps because the edge is closed. Both
+//! the convex case (an external rim, or a bore rim in a tube) and the
+//! reflex case (a boss or shoulder base) follow from the same
+//! cross-section signs. Every other rim shape keeps the errors of the
+//! straight path above (in particular a non-perpendicular or
+//! non-coaxial cylinder/cone-plane rim still reports
+//! [`FilletError::NonPlanarFace`]).
 
 use std::fmt;
 
@@ -655,14 +658,14 @@ fn removal_tool(
     // and reflex cases), hence reversed sense in the tool; the assembled
     // result flips it back for a convex fillet and keeps it for a round.
     let cylinder = Cylinder::new(centre_start, axis, radius).ok_or(FilletError::DegenerateEdge)?;
-    let cyl_surface = builder.add_surface(SurfaceGeom::Cylinder(cylinder));
+    let lat_surface = builder.add_surface(SurfaceGeom::Cylinder(cylinder));
     let cyl_loop = builder.add_loop(&[
         (e_t1_ax, true),
         (arc_e, true),
         (e_t2_ax, false),
         (arc_s, false),
     ]);
-    face_ids.push(builder.add_face(cyl_surface, false, &[cyl_loop], tol.len));
+    face_ids.push(builder.add_face(lat_surface, false, &[cyl_loop], tol.len));
 
     // End caps in the endpoint planes (perpendicular to the edge only in
     // the original box/prism slice).
@@ -1000,25 +1003,29 @@ enum RimSub {
 }
 
 /// Fillet a full circular rim edge between one planar cap and one
-/// cylindrical face (axis perpendicular to the cap plane through the
-/// circle centre). The result is assembled exactly, by rebuilding the
-/// B-rep with the cap clipped to its tangent circle, the lateral face
-/// clipped to its tangent circle, and a quarter-torus patch between
-/// them; the closed edge needs no endpoint caps. All other faces,
-//  loops and surfaces are cloned unchanged.
+/// cylindrical or conical face (axis perpendicular to the cap plane
+/// through the circle centre). The result is assembled exactly, by
+/// rebuilding the B-rep with the cap clipped to its tangent circle, the
+/// lateral face clipped to its tangent circle, and a torus patch
+/// between them; the closed edge needs no endpoint caps. All other
+/// faces, loops and surfaces are cloned unchanged.
 ///
-/// Cross-section signs, in the (radial, axial-outward) plane at the rim
-/// seam point: `ic` is the sign of the cap face's inward direction along
-/// the radial, `il` that of the lateral face's inward direction along
-/// the cap-outward axial direction. The torus centre circle sits at
-/// radial `R + ic*r` and axial `il*r` from the rim circle, so the major
-/// radius is `R + ic*r` in both the convex and reflex cases; only the
-/// torus face's outward sense flips. Trims that fall outside the
-/// supported topology (a third face at the seam vertex, a non-linear
-/// seam, a cap whose other boundary is not a concentric circle when it
-/// has no seam in the rim loop) are [`FilletError::DegenerateEdge`];
-/// rim shapes outside the stated configuration are reported by the
-/// caller as the straight path reported them.
+/// Cross-section geometry, in the (radial, axial-outward) plane at the
+/// rim seam point: the cap face is the line along the radial, the
+/// lateral face the line along its inward generatrix direction (axial
+/// for a cylinder, inclined for a cone). The torus arc centre is the
+/// point at signed distance `s*r` from both lines in that plane, where
+/// `s = -1` inside the material (convex) and `s = +1` in the empty
+/// notch (reflex); solving the two distance equations gives the major
+/// radius `(R` plus a generatrix-angle correction`)` and the axial
+/// centre coordinate (for a cylinder these reduce to `R + ic*r` and
+/// `il*r`). The torus face's outward sense flips between the convex
+/// and reflex cases. Trims that fall outside the supported topology (a
+/// third face at the seam vertex, a non-linear seam, a cap whose other
+/// boundary is not a concentric circle when it has no seam in the rim
+/// loop) are [`FilletError::DegenerateEdge`]; rim shapes outside the
+/// stated configuration are reported by the caller as the straight
+/// path reported them.
 fn fillet_rim_edge(
     brep: &Brep,
     edge: EdgeId,
@@ -1028,12 +1035,12 @@ fn fillet_rim_edge(
     circle: Circle,
 ) -> Result<Brep, FilletError> {
     let edge_ref = *brep.edge(edge).ok_or(FilletError::DanglingReference)?;
-    let scope_fail = |cyl_index: usize| FilletError::NonPlanarFace {
-        face: FaceId(cyl_index as u32),
+    let scope_fail = |lat_index: usize| FilletError::NonPlanarFace {
+        face: FaceId(lat_index as u32),
     };
 
     let mut cap_index: Option<usize> = None;
-    let mut cyl_index: Option<usize> = None;
+    let mut lat_index: Option<usize> = None;
     for &index in adjacent {
         let face = &brep.faces[index];
         let surface = brep
@@ -1041,47 +1048,66 @@ fn fillet_rim_edge(
             .ok_or(FilletError::DanglingReference)?;
         match surface {
             SurfaceGeom::Plane(_) => cap_index = Some(index),
-            SurfaceGeom::Cylinder(_) => cyl_index = Some(index),
+            SurfaceGeom::Cylinder(_) | SurfaceGeom::Cone(_) => lat_index = Some(index),
             _ => return Err(scope_fail(index)),
         }
     }
-    let (cap_index, cyl_index) = match (cap_index, cyl_index) {
-        (Some(cap), Some(cyl)) => (cap, cyl),
+    let (cap_index, lat_index) = match (cap_index, lat_index) {
+        (Some(cap), Some(lat)) => (cap, lat),
         _ => return Err(FilletError::DegenerateEdge),
     };
     let cap_face = &brep.faces[cap_index];
-    let cyl_face = &brep.faces[cyl_index];
+    let lat_face = &brep.faces[lat_index];
     let plane = brep
         .surface(cap_face.surface)
         .and_then(SurfaceGeom::as_plane)
         .copied()
         .ok_or(FilletError::DegenerateEdge)?;
-    let cyl_surf = match brep.surface(cyl_face.surface) {
-        Some(SurfaceGeom::Cylinder(cylinder)) => *cylinder,
+    let lat_geom = match brep.surface(lat_face.surface) {
+        Some(geom @ (SurfaceGeom::Cylinder(_) | SurfaceGeom::Cone(_))) => *geom,
         _ => return Err(FilletError::DegenerateEdge),
+    };
+    let (lat_axis, lat_origin) = match lat_geom {
+        SurfaceGeom::Cylinder(cylinder) => (cylinder.axis, cylinder.origin),
+        SurfaceGeom::Cone(cone) => (cone.axis, cone.apex),
+        _ => unreachable!("checked above"),
     };
 
     // Scope checks: outside them the straight path's error (the
-    // cylindrical face is not planar) is preserved.
+    // lateral face is not planar) is preserved.
     let rim_radius = circle.radius;
     if !(rim_radius > tol.len) || edge_ref.v0 != edge_ref.v1 {
-        return Err(scope_fail(cyl_index));
+        return Err(scope_fail(lat_index));
     }
     let span = (edge_ref.t1 - edge_ref.t0).abs();
     if (span - std::f64::consts::TAU).abs() > 1e-6 {
-        return Err(scope_fail(cyl_index));
+        return Err(scope_fail(lat_index));
     }
-    if (cyl_surf.radius - rim_radius).abs() > tol.len * 4.0
-        || (circle.center - plane.origin).dot(plane.normal()).abs() > tol.len * 4.0
-        || cyl_surf.axis.dot(plane.normal()).abs() < 1.0 - 1e-6
-        || circle.normal().dot(cyl_surf.axis).abs() < 1.0 - 1e-6
-    {
-        return Err(scope_fail(cyl_index));
+    let lat_matches_rim = (circle.center - plane.origin).dot(plane.normal()).abs() <= tol.len * 4.0
+        && lat_axis.dot(plane.normal()).abs() >= 1.0 - 1e-6
+        && circle.normal().dot(lat_axis).abs() >= 1.0 - 1e-6
+        && match lat_geom {
+            SurfaceGeom::Cylinder(cylinder) => {
+                (cylinder.radius - rim_radius).abs() <= tol.len * 4.0
+            }
+            SurfaceGeom::Cone(cone) => {
+                let (uv, distance) = cone.closest_point(
+                    brep.vertex(edge_ref.v0)
+                        .ok_or(FilletError::DanglingReference)?
+                        .point,
+                );
+                distance <= tol.len * 4.0
+                    && (uv.y * cone.half_angle.cos() - rim_radius).abs() <= tol.len * 4.0
+            }
+            _ => false,
+        };
+    if !lat_matches_rim {
+        return Err(scope_fail(lat_index));
     }
-    let axis_rel = circle.center - cyl_surf.origin;
-    let axis_off = axis_rel - cyl_surf.axis * axis_rel.dot(cyl_surf.axis);
+    let axis_rel = circle.center - lat_origin;
+    let axis_off = axis_rel - lat_axis * axis_rel.dot(lat_axis);
     if axis_off.length() > tol.len * 4.0 {
-        return Err(scope_fail(cyl_index));
+        return Err(scope_fail(lat_index));
     }
 
     let rim_vertex = edge_ref.v0;
@@ -1091,7 +1117,7 @@ fn fillet_rim_edge(
         .point;
     let seam_radial = rim_point - circle.center;
     if (seam_radial.length() - rim_radius).abs() > tol.len * 4.0 {
-        return Err(scope_fail(cyl_index));
+        return Err(scope_fail(lat_index));
     }
     let e_r_seam = seam_radial
         .normalized()
@@ -1104,20 +1130,19 @@ fn fillet_rim_edge(
     } else {
         -plane.normal()
     };
-    let a_out = if cyl_surf.axis.dot(cap_out) >= 0.0 {
-        cyl_surf.axis
+    let a_out = if lat_axis.dot(cap_out) >= 0.0 {
+        lat_axis
     } else {
-        -cyl_surf.axis
+        -lat_axis
     };
-    let cyl_geom = SurfaceGeom::Cylinder(cyl_surf);
-    let cyl_uv = cyl_geom
+    let lat_uv = lat_geom
         .invert(rim_point)
-        .unwrap_or_else(|| cyl_geom.closest_point(rim_point).0);
-    let cyl_surf_normal = cyl_geom.normal(cyl_uv).ok_or(FilletError::DegenerateEdge)?;
-    let cyl_out = if cyl_face.same_sense {
-        cyl_surf_normal
+        .unwrap_or_else(|| lat_geom.closest_point(rim_point).0);
+    let lat_surf_normal = lat_geom.normal(lat_uv).ok_or(FilletError::DegenerateEdge)?;
+    let lat_out = if lat_face.same_sense {
+        lat_surf_normal
     } else {
-        -cyl_surf_normal
+        -lat_surf_normal
     };
     let rim_sense = |face_index: usize| -> Result<bool, FilletError> {
         let face = &brep.faces[face_index];
@@ -1139,7 +1164,7 @@ fn fillet_rim_edge(
         found.ok_or(FilletError::DegenerateEdge)
     };
     let cap_sense = rim_sense(cap_index)?;
-    let lat_sense = rim_sense(cyl_index)?;
+    let lat_sense = rim_sense(lat_index)?;
     let tangent_dir = circle
         .derivative(edge_ref.t0)
         .normalized()
@@ -1148,11 +1173,11 @@ fn fillet_rim_edge(
         .cross(if cap_sense { tangent_dir } else { -tangent_dir })
         .normalized()
         .ok_or(FilletError::DegenerateEdge)?;
-    let inward_lat = cyl_out
+    let inward_lat = lat_out
         .cross(if lat_sense { tangent_dir } else { -tangent_dir })
         .normalized()
         .ok_or(FilletError::DegenerateEdge)?;
-    let step_cap = inward_cap.dot(cyl_out);
+    let step_cap = inward_cap.dot(lat_out);
     let step_lat = inward_lat.dot(cap_out);
     if step_cap.abs() <= tol.ang || step_lat.abs() <= tol.ang {
         return Err(FilletError::DegenerateEdge);
@@ -1165,20 +1190,49 @@ fn fillet_rim_edge(
         return Err(FilletError::NonConvex);
     };
     let ic_dot = inward_cap.dot(e_r_seam);
-    let il_dot = inward_lat.dot(a_out);
-    if ic_dot.abs() < 0.5 || il_dot.abs() < 0.5 {
+    // The cap inward direction is purely radial; the lateral inward
+    // direction (the generatrix) lies in the meridian plane, so it has
+    // no component along the rim tangent. (For a cylinder it is purely
+    // axial; for a cone it also has a radial component.)
+    if ic_dot.abs() < 0.5 || inward_lat.dot(tangent_dir).abs() > 1e-6 {
         return Err(FilletError::DegenerateEdge);
     }
-    let ic = if ic_dot > 0.0 { 1.0 } else { -1.0 };
-    let il = if il_dot > 0.0 { 1.0 } else { -1.0 };
 
-    // Tangent circles and the torus centre.
-    let cap_tangent_radius = rim_radius + ic * radius;
-    if cap_tangent_radius <= tol.len {
+    // Tangent circles and the torus centre, from the meridian plane:
+    // the arc centre sits at signed distance `s*radius` from the cap
+    // plane and from the lateral surface, with `s = -1` on the material
+    // side (convex) and `s = +1` on the empty side (reflex). Writing
+    // the centre's (radial, axial-outward) coordinates as
+    // `(rho_c, za_c)` relative to the rim circle centre, the cap
+    // equation gives `za_c = s*radius` and the lateral equation
+    // `(centre - rim_point) . lat_out = s*radius` then gives `rho_c`.
+    // For a cylinder `lat_out` is purely radial, so this reduces to
+    // `rho_c = R + ic*radius` and `za_c = il*radius`; for a cone the
+    // radial component of `lat_out` (set by the generatrix angle)
+    // shifts both.
+    let s = if reflex { 1.0 } else { -1.0 };
+    let lo_r = lat_out.dot(e_r_seam);
+    let lo_z = lat_out.dot(a_out);
+    if lo_r.abs() <= tol.ang {
+        return Err(FilletError::DegenerateEdge);
+    }
+    let za_centre = s * radius;
+    let major = rim_radius + (s * radius - za_centre * lo_z) / lo_r;
+    if major <= tol.len {
         return Err(FilletError::RadiusTooLarge { radius });
     }
-    let torus_centre = circle.center + a_out * (il * radius);
-    let major = cap_tangent_radius;
+    let cap_tangent_radius = major;
+    let torus_centre = circle.center + a_out * za_centre;
+    let arc_centre = torus_centre + e_r_seam * major;
+    let cap_tangent_point = circle.center + e_r_seam * cap_tangent_radius;
+    let lat_tangent_point = arc_centre - lat_out * (s * radius);
+    let lat_tangent_radius = (lat_tangent_point - circle.center).dot(e_r_seam);
+    let lat_centre = circle.center + a_out * (lat_tangent_point - circle.center).dot(a_out);
+    let cap_tangent_distance = (cap_tangent_point - rim_point).dot(inward_cap);
+    let lat_tangent_distance = (lat_tangent_point - rim_point).dot(inward_lat);
+    if !(cap_tangent_distance > tol.len) || !(lat_tangent_distance > tol.len) {
+        return Err(FilletError::DegenerateEdge);
+    }
 
     // Seam edges incident to the rim vertex, by owning face. Their rim
     // endpoint moves to the owning face's tangent vertex; any other
@@ -1217,7 +1271,7 @@ fn fillet_rim_edge(
         };
         let sub = if owners.as_slice() == [cap_index] {
             RimSub::Cap
-        } else if owners.as_slice() == [cyl_index] {
+        } else if owners.as_slice() == [lat_index] {
             RimSub::Lat
         } else {
             return Err(FilletError::DegenerateEdge);
@@ -1250,7 +1304,7 @@ fn fillet_rim_edge(
         seam_sub.insert(this_edge, sub);
     }
     if let Some(extent) = cap_seam_extent {
-        if !(extent > radius + tol.len) {
+        if !(extent > cap_tangent_distance + tol.len) {
             return Err(FilletError::RadiusTooLarge { radius });
         }
     } else {
@@ -1310,7 +1364,7 @@ fn fillet_rim_edge(
         }
     }
     match lat_seam_extent {
-        Some(extent) if extent > radius + tol.len => {}
+        Some(extent) if extent > lat_tangent_distance + tol.len => {}
         Some(_) => return Err(FilletError::RadiusTooLarge { radius }),
         None => return Err(FilletError::DegenerateEdge),
     }
@@ -1321,32 +1375,43 @@ fn fillet_rim_edge(
         .iter()
         .position(|shell| {
             shell.faces.contains(&FaceId(cap_index as u32))
-                && shell.faces.contains(&FaceId(cyl_index as u32))
+                && shell.faces.contains(&FaceId(lat_index as u32))
         })
         .ok_or(FilletError::DegenerateEdge)?;
 
     // Rebuild all faces with substituted edges. Vertices other than the
     // rim vertex clone by identity; the rim vertex splits into the two
     // tangent vertices.
-    let cap_tangent_point = circle.center + e_r_seam * cap_tangent_radius;
-    let lat_tangent_point = torus_centre + e_r_seam * rim_radius;
-    let meridian_centre = torus_centre + e_r_seam * major;
+    // The meridian arc from the cap tangent point to the lateral
+    // tangent point about the arc centre; its sweep is the angle
+    // between the two radius directions (90 degrees for a cylinder,
+    // the supplement of the wedge angle for a cone).
+    let meridian_centre = arc_centre;
+    let u_dir = (cap_tangent_point - meridian_centre) / radius;
+    let w_dir = (lat_tangent_point - meridian_centre) / radius;
+    let sweep_dot = u_dir.dot(w_dir).clamp(-1.0, 1.0);
+    let v_dir = (w_dir - u_dir * sweep_dot)
+        .normalized()
+        .ok_or(FilletError::DegenerateEdge)?;
+    let sweep = sweep_dot.acos();
+    if !(sweep > tol.ang) {
+        return Err(FilletError::DegenerateEdge);
+    }
     let meridian_circle = Circle {
         center: meridian_centre,
-        u_axis: a_out * (-il),
-        v_axis: e_r_seam * (-ic),
+        u_axis: u_dir,
+        v_axis: v_dir,
         radius,
     };
     if (meridian_circle.eval(0.0) - cap_tangent_point).length() > tol.len * 4.0
-        || (meridian_circle.eval(std::f64::consts::FRAC_PI_2) - lat_tangent_point).length()
-            > tol.len * 4.0
+        || (meridian_circle.eval(sweep) - lat_tangent_point).length() > tol.len * 4.0
     {
         return Err(FilletError::DegenerateEdge);
     }
     let torus =
         Torus::new(torus_centre, a_out, major, radius).ok_or(FilletError::DegenerateEdge)?;
     let torus_geom = SurfaceGeom::Torus(torus);
-    let mid_arc = meridian_circle.eval(std::f64::consts::FRAC_PI_4);
+    let mid_arc = meridian_circle.eval(sweep * 0.5);
     let rel_mid = (mid_arc - meridian_centre)
         .normalized()
         .ok_or(FilletError::DegenerateEdge)?;
@@ -1377,10 +1442,10 @@ fn fillet_rim_edge(
         tol.len,
     );
     let lat_curve_id = builder.add_curve(CurveGeom::Circle(Circle {
-        center: torus_centre,
+        center: lat_centre,
         u_axis: circle.u_axis,
         v_axis: circle.v_axis,
-        radius: rim_radius,
+        radius: lat_tangent_radius,
     }));
     let lat_tangent_edge = builder.add_edge(
         lat_curve_id,
@@ -1396,7 +1461,7 @@ fn fillet_rim_edge(
         cap_vertex,
         lat_vertex,
         0.0,
-        std::f64::consts::FRAC_PI_2,
+        sweep,
         tol.len,
     );
     let torus_surface = builder.add_surface(torus_geom);
@@ -1432,7 +1497,7 @@ fn fillet_rim_edge(
                 let new_edge = if coedge.edge == edge {
                     if face_index == cap_index {
                         cap_tangent_edge
-                    } else if face_index == cyl_index {
+                    } else if face_index == lat_index {
                         lat_tangent_edge
                     } else {
                         return Err(FilletError::DegenerateEdge);
@@ -1552,9 +1617,10 @@ fn fillet_rim_edge(
 /// endpoints.
 ///
 /// A full circular rim edge between one planar cap and one cylindrical
-/// face whose axis is perpendicular to the cap plane through the circle
-/// centre is filleted instead with a torus patch (see the module docs);
-/// the straight-edge rules above then apply in cross-section.
+/// or conical face whose axis is perpendicular to the cap plane through
+/// the circle centre is filleted instead with a torus patch (see the
+/// module docs); the straight-edge rules above then apply in
+/// cross-section.
 ///
 /// # Errors
 ///
@@ -1579,7 +1645,7 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     // Adjacent faces through the edge's coedges, in face order. Planarity is
     // checked before the count and straightness so curved-face edges report
     // the face problem rather than the curve — except the supported
-    // plane/cylinder rim configuration, which is dispatched first.
+    // plane/cylinder/cone rim configuration, which is dispatched first.
     let mut adjacent_indices: Vec<usize> = Vec::new();
     for (index, face) in brep.faces.iter().enumerate() {
         for &loop_id in &face.loops {
@@ -1597,15 +1663,15 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     if adjacent_indices.len() == 2 {
         if let Some(CurveGeom::Circle(circle)) = brep.curve(edge_ref.curve).copied() {
             let mut planes = 0usize;
-            let mut cylinders = 0usize;
+            let mut laterals = 0usize;
             for &index in &adjacent_indices {
                 match brep.surface(brep.faces[index].surface) {
                     Some(SurfaceGeom::Plane(_)) => planes += 1,
-                    Some(SurfaceGeom::Cylinder(_)) => cylinders += 1,
+                    Some(SurfaceGeom::Cylinder(_) | SurfaceGeom::Cone(_)) => laterals += 1,
                     _ => {}
                 }
             }
-            if planes == 1 && cylinders == 1 {
+            if planes == 1 && laterals == 1 {
                 return fillet_rim_edge(brep, edge, radius, tol, &adjacent_indices, circle);
             }
         }
@@ -3055,12 +3121,214 @@ mod tests {
         );
     }
 
+    /// Pappus volume of one external cone-rim corner region: in the
+    /// (radial, cap-outward axial) cross-section, the region bounded by
+    /// the cap segment from the rim `(R, 0)` to the cap tangent point,
+    /// the fillet arc of radius `r`, and the lateral segment back along
+    /// the cone generatrix direction `(vr, vz)` (unit; `u = (ur, 0)`
+    /// with `ur = ±1` is the cap inward direction). The wedge angle
+    /// is `phi = acos(u . v)`, the tangent distance along either face
+    /// is `r / tan(phi/2)`, and the arc centre lies on the wedge
+    /// bisector at distance `r / sin(phi/2)` from the rim. The first
+    /// radial moment `∫∫ x dA` is evaluated exactly as the boundary
+    /// integral `∮ x²/2 dy` (the cap segment contributes nothing, the
+    /// arc has a closed-form antiderivative in its polar angle, the
+    /// closing segment is a quadratic), and the revolved volume is
+    /// `2*pi` times that moment (Pappus).
+    fn cone_rim_corner_volume(rim_radius: f64, ur: f64, vr: f64, vz: f64, radius: f64) -> f64 {
+        let r = radius;
+        let phi = (ur * vr).acos();
+        let tangent = r / (phi * 0.5).tan();
+        let p_cap = (rim_radius + ur * tangent, 0.0);
+        let p_lat = (rim_radius + vr * tangent, vz * tangent);
+        let bis_len = ((ur + vr) * (ur + vr) + vz * vz).sqrt();
+        let centre_dist = r / (phi * 0.5).sin();
+        let centre = (
+            rim_radius + (ur + vr) / bis_len * centre_dist,
+            vz / bis_len * centre_dist,
+        );
+        // Arc contribution, polar angle from the cap tangent point to
+        // the lateral tangent point along the minor sweep.
+        let a_cap = (p_cap.1 - centre.1).atan2(p_cap.0 - centre.0);
+        let a_lat = (p_lat.1 - centre.1).atan2(p_lat.0 - centre.0);
+        let delta = (a_lat - a_cap + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+            - std::f64::consts::PI;
+        let arc_antiderivative = |theta: f64| {
+            let sin = theta.sin();
+            r * 0.5
+                * (centre.0 * centre.0 * sin
+                    + 2.0 * centre.0 * r * (theta * 0.5 + (2.0 * theta).sin() * 0.25)
+                    + r * r * (sin - sin * sin * sin / 3.0))
+        };
+        let arc_moment = arc_antiderivative(a_cap + delta) - arc_antiderivative(a_cap);
+        // Closing straight segment p_lat -> rim point.
+        let seg_moment = (0.0 - p_lat.1)
+            * 0.5
+            * (p_lat.0 * p_lat.0 + p_lat.0 * rim_radius + rim_radius * rim_radius)
+            / 3.0;
+        2.0 * std::f64::consts::PI * (arc_moment + seg_moment).abs()
+    }
+
+    #[test]
+    fn cone_top_rim_fillet_removes_the_torus_corner() {
+        // `cone_brep(5, 3, 10)`: r1 = 5 (bottom), r2 = 3 (top, z = 10).
+        let brep = plumb_topo::cone_brep(5.0, 3.0, 10.0).expect("cone");
+        let original = std::f64::consts::PI * 10.0 / 3.0 * (25.0 + 15.0 + 9.0);
+        assert!((volume(&brep) - original).abs() / original < 1e-9);
+        let edge = find_rim_edge(&brep, Vec3::new(0.0, 0.0, 10.0), 3.0);
+        let slant = 104.0_f64.sqrt();
+        let radius = 1.0;
+        let result = fillet_edge(&brep, edge, radius, Tol::STANDARD).expect("cone rim fillet");
+        validate(&result).expect("result must validate");
+        // Top rim generatrix into the face: outward radial component
+        // +2/slant, cap-outward (+Z) component -10/slant.
+        let expected =
+            original - cone_rim_corner_volume(3.0, -1.0, 2.0 / slant, -10.0 / slant, radius);
+        let actual = volume(&result);
+        assert!(
+            (actual - expected).abs() / expected < 1e-6,
+            "{actual} vs {expected}"
+        );
+        assert!(actual < original, "cone rim fillet must remove material");
+        assert!(
+            result
+                .surfaces
+                .iter()
+                .any(|surface| matches!(surface, SurfaceGeom::Torus(_))),
+            "cone rim fillet face must be a torus"
+        );
+        let tol = Tol::new(1e-3, plumb_math::TOL_ANG); // numeric-const: coarse tolerance keeps the test fast
+        let mesh = tessellate(&result, tol).expect("tessellate");
+        assert!(
+            mesh.is_watertight(),
+            "filleted tessellation must be watertight"
+        );
+        // Tangent distance (r * cot(phi/2) ≈ 0.82r) past the cap
+        // (radius 3) is rejected outright.
+        assert!(matches!(
+            fillet_edge(&brep, edge, 5.0, Tol::STANDARD),
+            Err(FilletError::RadiusTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn cone_bottom_rim_fillet_removes_the_torus_corner() {
+        let brep = plumb_topo::cone_brep(5.0, 3.0, 10.0).expect("cone");
+        let original = std::f64::consts::PI * 10.0 / 3.0 * (25.0 + 15.0 + 9.0);
+        let edge = find_rim_edge(&brep, Vec3::ZERO, 5.0);
+        let slant = 104.0_f64.sqrt();
+        let radius = 1.0;
+        let result = fillet_edge(&brep, edge, radius, Tol::STANDARD).expect("cone rim fillet");
+        validate(&result).expect("result must validate");
+        // Bottom rim: generatrix into the face points up and inward —
+        // radial -2/slant, cap-outward (-Z) component -10/slant.
+        let expected =
+            original - cone_rim_corner_volume(5.0, -1.0, -2.0 / slant, -10.0 / slant, radius);
+        let actual = volume(&result);
+        assert!(
+            (actual - expected).abs() / expected < 1e-6,
+            "{actual} vs {expected}"
+        );
+        assert!(actual < original, "cone rim fillet must remove material");
+        assert!(matches!(
+            fillet_edge(&brep, edge, 5.0, Tol::STANDARD),
+            Err(FilletError::RadiusTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn conical_bore_rim_fillet_removes_material_at_the_hole_mouth() {
+        // A tube with a conical bore (bore widening from radius 2 to
+        // radius 3 at the top), revolved about Y: cap inward is
+        // +radial, cone generatrix into the face is
+        // (-1, -10)/sqrt(101), so this convex rim loses its corner.
+        let profile = [
+            Vec2::new(2.0, 0.0),
+            Vec2::new(5.0, 0.0),
+            Vec2::new(5.0, 10.0),
+            Vec2::new(3.0, 10.0),
+        ];
+        let brep = crate::revolve::revolve_wire(&profile, Tol::STANDARD).expect("tube");
+        let edge = find_rim_edge(&brep, Vec3::new(0.0, 10.0, 0.0), 3.0);
+        let radius = 0.5;
+        let result = fillet_edge(&brep, edge, radius, Tol::STANDARD).expect("conical bore fillet");
+        validate(&result).expect("result must validate");
+        let slant = 101.0_f64.sqrt();
+        let original = std::f64::consts::PI * (25.0 * 10.0 - 10.0 / 3.0 * (4.0 + 6.0 + 9.0));
+        let expected =
+            original - cone_rim_corner_volume(3.0, 1.0, -1.0 / slant, -10.0 / slant, radius);
+        let actual = volume(&result);
+        assert!(
+            (actual - expected).abs() / expected < 1e-6,
+            "{actual} vs {expected}"
+        );
+        assert!(
+            actual < original,
+            "conical bore fillet must remove material"
+        );
+        assert!(
+            result
+                .surfaces
+                .iter()
+                .any(|surface| matches!(surface, SurfaceGeom::Torus(_))),
+            "conical bore fillet face must be a torus"
+        );
+        let tol = Tol::new(1e-3, plumb_math::TOL_ANG); // numeric-const: coarse tolerance keeps the test fast
+        let mesh = tessellate(&result, tol).expect("tessellate");
+        assert!(
+            mesh.is_watertight(),
+            "filleted tessellation must be watertight"
+        );
+    }
+
+    #[test]
+    fn cone_shoulder_rim_round_adds_the_torus_corner() {
+        // Reflex cone analogue of the cylinder shoulder test: the boss
+        // above the shoulder (y = 3, radius 3) is a cone frustum
+        // narrowing to radius 2 at y = 10. Cap inward is +radial and
+        // the cone generatrix into the boss is (-1, 7)/sqrt(50), so
+        // the round adds the corner region.
+        let profile = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(5.0, 0.0),
+            Vec2::new(5.0, 3.0),
+            Vec2::new(3.0, 3.0),
+            Vec2::new(2.0, 10.0),
+            Vec2::new(0.0, 10.0),
+        ];
+        let brep = crate::revolve::revolve_wire(&profile, Tol::STANDARD).expect("shaft");
+        let edge = find_rim_edge(&brep, Vec3::new(0.0, 3.0, 0.0), 3.0);
+        let radius = 0.5;
+        let result = fillet_edge(&brep, edge, radius, Tol::STANDARD).expect("cone shoulder round");
+        validate(&result).expect("result must validate");
+        let slant = 50.0_f64.sqrt();
+        // Original: radius-5 flange to y = 3 plus the cone boss frustum.
+        let original = std::f64::consts::PI * (25.0 * 3.0 + 7.0 / 3.0 * (9.0 + 6.0 + 4.0));
+        let expected =
+            original + cone_rim_corner_volume(3.0, 1.0, -1.0 / slant, 7.0 / slant, radius);
+        let actual = volume(&result);
+        assert!(
+            (actual - expected).abs() / expected < 1e-6,
+            "{actual} vs {expected}"
+        );
+        assert!(actual > original, "cone shoulder round must add material");
+        assert!(
+            result
+                .surfaces
+                .iter()
+                .any(|surface| matches!(surface, SurfaceGeom::Torus(_))),
+            "cone shoulder round face must be a torus"
+        );
+    }
+
     #[test]
     fn non_planar_adjacent_face_is_rejected() {
-        // A cone rim: plane cap plus a conical (non-planar, and not the
-        // supported cylindrical) face. The curved face is reported
+        // A sphere rim: two spherical (non-planar, and not the supported
+        // cylindrical/conical) faces. The curved face is reported
         // first, as before, even though the edge is not straight either.
-        let brep = plumb_topo::cone_brep(2.0, 3.0, 4.0).expect("cone");
+        // (`cylinder_brep` and `cone_brep` rims are *not* rejected any
+        // more: they are the supported rim configurations tested above.)
+        let brep = plumb_topo::sphere_brep(2.0).expect("sphere");
         let mut rim = None;
         for (index, edge) in brep.edges.iter().enumerate() {
             let curve = &brep.curves[edge.curve.index()];
