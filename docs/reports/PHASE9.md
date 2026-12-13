@@ -1,6 +1,6 @@
 # Phase 9 report — structured-grid tessellation, mesh-volume audit, viewer
 
-**Date:** 2026-12-13 (retroactive report at HEAD `fc23f95`) · **Status:** hardening ongoing. Structured-grid and sphere-pole tessellation, the primitive mesh-volume audit, fused mass integration, and the WASM viewer paths below are implemented at this HEAD; a partial-period torus-patch defect is pinned as a known defect, stitch performance work is in flight with no verified numbers at this HEAD, and one supplied timing figure could not be verified (flagged below). Numbers cited are from commit messages, code comments, or test files at this HEAD unless marked unverified.
+**Date:** 2026-12-13 (retroactive report originally at HEAD `fc23f95`; refreshed 2026-12-14 at HEAD `686608c`) · **Status:** hardening ongoing. Structured-grid and sphere-pole tessellation, the primitive mesh-volume audit, fused mass integration, the WASM viewer paths, the stitch junction-grid speedup (`e991d63`), and the partial-period torus-wedge fix (`5d0ce34`) below are implemented at this HEAD. One supplied timing figure (7.7s box fillet) still could not be verified (flagged below). Numbers cited are from commit messages, code comments, or test files at HEAD `686608c` unless marked unverified.
 
 ## What shipped
 
@@ -16,20 +16,26 @@ carries a Phase 8 subject but lands the sphere-pole half of this work):
 | `dc061d5` | Phase 9: fuse mass-per-sample integrations (bit-identical, ~1.6x faster) |
 | `4b86307` | Phase 8: sphere pole structured grid tessellation |
 | `fc23f95` | Phase 9: arrangement-shape tessellation audit tests |
+| `e991d63` | Phase 9: stitch junction grid built once + stamp-array cell dedup (bit-identical) |
+| `5d0ce34` | Phase 9: partial-period structured grid for rectangle faces (torus wedge fixed) |
 
 ### Structured-grid tessellation: full-period faces (`crates/topo/src/tessellate.rs`)
 
 `tessellate` tries, for single-loop curved faces, `structured_grid` first and
-`sphere_pole_grid` second, falling back to the zip + refiner path
-(`tessellate.rs:129-137`). `structured_grid` (docs at `tessellate.rs:919-935`)
-handles faces whose unwrapped loop is a **full-period parameter rectangle**:
+`sphere_pole_grid` second, falling back to the zip + refiner path.
+`structured_grid` (`tessellate.rs:941` at HEAD) handles faces whose unwrapped
+loop is a **full-period parameter rectangle**:
 a torus face (both parameters periodic), a torus patch (e.g. a rim fillet),
 or a cylinder/cone lateral (`u` a full period within 0.999–1.001× the period,
 `v` bounded or full). Detection is purely from the unwrapped loop: full
 period in the periodic dimension(s) and every loop point on the rectangle
 perimeter, with all four corners present and no pole/apex (degenerate
 parameter metric) on the loop — otherwise it returns `None` and the existing
-path keeps the face. Boundary segments shared with neighbouring faces are
+path keeps the face. Partial-period rectangles (no full-period span) are
+delegated by `structured_grid` to `partial_rectangle_grid`
+(`tessellate.rs:1239`, added by `5d0ce34`; see below), except
+**v-full-only rectangles, which remain on the zip + refiner fallback**.
+Boundary segments shared with neighbouring faces are
 preserved exactly: grid lines include all sample parameters of external
 (non-seam) sides, with fan/zip transition strips where the two external
 sides sample their shared edges differently; periodic seam sides use
@@ -41,7 +47,24 @@ caller's `snap_coincident`. Spacing targets the full `tol.len` sagitta
 (was 24–99% off); rotated cylinder 1020 triangles (was ~1M) at 0.01% volume
 error.
 
-### Sphere pole grid (`4b86307`, `tessellate.rs:1202-1229`)
+### Partial-period rectangle grid: torus wedge FIXED (`5d0ce34`, `partial_rectangle_grid`)
+
+`5d0ce34` removes the full-period-`u` requirement for partial rectangles:
+when `u` is not a full period, `structured_grid` delegates to
+`partial_rectangle_grid`, which builds a frame + inset-sparse-interior grid
+mirroring `sphere_pole_grid` (exact external boundary sample parameters are
+preserved on every side, since a partial rectangle has no seam side of its
+own). A **v-full-only** rectangle (seam in `v` rather than `u`) still returns
+`None` and keeps the zip + refiner fallback — that remains a known limit
+(see Known limits). The commit records (commit claim, `5d0ce34` message):
+torus wedge tessellation **363k tris / not watertight → 5.5k tris /
+watertight, volume rel. err 5.5e-4 @1e-3; full-period path byte-identical**.
+The previously ignored test `case_b_torus_patch_wedge_tessellates`
+(`tessellate.rs:2691` at HEAD) is now un-ignored and asserts watertight,
+valid, within 1% at both audit tolerances, with a sane coarse-tolerance
+triangle count.
+
+### Sphere pole grid (`4b86307`)
 
 `sphere_pole_grid` handles the complementary shape: a sphere face whose loop
 is a **partial-period parameter rectangle with one collapsed pole edge** (a
@@ -89,23 +112,37 @@ panel count retained (panels clamped 8–256, panel width at most π/4).
 inside stitch's `validate` dominated arrangement booleans (550-case suite:
 110s → 63s) — a commit-recorded measurement, not re-run for this report.
 
-### Stitch performance: in flight, no numbers verified at HEAD
+### Stitch performance: junction grid landed (`e991d63`, `crates/ops/src/bsp.rs`)
 
-Stitch (`crates/ops/src/bsp.rs:563-737`, `stitch` + `Welder` +
-`resolve_t_junctions`) is the polygon-to-B-rep assembly every boolean,
-fillet and chamfer result passes through, and it ends with a full
-`validate` of the stitched B-rep. At this HEAD what exists in the code is:
-a spatial-hash `Welder` (cell = tolerance, deterministic lookup order) and,
-in `resolve_t_junctions_once`, a spatial grid (cell = 256×tol) gathering
-T-junction candidates when the welded set exceeds 8192 ids, with candidate
-sort/dedup so hash order cannot leak into output; junction insertion
-iterates to a fixed point with a 64-pass safety valve. **No timing figures
-for stitch itself appear in `bsp.rs` at this HEAD, and no stitch-speedup
-commit is in the Phase 9 log.** Stitch performance work is stated to be in
-flight by a parallel agent; this report therefore claims no stitch numbers.
-The only verified performance figure adjacent to stitch is the `dc061d5`
-mass-fusion profile above (the cost was `mass_properties` called from
-stitch's `validate`, not the stitch algorithm itself).
+Stitch (`bsp.rs:563`, `stitch` + `Welder` + `resolve_t_junctions`) is the
+polygon-to-B-rep assembly every boolean, fillet and chamfer result passes
+through, and it ends with a full `validate` of the stitched B-rep.
+`git log --oneline --grep="stitch"` finds the speedup commit
+`e991d63` ("Phase 9: stitch junction grid built once + stamp-array cell
+dedup (bit-identical)"). It adds `JunctionGrid` (`bsp.rs:811`): the
+T-junction spatial grid is built once and reused across rings/passes
+(welder points are immutable after welding), the per-edge `BTreeSet`
+candidate dedup is replaced by generation stamps, and the outer ring is
+no longer resolved twice. Bit-identity is the safety claim: the commit
+message records **corpus volumes byte-identical**.
+
+Recorded timings (corpus cases; before → after):
+
+| Case | Before | After |
+|---|---|---|
+| C1/000550 | 154.5s | 81.7s |
+| C1/000675 | 20.1s | 15.7s |
+| C1/001750 | 61.6s | 42.8s |
+| C1/000467 | 23.5s | 18.0s |
+
+Provenance: the 000550 pair, the byte-identical claim, and "total subset
+−39%" are verbatim in the `e991d63` commit message (verified via
+`git show e991d63`). The 000675 / 001750 / 000467 pairs were supplied with
+this refresh from the stitch agent report; they do not appear in the
+commit message, the tree, or `git log --all` message search at HEAD —
+flagged here as agent-reported, not in-repo verified. The earlier
+adjacent gain remains the `dc061d5` mass-fusion profile above (the cost
+was `mass_properties` called from stitch's `validate`).
 
 ### Viewer: primitives, booleans, dress-up via WASM (`crates/wasm/src/lib.rs`, `web/src/`)
 
@@ -149,12 +186,14 @@ fillet; the B-rep assembly is at standard tolerance even though the preview
 mesh is coarse.
 
 **Unverified figure (flagged, not asserted):** a "7.7s" box-fillet viewer
-probe time was supplied to this report as coming from these docs. It does
-not exist there at this HEAD — grep for `7.7` / "seconds" over
-`crates/wasm/src/lib.rs` (and `7.7s` over the full tree and git history)
-finds no such text; the only timing language in the docs is the qualitative
-cost note above. This report therefore does **not** claim a 7.7s figure.
-If a probe measured it, the probe output is not in the tree at `fc23f95`.
+probe time was supplied to this report as coming from these docs. Re-grep
+at HEAD `686608c` still finds no evidence: `git grep '7\.7' HEAD` excluding
+this report hits only STEP corpus binaries and unrelated reference numbers
+in `eval/results/*.json`; `git log --all -S '7.7s'` hits only `0f0a085`
+(the commit that created this report). The only timing language in the
+viewer docs is the qualitative cost note above. This report therefore
+does **not** claim a 7.7s figure. If a probe measured it, the probe output
+is not in the tree or git history at `686608c`.
 
 ## Verification
 
@@ -168,37 +207,45 @@ $ cargo test --release -p plumb-topo arrangement_shape_tests
 ```
 
 - Arrangement-shape audit (`fc23f95`, `arrangement_shape_tests`,
-  `tessellate.rs:1854-2305`): hand-built sphere-octant (Case A), hollow
+  `tessellate.rs:2258` at HEAD): hand-built sphere-octant (Case A), hollow
   tube (Case C) and torus wedge (Case B) solids, each first validated
   against analytic mass (<1e-6), then tessellated at 1e-3/1e-4 asserting
-  watertight + mesh-valid + signed volume within 1%.
+  watertight + mesh-valid + signed volume within 1%. Case B's wedge test
+  (`case_b_torus_patch_wedge_tessellates`, `tessellate.rs:2691`) is
+  un-ignored since `5d0ce34`.
+- Stitch commit verified in-repo: `git log --oneline --grep="stitch"`
+  lists `e991d63`; its message records the 000550 timing pair,
+  byte-identical corpus volumes, and total-subset −39%.
+- C3 cross-reference (no C3 figures were in the earlier version of this
+  report, so none needed correcting here): `345807f` ("Phase 8: correct
+  C3 manifest reference for cylinder_minus_sphere (OCCT recomputed)")
+  flips that file `MassMismatch → Imports`; `docs/C3.md` at HEAD records
+  **C3 now 25/25** imported, validator-valid, and mass within 1e-6 of OCCT.
 - Primitive sweep/audit (`primitives.rs`): the <1% assertions above,
   including rotated variants.
 
 ## Known limits
 
-- **KNOWN DEFECT — partial-period torus wedge.** `structured_grid` requires
-  a full period in `u`, so a torus patch spanning only part of a period
-  (e.g. the arrangement shape ops would produce for a torus clipped by
-  three planes: azimuthal wedge `0 ≤ u ≤ π/2`, slab `|z| ≤ r·sin(π/4)`)
-  falls back to the zip + refiner path, which mishandles partial-period
-  torus rectangles. Pinned at this HEAD as the ignored test
-  `case_b_torus_patch_wedge_tessellates` (`tessellate.rs:2295-2304`) with
-  probe numbers (2026-12-13, in the `#[ignore]` reason): full solid 363k
-  triangles, not watertight, +7.1% volume at 1e-3; 1.48M triangles, −26%
-  at 1e-4; outer patch alone 332k triangles at 1e-3, inner patch degenerate
-  triangles. The wedge solid itself validates and its exact mass matches
-  analytic (`case_b_torus_patch_wedge_validates`, not ignored) — the defect
-  is tessellation-only. Desired behaviour once a patch path covers
-  partial-period torus rectangles: watertight, valid, within 1% at both
-  audit tolerances. **Not fixed at this HEAD.**
+- **FIXED — partial-period torus wedge (`5d0ce34`).** Previously
+  `structured_grid` required a full period in `u`, so a torus patch
+  spanning only part of a period (azimuthal wedge `0 ≤ u ≤ π/2`, slab
+  `|z| ≤ r·sin(π/4)`) fell back to the zip + refiner path, which produced
+  363k triangles, not watertight, +7.1% volume at 1e-3 (1.48M tris, −26%
+  at 1e-4). `partial_rectangle_grid` now covers partial-period rectangles:
+  **5.5k tris, watertight, volume rel. err 5.5e-4 @1e-3** (commit claim),
+  full-period path byte-identical, and
+  `case_b_torus_patch_wedge_tessellates` is un-ignored.
+- **Remaining limit — v-full-only rectangles.** A partial-period rectangle
+  whose seam is in `v` (full period in `v`, bounded in `u`) still returns
+  `None` from `structured_grid` and keeps the zip + refiner fallback
+  (`tessellate.rs`, `if v_full { return None; }` in the `!u_full` branch).
 - **Other faces keep the zip + refiner path**, including
   full-period sphere faces and any loop that fails the rectangle/perimeter
   detection; structured grids over 4M points are refused and fall back.
-- **Stitch performance is unverified at this HEAD** (see above): spatial
-  hashing exists in `bsp.rs`, but no timing numbers are in the tree and
-  stitch-speedup work is in flight elsewhere. The verified adjacent gain
-  is mass fusion (~1.6×, bit-identical, `dc061d5`).
+- **Stitch timings partially in-repo verified** (see Stitch section):
+  000550/bit-identical/−39% are in the `e991d63` commit message; the
+  000675, 001750 and 000467 pairs are agent-reported only. The verified
+  adjacent gain is mass fusion (~1.6×, bit-identical, `dc061d5`).
 - **Viewer dress-up caveats:** sphere/torus dress-up unsupported; box
   fillets limited to the four upright edges (no corner patches); straight
   fillet assembly at standard tolerance is the slow path (qualitative doc
@@ -206,3 +253,23 @@ $ cargo test --release -p plumb-topo arrangement_shape_tests
   meshes are coarse (2e-3 relative), so viewer output is not kernel-
   tolerance geometry. The TypeScript fallback cannot dress up at all and
   approximates booleans as solid A.
+
+## Phase 9 exit-criteria status
+
+Exit criteria below are this report's synthesis of the Phase 9 work items
+described above, assessed at HEAD `686608c`:
+
+| Criterion | Status | Evidence |
+|---|---|---|
+| Full-period structured-grid tessellation (torus/cylinder/cone) | Done | `671bde9`; `structured_grid` (`tessellate.rs:941`) |
+| Sphere-pole grid (octants watertight, <1% volume) | Done | `4b86307`; `sphere_pole_grid`; sphere <1% audit (`primitives.rs:1073`) |
+| Partial-period rectangle grid (torus wedge) | Done | `5d0ce34`: 363k→5.5k tris, rel. err 5.5e-4 @1e-3, watertight; test un-ignored (`tessellate.rs:2691`) |
+| Primitive + arrangement mesh-volume audit <1% | Done | `7e87864` + `fc23f95` (`primitives.rs:1000`, `tessellate.rs:2258`) |
+| Fused mass integration, bit-identical | Done | `dc061d5` (~1.6×, commit-recorded) |
+| Stitch performance speedup, bit-identical output | Done | `e991d63` (`JunctionGrid`, `bsp.rs:811`): volumes byte-identical; 000550 154.5→81.7s in commit message; three further case pairs agent-reported only |
+| WASM viewer primitives/booleans/STL + dress-up | Done, with caveats | `0aec62c`; box fillet = 4 upright edges only, coarse preview, no TS dress-up fallback (see Known limits) |
+| C3 corpus cross-reference current | Done (cross-ref) | `345807f`: C3 now 25/25 imported/valid/mass-correct (`docs/C3.md`); no stale C3 numbers were in this report |
+| v-full-only partial rectangles on structured path | Hardening ongoing | Still zip + refiner fallback (`5d0ce34` explicitly keeps it) |
+| Non-rectangle / >4M-point faces on structured path | Hardening ongoing | Refused → zip + refiner fallback by design |
+| Viewer box-fillet timing quantified in-repo | Hardening ongoing | 7.7s figure unverified — no tree/git evidence at `686608c` (see above) |
+| Hardening generally (fallback faces, dress-up corners, coarse preview) | Ongoing | Known limits above; Phase 9 status line remains "hardening ongoing" |
