@@ -9,14 +9,12 @@
 //!    chamfered, sequentially. The expected volume is the analytic shaft
 //!    volume plus two shoulder-round additions minus four rim-chamfer
 //!    removals, each term from its meridian cross-section.
-//! 2. A box with edges filleted sequentially (each remaining edge
-//!    re-found by its original endpoints segment). Known limitation,
-//!    pinned by the test: the first four mutually disjoint edges succeed
-//!    (volumes strictly decrease), but the fifth edge shares a corner
-//!    with an earlier fillet, whose cylindrical face is a non-planar
-//!    endpoint face that `collect_cap` rejects with `DegenerateEdge` —
-//!    corner-junction patches are not yet supported. The test asserts
-//!    exactly that boundary instead of twelve successes.
+//! 2. A box with all twelve edges filleted sequentially (each remaining
+//!    edge re-found by its original endpoints segment). All twelve
+//!    succeed with strictly decreasing volumes: earlier fillets become
+//!    artificial caps at shared corners (flat caps, no spherical corner
+//!    patch), and coplanar adjacent-face strip pieces are kept clipped
+//!    instead of being mistaken for cap faces.
 //! 3. A cone frustum with both rim fillets: the expected loss is the
 //!    Pappus (kite-minus-sector) rim-corner volume at each rim.
 //! 4. Negative cases on the shaft: an over-size shoulder fillet radius
@@ -341,17 +339,22 @@ fn fillet_box_edges_sequentially(
 }
 
 #[test]
-fn box_sequential_fillets_stop_at_first_corner_junction() {
-    // Pinned limitation (see module docs): four disjoint edges fillet,
-    // the fifth — the first to share a corner with an earlier fillet —
-    // fails with DegenerateEdge because the earlier cylinder face is a
-    // non-planar endpoint face. No corner patch exists yet.
+fn box_all_twelve_edges_fillet_sequentially() {
+    // All twelve edges fillet sequentially: earlier fillets' cylinder
+    // faces become artificial caps, and coplanar strip pieces of the
+    // adjacent faces are kept clipped rather than treated as cap faces
+    // (fillet.rs collect_cap). No spherical corner patch — corners are
+    // flat artificial caps, volumes strictly decrease throughout.
     let (result, volumes, failure) = fillet_box_edges_sequentially(true);
-    assert_valid(&result, "box after four disjoint fillets");
+    assert_valid(&result, "box after twelve fillets");
+    assert!(
+        failure.is_none(),
+        "all twelve edges must fillet: {failure:?}"
+    );
     assert_eq!(
         volumes.len(),
-        5,
-        "initial volume plus four successes: {volumes:?}"
+        13,
+        "initial volume plus twelve successes: {volumes:?}"
     );
     for window in volumes.windows(2) {
         assert!(
@@ -359,17 +362,11 @@ fn box_sequential_fillets_stop_at_first_corner_junction() {
             "box volume must strictly decrease at every step: {volumes:?}"
         );
     }
-    let (step, error) = failure.expect("fifth edge must hit the corner-junction limit");
-    assert_eq!(step, 4, "first corner-sharing edge index");
-    assert!(
-        matches!(error, FilletError::DegenerateEdge),
-        "expected DegenerateEdge at the corner junction, got {error}"
-    );
-    eprintln!("box: steps={volumes:?} stopped at step {step} with {error}");
+    eprintln!("box: steps={volumes:?}");
 
     // Consistency check only: a second sequential run through the same
-    // helper must reproduce the same four-step volume. This guards
-    // against nondeterminism / hidden state; it is not an analytic value.
+    // helper must reproduce the same final volume. This guards against
+    // nondeterminism / hidden state; it is not an analytic value.
     let (_, _, reference_failure, reference_volume) = {
         let (reference, reference_volumes, failure) = fillet_box_edges_sequentially(true);
         let v = *reference_volumes.last().expect("reference last volume");
@@ -378,8 +375,8 @@ fn box_sequential_fillets_stop_at_first_corner_junction() {
     let last_volume = *volumes.last().expect("last volume");
     let rel = (reference_volume - last_volume).abs() / last_volume.abs();
     assert!(
-        reference_failure.is_some(),
-        "reference run must also stop at the corner"
+        reference_failure.is_none(),
+        "reference run must also fillet all twelve edges"
     );
     assert!(
         rel < BOX_REF_REL_TOL,

@@ -46,7 +46,10 @@
 //! trimmed vertex; it is then kept clipped to the perpendicular cap
 //! plane through that vertex and a flat cap piece closes the prism
 //! there (the multi-edge corner semantics documented on
-//! [`fillet_edges_variable`]).
+//! [`fillet_edges_variable`]). A planar piece in an adjacent face's
+//! plane at such a vertex -- a beyond-cap strip split off that face
+//! by the same previous fillet -- is likewise not a cap-determining
+//! endpoint face and is kept clipped to the beyond-cap side.
 //!
 //! A second configuration is supported: a full circular rim edge between
 //! one planar cap and one cylindrical or conical face whose axis is
@@ -1867,6 +1870,37 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     let at_start = incident(edge_ref.v0);
     let at_end = incident(edge_ref.v1);
 
+    let has_cylinder_endpoint = |flags: &[bool]| {
+        brep.faces.iter().enumerate().any(|(index, face)| {
+            flags[index]
+                && index != first.index
+                && index != second.index
+                && matches!(brep.surface(face.surface), Some(SurfaceGeom::Cylinder(_)))
+        })
+    };
+    // A planar endpoint piece lying in one of the adjacent faces' planes
+    // is a beyond-cap strip of that adjacent face, split off by a
+    // previous fillet at a shared corner — not an endpoint face that
+    // determines a cap plane (its plane contains this edge's direction,
+    // so the cap check below would reject it as parallel). When a
+    // previous fillet's cylinder also meets the vertex (the artificial
+    // cap case), such a piece is kept clipped to the beyond-cap side,
+    // exactly like the cylindrical piece.
+    let adjacent_coplanar = |surface: &SurfaceGeom| -> bool {
+        let Some(plane) = surface.as_plane() else {
+            return false;
+        };
+        let normal = plane.normal();
+        [first, second].iter().any(|adjacent| {
+            let adjacent_plane = adjacent.surface.as_plane().expect("checked planar");
+            normal.dot(adjacent_plane.normal()).abs() >= 1.0 - tol.ang
+                && (plane.origin - adjacent_plane.origin)
+                    .dot(adjacent_plane.normal())
+                    .abs()
+                    <= tol.len * 4.0 // numeric-const: coplanar strip plane-offset tolerance (4x model tolerance)
+        })
+    };
+
     // The plane trimming the fillet at one end: the (single) plane of the
     // endpoint faces there, perpendicular to the edge only when no other
     // face meets the vertex. All endpoint faces at an end must be
@@ -1894,6 +1928,9 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
             // piece closes the prism at that plane. Other non-planar
             // endpoint faces keep the degenerate rejection.
             if matches!(surface, SurfaceGeom::Cylinder(_)) {
+                continue;
+            }
+            if has_cylinder_endpoint(flags) && adjacent_coplanar(&surface) {
                 continue;
             }
             let plane = surface.as_plane().ok_or(FilletError::DegenerateEdge)?;
@@ -1941,14 +1978,6 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     // the removed side of their tangent lines and adds a planar cap
     // piece in the fallback plane, which is exactly the boundary the
     // sequential prism produces at the trimmed vertex.
-    let has_cylinder_endpoint = |flags: &[bool]| {
-        brep.faces.iter().enumerate().any(|(index, face)| {
-            flags[index]
-                && index != first.index
-                && index != second.index
-                && matches!(brep.surface(face.surface), Some(SurfaceGeom::Cylinder(_)))
-        })
-    };
     let start_artificial = start_cap.fallback && has_cylinder_endpoint(&at_start);
     let end_artificial = end_cap.fallback && has_cylinder_endpoint(&at_end);
 
@@ -2176,7 +2205,8 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
     let endpoint_group = |flags: &[bool]| -> Result<(Vec<usize>, Option<Vec<Vec3>>), FilletError> {
         // Only planar faces join the coplanar group; a cylindrical
         // endpoint face (a previous fillet) is emitted separately as a
-        // beyond-cap clipped piece in the loop below.
+        // beyond-cap clipped piece in the loop below, as is an
+        // adjacent-coplanar strip piece at an artificial cap.
         let indices: Vec<usize> = brep
             .faces
             .iter()
@@ -2185,9 +2215,10 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
                 flags[*index]
                     && *index != first.index
                     && *index != second.index
-                    && brep
-                        .surface(face.surface)
-                        .is_some_and(|surface| surface.as_plane().is_some())
+                    && brep.surface(face.surface).is_some_and(|surface| {
+                        surface.as_plane().is_some()
+                            && !(has_cylinder_endpoint(flags) && adjacent_coplanar(surface))
+                    })
             })
             .map(|(index, _)| index)
             .collect();
@@ -2314,8 +2345,14 @@ pub fn fillet_edge(brep: &Brep, edge: EdgeId, radius: f64, tol: Tol) -> Result<B
             }
         } else if at_start[index] && at_end[index] {
             return Err(FilletError::DegenerateEdge);
-        } else if (at_start[index] || at_end[index]) && surface.as_plane().is_none() {
-            // Cylindrical endpoint face from a previous fillet: keep the
+        } else if (at_start[index] || at_end[index])
+            && (surface.as_plane().is_none()
+                || (adjacent_coplanar(&surface)
+                    && ((at_start[index] && start_artificial)
+                        || (at_end[index] && end_artificial))))
+        {
+            // Cylindrical endpoint face from a previous fillet, or an
+            // adjacent-coplanar strip piece at an artificial cap: keep the
             // portion beyond this end's cap plane (the whole face when
             // the cap is the artificial fallback through the trimmed
             // vertex, as its outline already lies on that side).
@@ -2627,9 +2664,12 @@ pub fn fillet_edges(
 /// is the plane through that vertex perpendicular to the edge: the
 /// result keeps a flat cap face in that plane and the adjacent faces
 /// retain their strips beyond it, rather than intersecting the two
-/// fillet cylinders along a corner curve. Corners whose geometry
-/// does not fit that form (an endpoint moved off the original edge
-/// line by a previous step — as a rim fillet does to an incident
+/// fillet cylinders along a corner curve. A planar piece in an
+/// adjacent face's plane at the trimmed vertex (a beyond-cap strip
+/// of that face from the previous fillet) is kept clipped beyond
+/// the cap plane the same way, rather than determining the cap.
+/// Corners whose geometry does not fit that form (an endpoint moved off
+/// the original edge line by a previous step — as a rim fillet does to an incident
 /// straight edge — a non-cylindrical non-planar endpoint face, or a
 /// disconnected beyond-cap strip) fail with the documented errors
 /// instead of producing a patch.
@@ -3928,6 +3968,82 @@ mod tests {
         assert!(
             torus_count >= 2,
             "both rim fillets must be tori, got {torus_count}"
+        );
+    }
+
+    #[test]
+    fn fillet_edges_all_twelve_box_edges() {
+        // All twelve edges of a 4x4x4 box at r=0.4 through
+        // `fillet_edges`, in input-id order. There is no spherical
+        // corner patch in this sequential model: shared corners are
+        // the flat artificial caps documented on
+        // `fillet_edges_variable`, so the exact analytic volume (box
+        // minus twelve edge prisms plus corner overlaps, with the
+        // cylinder-cylinder corner curves a true twelve-edge fillet
+        // would need) is not asserted. Instead: every step validates,
+        // the sequential single-edge reference trajectory strictly
+        // decreases, the multi-edge result equals that reference
+        // (consistency check, labelled as such -- same operations,
+        // both orders of relocation), and the final volume lies
+        // strictly between the disjoint-prism lower bound
+        // `64 - 12 * single_loss` (twelve full-length prisms would
+        // double-count the corner overlaps the sequential caps
+        // retain, so the true total removes less) and the
+        // single-edge volume `64 - single_loss`.
+        let brep = box_brep(Vec3::splat(4.0)).expect("box");
+        let radius = 0.4;
+        let ids: Vec<EdgeId> = (0..brep.edges.len() as u32).map(EdgeId).collect();
+        assert_eq!(ids.len(), 12); // numeric-const: box edge count
+        let segments: Vec<(Vec3, Vec3)> = ids
+            .iter()
+            .map(|&id| {
+                let edge = &brep.edges[id.index()];
+                (
+                    brep.vertices[edge.v0.index()].point,
+                    brep.vertices[edge.v1.index()].point,
+                )
+            })
+            .collect();
+
+        let result =
+            fillet_edges(&brep, &ids, radius, Tol::STANDARD).expect("all twelve box fillets");
+        validate(&result).expect("result must validate");
+
+        let mut reference = brep.clone();
+        let mut previous = volume(&reference);
+        for &(a, b) in &segments {
+            let edge = find_remaining_edge(&reference, a, b);
+            reference =
+                fillet_edge(&reference, edge, radius, Tol::STANDARD).expect("reference step");
+            validate(&reference).expect("reference step must validate");
+            let current = volume(&reference);
+            assert!(
+                current < previous,
+                "volume must strictly decrease at every step: {current} !< {previous}"
+            );
+            previous = current;
+        }
+        let actual = volume(&result);
+        assert!(
+            (actual - previous).abs() / previous < 1e-9, // numeric-const: sequential-reference agreement bound (relative)
+            "multi-edge {actual} vs sequential reference {previous} (consistency, not analytic)"
+        );
+
+        let single_loss = (radius * radius - std::f64::consts::PI * radius * radius / 4.0) * 4.0;
+        let lower_bound = 64.0 - 12.0 * single_loss; // numeric-const: twelve edges, disjoint-prism bound
+        let single_edge_volume = 64.0 - single_loss;
+        assert!(
+            actual > lower_bound,
+            "final volume {actual} must exceed the disjoint-prism lower bound {lower_bound}"
+        );
+        assert!(
+            actual < single_edge_volume,
+            "final volume {actual} must be below the single-edge result {single_edge_volume}"
+        );
+        assert!(
+            result.faces.len() >= 18, // numeric-const: face-count sanity bound (6 box faces + 12 fillets expected)
+            "twelve fillets must leave at least 18 faces, got {}",
+            result.faces.len()
         );
     }
 }
