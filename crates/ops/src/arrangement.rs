@@ -463,6 +463,29 @@ fn inside(point: Vec2, polygon: &[Vec2]) -> Option<bool> {
     Some(result)
 }
 
+/// Polish a point onto both surfaces by alternating closest-point
+/// projections until it stops moving (bounded iterations). Three fixed
+/// iterations are not enough where the surfaces meet at a shallow angle:
+/// convergence per iteration is proportional to cos^2 of the dihedral
+/// angle, so a fixed small count can leave residuals of order 1e-4 mm --
+/// enough to shift a seam boundary within its faces and move the boolean
+/// volume by ~1e-4 relative.
+fn polish_to_both(p: Vec3, a: &SurfaceGeom, b: &SurfaceGeom, tol: Tol) -> Vec3 {
+    let mut p = p;
+    for _ in 0..16 {
+        let (uv_a, _) = a.closest_point(p);
+        let on_a = a.eval(uv_a);
+        let (uv_b, _) = b.closest_point(on_a);
+        let on_b = b.eval(uv_b);
+        let movement = on_b.distance(p);
+        p = on_b;
+        if movement <= tol.len * 0.001 {
+            break;
+        }
+    }
+    p
+}
+
 /// Intersect every overlapping face pair and return the trimmed, shared seam
 /// pieces together with which face of each solid they belong to.
 fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Seam>, BooleanError> {
@@ -644,13 +667,7 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                     // snap below; uv copies are re-anchored to the nearest
                     // period copy of their previous values.
                     for i in 1..xyz.len().saturating_sub(1) {
-                        let mut p = xyz[i];
-                        for _ in 0..3 {
-                            let (uv_a_new, _) = a.surface.closest_point(p);
-                            p = a.surface.eval(uv_a_new);
-                            let (uv_b_new, _) = b.surface.closest_point(p);
-                            p = b.surface.eval(uv_b_new);
-                        }
+                        let p = polish_to_both(xyz[i], &a.surface, &b.surface, tol);
                         xyz[i] = p;
                         let (new_a, _) = a.surface.closest_point(p);
                         ua[i] = ua[i] + wrap_delta(new_a - ua[i], periods_a);
@@ -759,7 +776,10 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                     absorb_loop_points(&mut xyz, &mut ua, &mut ub, b, false, tol);
                     // Densify: insert the exact-surface midpoint of every
                     // segment (one level halves the chord angle, quartering
-                    // the polygon area deficit) without re-tracing.
+                    // the polygon area deficit) without re-tracing. Deeper
+                    // adaptive subdivision was tried for volume accuracy but
+                    // created sub-tolerance segments near poles/junctions
+                    // that overuse at stitch, with no measurable volume gain.
                     {
                         let mut nxyz = Vec::with_capacity(xyz.len() * 2);
                         let mut nua = Vec::with_capacity(ua.len() * 2);
@@ -771,17 +791,19 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
                             if i + 1 >= xyz.len() {
                                 break;
                             }
-                            let mid_a = (ua[i] + ua[i + 1]) * 0.5;
-                            let mut p = a.surface.eval(mid_a);
-                            for _ in 0..3 {
-                                let (uvb, _) = b.surface.closest_point(p);
-                                p = b.surface.eval(uvb);
-                                let (uva, _) = a.surface.closest_point(p);
-                                p = a.surface.eval(uva);
-                            }
-                            let (ca, _) = a.surface.closest_point(p);
-                            let (cb, _) = b.surface.closest_point(p);
-                            nxyz.push(p);
+                            // Period-wrapped midpoint: a segment that jumps a
+                            // whole period in uv (same surface points, adjacent
+                            // copies) must densify at the wrapped midpoint, not
+                            // halfway across the parameter rectangle (which
+                            // evaluates on the opposite side of the surface and
+                            // polishes to a far-away seam point).
+                            let mid_a =
+                                ua[i] + plumb_geom::wrap_delta(ua[i + 1] - ua[i], periods_a) * 0.5;
+                            let start = a.surface.eval(mid_a);
+                            let mid = polish_to_both(start, &a.surface, &b.surface, tol);
+                            let (ca, _) = a.surface.closest_point(mid);
+                            let (cb, _) = b.surface.closest_point(mid);
+                            nxyz.push(mid);
                             nua.push(ua[i] + wrap_delta(ca - ua[i], periods_a));
                             nub.push(ub[i] + wrap_delta(cb - ub[i], periods_b));
                         }
@@ -800,6 +822,38 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
             }
         }
     }
+    // Drop duplicate seam pieces: the intersector can return the same curve
+    // arc twice as two branches (same face pair, same endpoints, midpoints
+    // coincident to within marching error). Kept twice, the duplicate arc
+    // forms a zero-width lens with itself: chains join the two copies into a
+    // closed sliver loop, the wrong region is kept on both neighbouring
+    // faces, and every segment of the arc is overused at stitch. A genuine
+    // pair of arcs between the same junctions (a lens) has midpoints separated
+    // by the lens width, far above the deduplication threshold.
+    {
+        let mut kept: Vec<Seam> = Vec::with_capacity(result.len());
+        for seam in result {
+            let mid = seam.xyz[seam.xyz.len() / 2];
+            let first = seam.xyz[0];
+            let last = *seam.xyz.last().expect("non-empty");
+            let duplicate = kept.iter().any(|other: &Seam| {
+                if other.a != seam.a || other.b != seam.b {
+                    return false;
+                }
+                let other_first = other.xyz[0];
+                let other_last = *other.xyz.last().expect("non-empty");
+                let ends_match = (other_first.distance(first) <= 0.05
+                    && other_last.distance(last) <= 0.05)
+                    || (other_first.distance(last) <= 0.05 && other_last.distance(first) <= 0.05);
+                let other_mid = other.xyz[other.xyz.len() / 2];
+                ends_match && other_mid.distance(mid) <= tol.len * 10_000.0
+            });
+            if !duplicate {
+                kept.push(seam);
+            }
+        }
+        result = kept;
+    }
     // Unify seam endpoints that meet at a point on a face loop but were
     // computed by independent traces (or snapped inconsistently): the
     // per-segment snap above can send two sides of the same junction to
@@ -811,27 +865,193 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
     // cluster by the loop sample nearest its centroid (falling back to
     // the centroid off-loop), so every face meeting at the junction
     // shares one identical point.
-    let band = tol.len * 10_000.0;
-    let mut endpoints: Vec<(usize, usize, Vec3)> = Vec::new();
-    for (seam_index, seam) in result.iter().enumerate() {
-        endpoints.push((seam_index, 0, seam.xyz[0]));
-        let last = seam.xyz.len() - 1;
-        endpoints.push((seam_index, last, seam.xyz[last]));
-    }
-    let mut clusters: Vec<Vec<usize>> = Vec::new();
-    for (endpoint_index, &(_, _, point)) in endpoints.iter().enumerate() {
-        let mut placed = false;
-        for cluster in &mut clusters {
-            if endpoints[cluster[0]].2.distance(point) <= band {
-                cluster.push(endpoint_index);
-                placed = true;
-                break;
+    // Fixed junction band: independent traces meeting at a junction (e.g.
+    // where a seam crosses a box edge on a curved face) can disagree by
+    // ~0.01 mm along the edge, above the old 0.01 band; 0.012 mm covers
+    // those while staying below the separation of distinct junctions that
+    // converge near a pole (~0.017 mm in corpus cases).
+    let band = tol.len * 12_000.0;
+    // Robust end step of a seam piece: the largest of the first/last few
+    // segment lengths at that end. The single adjacent segment is unreliable
+    // (a cut landing near a trace point, or densification, leaves a short
+    // final segment), which underestimates the marching step several-fold.
+    let robust_end_step = |xyz: &[Vec3], at_start: bool| -> f64 {
+        if xyz.len() < 2 {
+            return 0.0;
+        }
+        let mut best = 0.0_f64;
+        if at_start {
+            for pair in xyz.iter().take(4).zip(xyz.iter().skip(1).take(3)) {
+                best = best.max(pair.0.distance(*pair.1));
+            }
+        } else {
+            let start = xyz.len().saturating_sub(4);
+            for pair in xyz[start..].windows(2) {
+                best = best.max(pair[0].distance(pair[1]));
             }
         }
-        if !placed {
-            clusters.push(vec![endpoint_index]);
+        best
+    };
+    let mut endpoints: Vec<(usize, usize, Vec3, f64)> = Vec::new();
+    for (seam_index, seam) in result.iter().enumerate() {
+        endpoints.push((seam_index, 0, seam.xyz[0], robust_end_step(&seam.xyz, true)));
+        let last = seam.xyz.len() - 1;
+        endpoints.push((
+            seam_index,
+            last,
+            seam.xyz[last],
+            robust_end_step(&seam.xyz, false),
+        ));
+    }
+    // Cluster endpoints that are the same junction computed by independent
+    // traces. The gap between two sides can reach ~2 marching steps (each
+    // trace stops a step short, e.g. where the intersector's branch breaks
+    // at a parameter seam and the next branch resumes a step later), far
+    // above the fixed boundary band, so the threshold scales with the
+    // robust end steps of the two pieces: 2*(step_i + step_j) covers a
+    // two-step gap when both steps are densified (half-step) samples.
+    let mut parent: Vec<usize> = (0..endpoints.len()).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            let next = parent[x];
+            parent[x] = parent[next];
+            x = next;
+        }
+        x
+    }
+    // Whether two endpoints lie near the same segment of a shared face's
+    // loop (within a few loop samples). Genuine junction endpoints (branch
+    // breaks at a parameter seam, independent traces meeting at a rim/edge
+    // crossing) sit on the same loop segment; distinct junctions that merely
+    // lie near each other in space (e.g. several crossings converging at a
+    // sphere pole, on different loop edges) sit on different segments.
+    let same_loop_segment_nearby = |i: usize, j: usize| -> bool {
+        let seam_i = &result[endpoints[i].0];
+        let seam_j = &result[endpoints[j].0];
+        let faces_i = [(0usize, seam_i.a), (1usize, seam_i.b)];
+        let faces_j = [(0usize, seam_j.a), (1usize, seam_j.b)];
+        for (solid, face_idx) in faces_i {
+            if !faces_j.contains(&(solid, face_idx)) {
+                continue;
+            }
+            let loop_xyz: &[Vec3] = if solid == 0 {
+                &faces_a[face_idx].loop_xyz
+            } else {
+                &faces_b[face_idx].loop_xyz
+            };
+            if loop_xyz.len() < 2 {
+                continue;
+            }
+            // Segment identity key: unordered quantized endpoints. The two
+            // traversals of a periodic seam edge (loop segments at opposite
+            // ends of the loop) share this key although their indices are a
+            // half-loop apart; a branch break on the seam line puts its two
+            // endpoints on those two copies.
+            let seg_key = |seg: usize| {
+                let quantize = |p: Vec3| {
+                    (
+                        (p.x * 1e6).round() as i64,
+                        (p.y * 1e6).round() as i64,
+                        (p.z * 1e6).round() as i64,
+                    )
+                };
+                let a = quantize(loop_xyz[seg]);
+                let b = quantize(loop_xyz[(seg + 1) % loop_xyz.len()]);
+                if a <= b { (a, b) } else { (b, a) }
+            };
+            let closest_segment = |point: Vec3| -> (usize, f64) {
+                let mut best = (0usize, f64::INFINITY);
+                for seg in 0..loop_xyz.len() {
+                    let a = loop_xyz[seg];
+                    let b = loop_xyz[(seg + 1) % loop_xyz.len()];
+                    let ab = b - a;
+                    let len2 = ab.dot(ab);
+                    let t = if len2 == 0.0 {
+                        0.0
+                    } else {
+                        ((point - a).dot(ab) / len2).clamp(0.0, 1.0)
+                    };
+                    let d = point.distance(a + ab * t);
+                    if d < best.1 {
+                        best = (seg, d);
+                    }
+                }
+                best
+            };
+            let (seg_i, dist_i) = closest_segment(endpoints[i].2);
+            let (seg_j, dist_j) = closest_segment(endpoints[j].2);
+            if dist_i > 0.04 || dist_j > 0.04 {
+                continue;
+            }
+            if seg_key(seg_i) == seg_key(seg_j) {
+                return true;
+            }
+            let nseg = loop_xyz.len();
+            let apart = seg_i.abs_diff(seg_j);
+            if apart.min(nseg - apart) <= 8 {
+                return true;
+            }
+        }
+        false
+    };
+    for i in 0..endpoints.len() {
+        for j in (i + 1)..endpoints.len() {
+            // The step-scaled allowance is capped: distinct junctions can lie
+            // close together near a shared vertex (e.g. several seams
+            // converging at a sphere pole, or crossing the same loop edge
+            // twice in quick succession), and merging those collapses the
+            // seam/loop segment between them. Genuine branch-break gaps are
+            // a couple of marching steps (~0.03 mm at corpus scale), well
+            // under the cap; uncapped step scaling merged pole junctions.
+            // Above the fixed band, merging additionally requires both
+            // endpoints to lie near the same segment of a shared face loop
+            // AND to be continuations of one seam curve (endpoint tangents
+            // anti-aligned: arriving direction of one is the departing
+            // direction of the other). Distinct junctions near a pole sit on
+            // the same loop segment neighbourhood but belong to crossing
+            // curves whose tangents are not continuations of each other.
+            let distance = endpoints[i].2.distance(endpoints[j].2);
+            let threshold = band.max((2.0 * (endpoints[i].3 + endpoints[j].3)).min(0.04));
+            let continuation = |x: usize, y: usize| -> bool {
+                let seam_x = &result[endpoints[x].0];
+                let seam_y = &result[endpoints[y].0];
+                let outward = |seam: &Seam, point_idx: usize| -> Option<Vec3> {
+                    if seam.xyz.len() < 2 {
+                        return None;
+                    }
+                    let endpoint = seam.xyz[point_idx];
+                    let neighbour = if point_idx == 0 {
+                        seam.xyz[1]
+                    } else {
+                        seam.xyz[seam.xyz.len() - 2]
+                    };
+                    (endpoint - neighbour).normalized()
+                };
+                match (
+                    outward(seam_x, endpoints[x].1),
+                    outward(seam_y, endpoints[y].1),
+                ) {
+                    (Some(a), Some(b)) => -a.dot(b) >= 0.7,
+                    _ => false,
+                }
+            };
+            if distance <= band
+                || (distance <= threshold && same_loop_segment_nearby(i, j) && continuation(i, j))
+            {
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri != rj {
+                    parent[ri] = rj;
+                }
+            }
         }
     }
+    let mut cluster_map: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for i in 0..endpoints.len() {
+        let root = find(&mut parent, i);
+        cluster_map.entry(root).or_default().push(i);
+    }
+    let clusters: Vec<Vec<usize>> = cluster_map.into_values().collect();
     let reanchor = |old_uv: Vec2,
                     face: &FaceData,
                     canonical: Vec3,
@@ -890,7 +1110,7 @@ fn seams(faces_a: &[FaceData], faces_b: &[FaceData], tol: Tol) -> Result<Vec<Sea
             centroid
         };
         for &index in cluster {
-            let (seam_index, point_index, _) = endpoints[index];
+            let (seam_index, point_index, _, _) = endpoints[index];
             let seam = &mut result[seam_index];
             let (face_a_index, face_b_index) = (seam.a, seam.b);
             seam.xyz[point_index] = canonical;
@@ -989,14 +1209,23 @@ fn absorb_loop_points(
             }
         }
         let uv_tol = UV_ROUNDOFF * 100.0;
+        // Re-anchor the loop point's uv to the period copy nearest the seam
+        // segment it lands on. Absorbing the loop frame's own copy (which may
+        // sit a whole period away from the seam's copy) manufactures a uv
+        // jump segment in the seam piece; downstream midpoint densification
+        // across that jump then evaluates at the wrong surface location.
         if let Some((distance2, k, t)) = best_uv
             && distance2 <= uv_tol * uv_tol
         {
-            insertions.push((k, t, point, luv));
+            let anchored =
+                chain_uv[k] + plumb_geom::wrap_delta(luv - chain_uv[k], face.surface.periods());
+            insertions.push((k, t, point, anchored));
         } else if let Some((distance2, k, t)) = best
             && distance2 <= tol.len * tol.len
         {
-            insertions.push((k, t, point, luv));
+            let anchored =
+                chain_uv[k] + plumb_geom::wrap_delta(luv - chain_uv[k], face.surface.periods());
+            insertions.push((k, t, point, anchored));
         }
     }
     if insertions.is_empty() {
@@ -1093,15 +1322,43 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
     // far above model tolerance in uv. Join at step scale (raw uv distance
     // or xyz distance within twice the larger local step), choosing the
     // nearest candidate rather than the first within threshold.
+    // Robust end step: max of the first/last up-to-3 segment lengths. The
+    // single adjacent segment can be a short remainder (a cut landing near
+    // a trace point), underestimating the marching step several-fold and
+    // rejecting genuine joins across a two-step gap.
     let local_step_uv = |uv: &[Vec2], at_start: bool| -> f64 {
         if uv.len() < 2 {
             return 0.0;
         }
+        let mut best = 0.0_f64;
         if at_start {
-            uv[0].distance(uv[1])
+            for pair in uv.iter().take(4).zip(uv.iter().skip(1).take(3)) {
+                best = best.max(pair.0.distance(*pair.1));
+            }
         } else {
-            uv[uv.len() - 1].distance(uv[uv.len() - 2])
+            let start = uv.len().saturating_sub(4);
+            for pair in uv[start..].windows(2) {
+                best = best.max(pair[0].distance(pair[1]));
+            }
         }
+        best
+    };
+    let local_step_xyz = |xyz: &[Vec3], at_start: bool| -> f64 {
+        if xyz.len() < 2 {
+            return 0.0;
+        }
+        let mut best = 0.0_f64;
+        if at_start {
+            for pair in xyz.iter().take(4).zip(xyz.iter().skip(1).take(3)) {
+                best = best.max(pair.0.distance(*pair.1));
+            }
+        } else {
+            let start = xyz.len().saturating_sub(4);
+            for pair in xyz[start..].windows(2) {
+                best = best.max(pair[0].distance(pair[1]));
+            }
+        }
+        best
     };
     let join_score = |a_uv: Vec2,
                       a_xyz: Vec3,
@@ -1148,11 +1405,7 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
             let tail = *uv.last().expect("non-empty");
             let tail_xyz = *xyz.last().expect("non-empty");
             let tail_step_uv = local_step_uv(&uv, false);
-            let tail_step_xyz = if xyz.len() >= 2 {
-                xyz[xyz.len() - 1].distance(xyz[xyz.len() - 2])
-            } else {
-                0.0
-            };
+            let tail_step_xyz = local_step_xyz(&xyz, false);
             let head = uv[0];
             let head_xyz = xyz[0];
             // A chain whose ends already meet in xyz is a closed loop; joining
@@ -1163,29 +1416,23 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
             // chain and leaving the strip between them in the wrong region.
             let chain_closed_xyz = head_xyz.distance(tail_xyz) <= tol.len;
             let chain_head_step_uv = local_step_uv(&uv, true);
-            let chain_head_step_xyz = if xyz.len() >= 2 {
-                xyz[0].distance(xyz[1])
+            let chain_head_step_xyz = local_step_xyz(&xyz, true);
+            let mut cands: Vec<(f64, usize, bool, f64)> = Vec::new();
+            let dir_in_fwd = if xyz.len() >= 2 {
+                (xyz[xyz.len() - 1] - xyz[xyz.len() - 2])
+                    .normalized()
+                    .unwrap_or(Vec3::ZERO)
             } else {
-                0.0
+                Vec3::ZERO
             };
-            let mut best: Option<(f64, usize, bool)> = None;
             for (index, (candidate, candidate_xyz)) in segments.iter().enumerate() {
                 if used[index] {
                     continue;
                 }
                 let head_step_uv = local_step_uv(candidate, true);
-                let head_step_xyz = if candidate_xyz.len() >= 2 {
-                    candidate_xyz[0].distance(candidate_xyz[1])
-                } else {
-                    0.0
-                };
+                let head_step_xyz = local_step_xyz(candidate_xyz, true);
                 let tail_step_uv_c = local_step_uv(candidate, false);
-                let tail_step_xyz_c = if candidate_xyz.len() >= 2 {
-                    candidate_xyz[candidate_xyz.len() - 1]
-                        .distance(candidate_xyz[candidate_xyz.len() - 2])
-                } else {
-                    0.0
-                };
+                let tail_step_xyz_c = local_step_xyz(candidate_xyz, false);
                 let candidate_closed_xyz =
                     candidate_xyz[0].distance(*candidate_xyz.last().expect("non-empty")) <= tol.len;
                 if !(chain_closed_xyz
@@ -1201,7 +1448,6 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
                         head_step_uv,
                         head_step_xyz,
                     )
-                    && best.is_none_or(|(current, _, _)| score < current)
                 {
                     // Same candidate endpoint against the chain head:
                     // a strictly better score there means this segment
@@ -1217,9 +1463,18 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
                         head_step_xyz,
                     );
                     if opposite.is_none_or(|opposite_score| opposite_score >= score) {
-                        best = Some((score, index, false));
+                        let dir_out = if candidate_xyz.len() >= 2 {
+                            (candidate_xyz[1] - candidate_xyz[0])
+                                .normalized()
+                                .unwrap_or(Vec3::ZERO)
+                        } else {
+                            Vec3::ZERO
+                        };
+                        cands.push((score, index, false, dir_in_fwd.dot(dir_out)));
                     }
                 }
+                let candidate_closed_xyz =
+                    candidate_xyz[0].distance(*candidate_xyz.last().expect("non-empty")) <= tol.len;
                 if !(chain_closed_xyz
                     && candidate_closed_xyz
                     && tail_xyz.distance(*candidate_xyz.last().expect("non-empty")) > tol.len)
@@ -1233,7 +1488,6 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
                         tail_step_uv_c,
                         tail_step_xyz_c,
                     )
-                    && best.is_none_or(|(current, _, _)| score < current)
                 {
                     let opposite = join_score(
                         head,
@@ -1246,11 +1500,41 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
                         tail_step_xyz_c,
                     );
                     if opposite.is_none_or(|opposite_score| opposite_score >= score) {
-                        best = Some((score, index, true));
+                        let dir_out = if candidate_xyz.len() >= 2 {
+                            (candidate_xyz[candidate_xyz.len() - 2]
+                                - candidate_xyz[candidate_xyz.len() - 1])
+                                .normalized()
+                                .unwrap_or(Vec3::ZERO)
+                        } else {
+                            Vec3::ZERO
+                        };
+                        cands.push((score, index, true, dir_in_fwd.dot(dir_out)));
                     }
                 }
             }
-            let Some((_, index, reversed)) = best else {
+            // Choose among near-best candidates by direction continuity: at a
+            // junction where several segment endpoints coincide (score ~0 for
+            // all of them after endpoint unification), distance alone cannot
+            // tell which segment continues this chain -- the straight-through
+            // segment (dot ~ +1) must win over a segment that doubles back
+            // along a lens arc to the same junction (dot ~ -1), which would
+            // leave the chain ending at an interior junction point.
+            let chosen = if cands.is_empty() {
+                None
+            } else {
+                let min_score = cands.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+                let threshold = min_score + 1e-9; // exact ties only (coincident junction endpoints)
+                cands
+                    .iter()
+                    .filter(|c| c.0 <= threshold)
+                    .max_by(|a, b| {
+                        a.3.total_cmp(&b.3)
+                            .then(b.0.total_cmp(&a.0))
+                            .then(b.1.cmp(&a.1))
+                    })
+                    .map(|&(_, i, r, _)| (i, r))
+            };
+            let Some((index, reversed)) = chosen else {
                 break;
             };
             let (candidate, candidate_xyz) = &segments[index];
@@ -1290,23 +1574,19 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
             let head_xyz = xyz[0];
             let chain_closed_xyz = head_xyz.distance(*xyz.last().expect("non-empty")) <= tol.len;
             let head_step_uv = local_step_uv(&uv, true);
-            let head_step_xyz = if xyz.len() >= 2 {
-                xyz[0].distance(xyz[1])
+            let head_step_xyz = local_step_xyz(&xyz, true);
+            let mut cands: Vec<(f64, usize, bool, f64)> = Vec::new();
+            let dir_head = if xyz.len() >= 2 {
+                (xyz[1] - xyz[0]).normalized().unwrap_or(Vec3::ZERO)
             } else {
-                0.0
+                Vec3::ZERO
             };
-            let mut best: Option<(f64, usize, bool)> = None;
             for (index, (candidate, candidate_xyz)) in segments.iter().enumerate() {
                 if used[index] {
                     continue;
                 }
                 let tail_step_uv_c = local_step_uv(candidate, false);
-                let tail_step_xyz_c = if candidate_xyz.len() >= 2 {
-                    candidate_xyz[candidate_xyz.len() - 1]
-                        .distance(candidate_xyz[candidate_xyz.len() - 2])
-                } else {
-                    0.0
-                };
+                let tail_step_xyz_c = local_step_xyz(candidate_xyz, false);
                 let candidate_closed_xyz =
                     candidate_xyz[0].distance(*candidate_xyz.last().expect("non-empty")) <= tol.len;
                 if !(chain_closed_xyz
@@ -1322,16 +1602,21 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
                         tail_step_uv_c,
                         tail_step_xyz_c,
                     )
-                    && best.is_none_or(|(current, _, _)| score < current)
                 {
-                    best = Some((score, index, true));
+                    let dir_out = if candidate_xyz.len() >= 2 {
+                        (candidate_xyz[candidate_xyz.len() - 1]
+                            - candidate_xyz[candidate_xyz.len() - 2])
+                            .normalized()
+                            .unwrap_or(Vec3::ZERO)
+                    } else {
+                        Vec3::ZERO
+                    };
+                    cands.push((score, index, true, dir_out.dot(dir_head)));
                 }
                 let head_step_uv_c = local_step_uv(candidate, true);
-                let head_step_xyz_c = if candidate_xyz.len() >= 2 {
-                    candidate_xyz[0].distance(candidate_xyz[1])
-                } else {
-                    0.0
-                };
+                let head_step_xyz_c = local_step_xyz(candidate_xyz, true);
+                let candidate_closed_xyz =
+                    candidate_xyz[0].distance(*candidate_xyz.last().expect("non-empty")) <= tol.len;
                 if !(chain_closed_xyz
                     && candidate_closed_xyz
                     && head_xyz.distance(candidate_xyz[0]) > tol.len)
@@ -1345,12 +1630,33 @@ fn chains_for_face(face: &FaceData, seams: &[Seam], tol: Tol) -> Vec<Chain> {
                         head_step_uv_c,
                         head_step_xyz_c,
                     )
-                    && best.is_none_or(|(current, _, _)| score < current)
                 {
-                    best = Some((score, index, false));
+                    let dir_out = if candidate_xyz.len() >= 2 {
+                        (candidate_xyz[0] - candidate_xyz[1])
+                            .normalized()
+                            .unwrap_or(Vec3::ZERO)
+                    } else {
+                        Vec3::ZERO
+                    };
+                    cands.push((score, index, false, dir_out.dot(dir_head)));
                 }
             }
-            let Some((_, index, reversed)) = best else {
+            let chosen = if cands.is_empty() {
+                None
+            } else {
+                let min_score = cands.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+                let threshold = min_score + 1e-9; // exact ties only (coincident junction endpoints)
+                cands
+                    .iter()
+                    .filter(|c| c.0 <= threshold)
+                    .max_by(|a, b| {
+                        a.3.total_cmp(&b.3)
+                            .then(b.0.total_cmp(&a.0))
+                            .then(b.1.cmp(&a.1))
+                    })
+                    .map(|&(_, i, r, _)| (i, r))
+            };
+            let Some((index, reversed)) = chosen else {
                 break;
             };
             let (candidate, candidate_xyz) = &segments[index];
@@ -1556,11 +1862,17 @@ impl Region {
     }
 
     fn interior_point(&self) -> Option<Vec2> {
-        // Prefer the 3D vertex average projected back to uv: the plain uv
-        // average can land outside the region on the surface when the loop
-        // winds around a parameter pole (azimuth wraps through ±π there),
-        // while still passing the uv-parity `contains` check — a sample
-        // that classifies the region by a point that is not in it.
+        // Collect candidate interior points and return the one deepest inside
+        // the region (max distance to any boundary loop). A shallow sample
+        // near the boundary can sit on the *other* solid's surface when the
+        // boundary point is a junction with it, and the OnBoundary probe then
+        // classifies the whole region by the wrong side -- e.g. a disc piece
+        // whose first containing triangle centre is at the rim junction with
+        // a box face. The 3D vertex average projected back to uv is preferred
+        // as a candidate (the plain uv average can land outside the region on
+        // the surface when the loop winds around a parameter pole), but it no
+        // longer wins outright over deeper candidates.
+        let mut candidates: Vec<Vec2> = Vec::new();
         let mean_xyz = self
             .uv
             .iter()
@@ -1570,15 +1882,53 @@ impl Region {
             .surface
             .invert(mean_xyz)
             .or_else(|| Some(self.surface.closest_point(mean_xyz).0))
-            && self.contains(projected)
         {
-            return Some(projected);
+            candidates.push(projected);
         }
         let centroid = self.uv.iter().fold(Vec2::ZERO, |sum, &p| sum + p) / self.uv.len() as f64;
-        if self.contains(centroid) {
-            return Some(centroid);
-        }
+        candidates.push(centroid);
         let n = self.uv.len();
+        // Strided triangle centres and midpoint insets bound the candidate
+        // count on densely sampled loops; a full scan remains as fallback for
+        // thin regions the stride could miss entirely.
+        let stride = (n / 64).max(1);
+        let mut index = 0;
+        while index < n {
+            let a = self.uv[(index + n - 1) % n];
+            let b = self.uv[index];
+            let c = self.uv[(index + 1) % n];
+            candidates.push((a + b + c) / 3.0);
+            index += stride;
+        }
+        let mut index = 0;
+        while index < n {
+            let midpoint = (self.uv[index] + self.uv[(index + 1) % n]) * 0.5;
+            for t in [0.25, 0.5, 0.75] {
+                candidates.push(midpoint.lerp(centroid, t));
+            }
+            index += stride;
+        }
+        let boundary_distance = |point: Vec2| -> f64 {
+            let mut best = closest_on_loop(point, &self.uv).0;
+            for hole in &self.holes_uv {
+                best = best.min(closest_on_loop(point, hole).0);
+            }
+            best
+        };
+        let mut best: Option<(f64, Vec2)> = None;
+        for candidate in candidates {
+            if self.contains(candidate) {
+                let distance = boundary_distance(candidate);
+                if best.is_none_or(|(current, _)| distance > current) {
+                    best = Some((distance, candidate));
+                }
+            }
+        }
+        if best.is_some() {
+            return best.map(|(_, point)| point);
+        }
+        // Fallback: full scan for a first containing triangle centre / inset
+        // point (thin regions the stride missed).
         for index in 0..n {
             let a = self.uv[(index + n - 1) % n];
             let b = self.uv[index];
@@ -1588,8 +1938,6 @@ impl Region {
                 return Some(center);
             }
         }
-        // Fall back to points inset from edge midpoints toward the centroid,
-        // for regions whose centroid and vertex triangles land in a hole.
         for index in 0..n {
             let midpoint = (self.uv[index] + self.uv[(index + 1) % n]) * 0.5;
             for t in [0.25, 0.5, 0.75] {
@@ -1659,9 +2007,6 @@ fn subchains_in_frame(
         .iter()
         .map(|p| p.x)
         .fold(f64::NEG_INFINITY, f64::max);
-    if frame_max - frame_min < period * 0.5 {
-        return vec![(uv.to_vec(), xyz.to_vec())];
-    }
     // Chains that only excursion a trace-wiggle outside the frame (points
     // hugging the seam edge, |u| ~ 1e-3) must stay whole: cutting at every
     // wiggle creates sliver fragments along the seam whose edges deviate
@@ -1694,6 +2039,14 @@ fn subchains_in_frame(
                 )];
             }
         }
+    }
+    // Narrow frames (e.g. sphere octants, width period/4) are not sub-chained
+    // at their frame edges, but the best-shift alignment above must still run
+    // first: a chain copy can sit a whole period outside a narrow frame
+    // (unwrapped trace drift), and returning it unshifted leaves the arc
+    // disjoint from the loop so it never splits the face.
+    if frame_max - frame_min < period * 0.5 {
+        return vec![(uv.to_vec(), xyz.to_vec())];
     }
     let mut shift = 0.0_f64;
     while uv[0].x + shift < frame_min {
@@ -1885,15 +2238,18 @@ pub(crate) fn boolean_arrangement(
                 }
                 regions.push(interior);
                 // The complement is a face with a hole: the original loop with the
-                // closed curve as its hole, wound opposite to the outer loop.
-                let outer_area: f64 = (0..face.loop_uv.len())
-                    .map(|i| face.loop_uv[i].cross(face.loop_uv[(i + 1) % face.loop_uv.len()]))
-                    .sum();
+                // closed curve as its hole, wound opposite to the face's desired
+                // orientation. Deriving this from the outer loop's own signed
+                // area is wrong when the stored loop winds against the
+                // same-sense convention (the torus primitive's loop is CW in uv
+                // although the face is same-sense): the hole then winds with the
+                // interior instead of against it and every hole edge clashes
+                // with its neighbour at stitch.
                 let mut hole_uv = interior_uv.clone();
                 let hole_area: f64 = (0..hole_uv.len())
                     .map(|i| hole_uv[i].cross(hole_uv[(i + 1) % hole_uv.len()]))
                     .sum();
-                if hole_area * outer_area > 0.0 {
+                if hole_area * desired > 0.0 {
                     hole_uv.reverse();
                 }
                 let mut complement = base_region(face, face.loop_uv.clone());
@@ -1971,6 +2327,37 @@ pub(crate) fn boolean_arrangement(
                 let extended = extend_to_outside(arc_uv, &face.loop_uv, tol, periods);
                 let mut next = Vec::new();
                 for piece in pieces_uv {
+                    // Skip pieces the arc only touches at its endpoints: when
+                    // both endpoints lie on this piece's boundary (e.g. on a
+                    // previously inserted arc) but the arc itself runs through
+                    // the neighbouring piece, split_polygon's endpoint-touch
+                    // hits would still "split" this piece along an arc that
+                    // lies outside it, producing an overlapping bogus piece
+                    // whose seam edges are then overused at stitch.
+                    let ends_on_piece = closest_on_loop(arc_uv[0], &piece).0 <= band
+                        && closest_on_loop(*arc_uv.last().expect("non-empty"), &piece).0 <= band;
+                    if ends_on_piece {
+                        // Sample near both ends as well as evenly: an arc that
+                        // only clips a corner of this piece near one endpoint
+                        // must still split it, while the bogus-split case has
+                        // every interior point outside the piece.
+                        let n_arc = arc_uv.len();
+                        let mut sample_idx: Vec<usize> =
+                            (1..16).map(|k| (n_arc * k / 16).min(n_arc - 1)).collect();
+                        sample_idx.extend([1, 2, 3, 4].into_iter().filter(|&i| i < n_arc));
+                        sample_idx.extend(
+                            [1, 2, 3, 4]
+                                .into_iter()
+                                .filter_map(|i| n_arc.checked_sub(1 + i)),
+                        );
+                        let any_inside = sample_idx
+                            .iter()
+                            .any(|&idx| inside(arc_uv[idx], &piece) == Some(true));
+                        if !any_inside {
+                            next.push(piece);
+                            continue;
+                        }
+                    }
                     match split_polygon(&piece, &extended) {
                         Some((first, second)) => {
                             next.push(first);
@@ -1980,6 +2367,19 @@ pub(crate) fn boolean_arrangement(
                     }
                 }
                 pieces_uv = next;
+            }
+            // Normalize piece orientation to the face's desired (same-sense)
+            // winding. split_polygon preserves the input loop's winding,
+            // which for the torus primitive is CW in uv although the face is
+            // same-sense CCW: pieces cut from it then wind CW-from-outside
+            // and every edge they share with a neighbour (itself wound by the
+            // desired convention) clashes at stitch. For faces whose stored
+            // loop already winds by the desired convention this is a no-op.
+            let desired_sign = if face.same_sense { 1.0 } else { -1.0 };
+            for piece in &mut pieces_uv {
+                if loop_area2(piece) * desired_sign < 0.0 {
+                    piece.reverse();
+                }
             }
             for uv in pieces_uv {
                 let mut region = base_region(face, uv);
@@ -2537,7 +2937,11 @@ fn regions_from_loops_and_chords(
                 }
             }
             let mut hole_uv = prep.uv.clone();
-            if loop_area2(&hole_uv) * loop_area2(&parent.uv) > 0.0 {
+            // Hole winds opposite to the face's desired orientation (see the
+            // simple closed-loop branch); the parent region's own winding may
+            // disagree with that convention (torus), so do not derive the
+            // reversal from the parent's signed area.
+            if loop_area2(&hole_uv) * desired > 0.0 {
                 hole_uv.reverse();
             }
             outer_holes.push(hole_uv);
@@ -2869,7 +3273,7 @@ fn regions_from_loops_and_chords(
                 piece_outer.reverse();
             }
             let mut remainder_hole = remainder_hole_raw;
-            if loop_area2(&remainder_hole) * loop_area2(&region.uv) > 0.0 {
+            if loop_area2(&remainder_hole) * desired_sign > 0.0 {
                 remainder_hole.reverse();
             }
             // Other holes go to whichever side contains them.
@@ -2948,7 +3352,7 @@ fn regions_from_loops_and_chords(
             {
                 merged.pop();
             }
-            if loop_area2(&merged) * loop_area2(&region.uv) > 0.0 {
+            if loop_area2(&merged) * desired_sign > 0.0 {
                 merged.reverse();
             }
             let old_holes = std::mem::take(&mut region.holes_uv);
@@ -3064,8 +3468,98 @@ fn extend_to_outside(
         if distance > band.max(segment * 4.0) {
             return;
         }
-        let direction = (out[index] - neighbor) / segment;
-        let extended = out[index] + direction * (distance + segment * 0.1 + tol.len);
+        // Push along the boundary's outward normal at the closest loop
+        // segment, not along the arc tangent: when the arc meets the boundary
+        // nearly tangentially (tangent almost parallel to the edge), tangent
+        // extension slides along the edge and never crosses it, so the split
+        // sees only one hit and drops the arc. The outward normal crosses the
+        // nearest edge segment by construction. This applies only when the
+        // endpoint's own copy is the frame copy (plain distance equals the
+        // periodic distance); for a copy shifted by whole periods the plain
+        // nearest segment may be a different edge whose normal pushes back
+        // inside, so fall back to the tangent extension there.
+        let endpoint = out[index];
+        let mut closest: Option<(f64, Vec2, Vec2)> = None; // (distance, seg a, seg b)
+        for edge in 0..loop_uv.len() {
+            let a = loop_uv[edge];
+            let b = loop_uv[(edge + 1) % loop_uv.len()];
+            // Plain (non-periodic) closest segment in the arc's own frame:
+            // arcs reaching here are already in the loop frame (sub-chains /
+            // recut), and a period-shifted copy of the seam edge would report
+            // the opposite outward normal, pushing the endpoint back inside.
+            let shifted = endpoint;
+            let ab = b - a;
+            let len2 = ab.dot(ab);
+            let t = if len2 == 0.0 {
+                0.0
+            } else {
+                ((shifted - a).dot(ab) / len2).clamp(0.0, 1.0)
+            };
+            let d = shifted.distance(a + ab * t);
+            if closest.is_none_or(|(current, _, _)| d < current) {
+                closest = Some((d, a, b));
+            }
+        }
+        let plain_distance = closest.map_or(distance, |(d, _, _)| d);
+        let in_frame_copy = plain_distance <= distance + 1e-9;
+        // Tangent extension first (the historical behaviour): it crosses the
+        // boundary cleanly whenever the arc meets it transversally. Only when
+        // the tangent extension fails to cross any loop segment (arc meeting
+        // the boundary near-tangentially, sliding along the edge) fall back
+        // to the outward normal at the closest segment (in-frame copies only,
+        // where that normal is well defined in the arc's own frame).
+        let tangent_dir = (out[index] - neighbor) / segment;
+        let tangent_extended = out[index] + tangent_dir * (distance + segment * 0.1 + tol.len);
+        let tangent_crosses = (0..loop_uv.len()).any(|edge| {
+            let a = loop_uv[edge];
+            let b = loop_uv[(edge + 1) % loop_uv.len()];
+            let lo = endpoint.min(tangent_extended);
+            let hi = endpoint.max(tangent_extended);
+            if a.x.max(b.x) < lo.x
+                || a.x.min(b.x) > hi.x
+                || a.y.max(b.y) < lo.y
+                || a.y.min(b.y) > hi.y
+            {
+                return false;
+            }
+            // Also test the period-shifted copy of the extension segment:
+            // the endpoint copy may sit a whole period away from the loop
+            // frame copy that the split will see after sub-chain shifting.
+            segment_intersection(endpoint, tangent_extended, a, b).is_some()
+                || segment_intersection(
+                    endpoint,
+                    tangent_extended,
+                    a + Vec2::new(periods.0.unwrap_or(0.0), periods.1.unwrap_or(0.0)),
+                    b + Vec2::new(periods.0.unwrap_or(0.0), periods.1.unwrap_or(0.0)),
+                )
+                .is_some()
+                || segment_intersection(
+                    endpoint,
+                    tangent_extended,
+                    a - Vec2::new(periods.0.unwrap_or(0.0), periods.1.unwrap_or(0.0)),
+                    b - Vec2::new(periods.0.unwrap_or(0.0), periods.1.unwrap_or(0.0)),
+                )
+                .is_some()
+        });
+        let extended = if tangent_crosses || !in_frame_copy {
+            tangent_extended
+        } else {
+            match closest {
+                Some((_, a, b)) => {
+                    let edge_dir = b - a;
+                    let normal = if loop_area2(loop_uv) >= 0.0 {
+                        Vec2::new(edge_dir.y, -edge_dir.x)
+                    } else {
+                        Vec2::new(-edge_dir.y, edge_dir.x)
+                    };
+                    match normal.normalized() {
+                        Some(n) => out[index] + n * (plain_distance + segment * 0.1 + tol.len),
+                        None => tangent_extended,
+                    }
+                }
+                None => tangent_extended,
+            }
+        };
         if last {
             out.push(extended);
         } else {

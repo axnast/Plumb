@@ -582,7 +582,6 @@ pub(crate) fn stitch(
         ids.dedup();
         ids
     };
-
     let mut builder = BrepBuilder::new();
     let mut edge_map: BTreeMap<(u32, u32), EdgeId> = BTreeMap::new();
     let mut vertex_map: BTreeMap<u32, VertexId> = BTreeMap::new();
@@ -808,7 +807,16 @@ fn resolve_t_junctions(
 ) -> Vec<u32> {
     let mut current = ids.to_vec();
     let mut first = true;
+    let mut passes = 0usize;
     loop {
+        passes += 1;
+        if passes > 64 {
+            // Safety valve: return the current ring rather than iterating
+            // forever when insertion trickles without converging (observed
+            // on near-tangent seam/rim grazes, where each pass inserts only
+            // the next sample along the graze).
+            return current;
+        }
         let pass_exclude: Vec<u32> = if first {
             exclude.to_vec()
         } else {
