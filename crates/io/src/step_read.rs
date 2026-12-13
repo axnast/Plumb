@@ -1304,6 +1304,9 @@ struct BoundarySegmentInfo {
 #[derive(Clone, Debug)]
 struct TrimmedBsplinePrep {
     polygon_uv: Vec<(f64, f64)>,
+    /// Axis-aligned rectangular holes (u0, u1, v0, v1) strictly inside
+    /// the outer polygon; grid cells centred inside are skipped.
+    holes_uv: Vec<(f64, f64, f64, f64)>,
     boundary_edges: HashMap<(u32, u32), EdgeId>,
     boundary_points: Vec<((f64, f64), VertexId)>,
 }
@@ -2750,63 +2753,89 @@ impl Reader {
         }
         let label = self.bspline_surface_label(surface_ref);
         let surface = self.parse_bspline_surface(surface_ref)?;
-        if bound_refs.len() != 1 {
+        if bound_refs.is_empty() {
             return Err(unsupported(label));
         }
-        let bound_ref = bound_refs[0];
-        let bound_name = self.type_name(bound_ref)?;
-        if bound_name != "FACE_BOUND" && bound_name != "FACE_OUTER_BOUND" {
-            return Err(unsupported(label));
-        }
-        let (_, bound_args) = self.args_for(bound_ref, &["FACE_BOUND", "FACE_OUTER_BOUND"])?;
-        let loop_ref = ref_arg(&bound_args, 1, &format!("{bound_name} #{bound_ref}"))?;
-        if self.type_name(loop_ref)? != "EDGE_LOOP" {
-            return Err(unsupported(label));
-        }
-        let (_, loop_args) = self.args_for(loop_ref, &["EDGE_LOOP"])?;
-        let oriented_refs = refs_of(
-            arg_at(&loop_args, 1, &format!("EDGE_LOOP #{loop_ref}"))?,
-            &format!("EDGE_LOOP #{loop_ref}"),
-        )?;
-        if oriented_refs.is_empty() {
-            return Err(unsupported(label));
-        }
-        let mut descs: Vec<Desc> = Vec::new();
-        // Listed loop traversal: `(desc index, EDGE_CURVE direction)` per
-        // oriented edge, in listed order (the trimmed path needs the
-        // loop order; the rectangle path does not).
-        let mut loop_order: Vec<(usize, bool)> = Vec::new();
-        let mut loop_repeat = false;
-        for oriented_ref in oriented_refs {
-            let (edge_curve_id, orientation) = self.oriented_edge_ref(oriented_ref)?;
-            let desc_index = if let Some(existing) = descs
-                .iter()
-                .position(|desc| desc.edge_curve_id == edge_curve_id)
-            {
-                existing
-            } else {
-                let (_, edge_args) = self.args_for(edge_curve_id, &["EDGE_CURVE"])?;
-                let edge_what = format!("EDGE_CURVE #{edge_curve_id}");
-                let start_ref = ref_arg(&edge_args, 1, &edge_what)?;
-                let end_ref = ref_arg(&edge_args, 2, &edge_what)?;
-                let curve_ref = ref_arg(&edge_args, 3, &edge_what)?;
-                let v0 = self.vertex(start_ref)?;
-                let v1 = self.vertex(end_ref)?;
-                descs.push(Desc {
-                    edge_curve_id,
-                    v0,
-                    v1,
-                    p0: self.welded[v0.index()],
-                    p1: self.welded[v1.index()],
-                    curve_ref,
-                });
-                descs.len() - 1
-            };
-            if loop_order.iter().any(|(index, _)| *index == desc_index) {
-                loop_repeat = true;
+        // Bounds in listed order: exactly one outer bound (or the sole
+        // bound), the rest holes. The rectangle path below requires a
+        // single bound; the trimmed path accepts rectangular holes.
+        let mut bound_loops: Vec<(bool, Vec<u32>)> = Vec::with_capacity(bound_refs.len());
+        let mut outer_seen = false;
+        for &bound_ref in &bound_refs {
+            let bound_name = self.type_name(bound_ref)?;
+            if bound_name != "FACE_BOUND" && bound_name != "FACE_OUTER_BOUND" {
+                return Err(unsupported(label.clone()));
             }
-            loop_order.push((desc_index, orientation));
+            let is_outer = bound_name == "FACE_OUTER_BOUND" || bound_refs.len() == 1;
+            if is_outer && outer_seen {
+                return Err(unsupported(label.clone()));
+            }
+            outer_seen |= is_outer;
+            let (_, bound_args) = self.args_for(bound_ref, &["FACE_BOUND", "FACE_OUTER_BOUND"])?;
+            let loop_ref = ref_arg(&bound_args, 1, &format!("{bound_name} #{bound_ref}"))?;
+            if self.type_name(loop_ref)? != "EDGE_LOOP" {
+                return Err(unsupported(label.clone()));
+            }
+            let (_, loop_args) = self.args_for(loop_ref, &["EDGE_LOOP"])?;
+            let oriented_refs = refs_of(
+                arg_at(&loop_args, 1, &format!("EDGE_LOOP #{loop_ref}"))?,
+                &format!("EDGE_LOOP #{loop_ref}"),
+            )?;
+            if oriented_refs.is_empty() {
+                return Err(unsupported(label.clone()));
+            }
+            bound_loops.push((is_outer, oriented_refs));
         }
+        if !outer_seen {
+            return Err(unsupported(label));
+        }
+        let outer_pos = bound_loops
+            .iter()
+            .position(|(is_outer, _)| *is_outer)
+            .expect("outer checked");
+        let has_holes = bound_loops.len() > 1;
+        let mut descs: Vec<Desc> = Vec::new();
+        // Listed loop traversals per bound: `(desc index, EDGE_CURVE
+        // direction)` in listed order (the trimmed path needs the loop
+        // order; the rectangle path does not).
+        let mut loop_orders: Vec<Vec<(usize, bool)>> = Vec::with_capacity(bound_loops.len());
+        let mut loop_repeat = false;
+        for (_, oriented_refs) in &bound_loops {
+            let mut loop_order: Vec<(usize, bool)> = Vec::with_capacity(oriented_refs.len());
+            for oriented_ref in oriented_refs {
+                let oriented_ref = *oriented_ref;
+                let (edge_curve_id, orientation) = self.oriented_edge_ref(oriented_ref)?;
+                let desc_index = if let Some(existing) = descs
+                    .iter()
+                    .position(|desc| desc.edge_curve_id == edge_curve_id)
+                {
+                    existing
+                } else {
+                    let (_, edge_args) = self.args_for(edge_curve_id, &["EDGE_CURVE"])?;
+                    let edge_what = format!("EDGE_CURVE #{edge_curve_id}");
+                    let start_ref = ref_arg(&edge_args, 1, &edge_what)?;
+                    let end_ref = ref_arg(&edge_args, 2, &edge_what)?;
+                    let curve_ref = ref_arg(&edge_args, 3, &edge_what)?;
+                    let v0 = self.vertex(start_ref)?;
+                    let v1 = self.vertex(end_ref)?;
+                    descs.push(Desc {
+                        edge_curve_id,
+                        v0,
+                        v1,
+                        p0: self.welded[v0.index()],
+                        p1: self.welded[v1.index()],
+                        curve_ref,
+                    });
+                    descs.len() - 1
+                };
+                if loop_order.iter().any(|(index, _)| *index == desc_index) {
+                    loop_repeat = true;
+                }
+                loop_order.push((desc_index, orientation));
+            }
+            loop_orders.push(loop_order);
+        }
+        let loop_order = loop_orders[outer_pos].clone();
         if descs.is_empty() {
             return Err(unsupported(label));
         }
@@ -2908,11 +2937,12 @@ impl Reader {
                 || (v - v0).abs() <= eps_v
                 || (v - v1).abs() <= eps_v
         });
-        let mut rect_plans: Option<Vec<Plan>> = if corners_present && endpoints_on_rect {
-            Some(Vec::with_capacity(descs.len()))
-        } else {
-            None
-        };
+        let mut rect_plans: Option<Vec<Plan>> =
+            if !has_holes && corners_present && endpoints_on_rect {
+                Some(Vec::with_capacity(descs.len()))
+            } else {
+                None
+            };
         if rect_plans.is_some() {
             for (desc_index, desc) in descs.iter().enumerate() {
                 let Some((ua, va)) = uv_of(desc.v0) else {
@@ -3073,7 +3103,13 @@ impl Reader {
                         }
                         TrimKind::BSpline(curve)
                     }
-                    _ => return Err(unsupported(label.clone())),
+                    other => {
+                        eprintln!(
+                            "UNSUPPORTED-ARM master={other} curve_ref={}",
+                            desc.curve_ref
+                        );
+                        return Err(unsupported(label.clone()));
+                    }
                 };
                 let u_inc = uv_samples.windows(2).all(|w| w[1].0 >= w[0].0 - eps_u);
                 let u_dec = uv_samples.windows(2).all(|w| w[1].0 <= w[0].0 + eps_u);
@@ -3173,6 +3209,70 @@ impl Reader {
                 if !cross.is_finite() || cross < -cross_eps {
                     return Err(unsupported(label));
                 }
+            }
+            // Rectangular holes: each hole loop must be chained,
+            // axis-aligned in (u, v), and strictly inside the outer
+            // bbox; mandatory grid lines at its vertex parameters then
+            // align cells with its edges (centred cells inside are
+            // skipped at faceting time).
+            let mut holes_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
+            for (bi, hole_order) in loop_orders.iter().enumerate() {
+                if bi == outer_pos {
+                    continue;
+                }
+                let hole_traversal: Vec<(VertexId, VertexId)> = hole_order
+                    .iter()
+                    .map(|&(desc_index, orientation)| {
+                        let desc = &descs[desc_index];
+                        if orientation {
+                            (desc.v0, desc.v1)
+                        } else {
+                            (desc.v1, desc.v0)
+                        }
+                    })
+                    .collect();
+                let hole_chained = hole_traversal.windows(2).all(|w| w[0].1 == w[1].0)
+                    && hole_traversal
+                        .last()
+                        .is_some_and(|last| last.1 == hole_traversal[0].0);
+                if !hole_chained || hole_traversal.len() < 4 {
+                    return Err(unsupported(label.clone()));
+                }
+                let mut hu0 = f64::INFINITY;
+                let mut hu1 = f64::NEG_INFINITY;
+                let mut hv0 = f64::INFINITY;
+                let mut hv1 = f64::NEG_INFINITY;
+                for &(desc_index, _) in hole_order {
+                    let desc = &descs[desc_index];
+                    let Some((ua, va)) = uv_of(desc.v0) else {
+                        return Err(unsupported(label.clone()));
+                    };
+                    let Some((ub, vb)) = uv_of(desc.v1) else {
+                        return Err(unsupported(label.clone()));
+                    };
+                    if (ua - ub).abs() > eps_u && (va - vb).abs() > eps_v {
+                        return Err(unsupported(label.clone()));
+                    }
+                    hu0 = hu0.min(ua.min(ub));
+                    hu1 = hu1.max(ua.max(ub));
+                    hv0 = hv0.min(va.min(vb));
+                    hv1 = hv1.max(va.max(vb));
+                }
+                if !(hu1 > hu0 && hv1 > hv0)
+                    || hu0 <= pu0 + eps_u
+                    || hu1 >= pu1 - eps_u
+                    || hv0 <= pv0 + eps_v
+                    || hv1 >= pv1 - eps_v
+                {
+                    return Err(unsupported(label.clone()));
+                }
+                if holes_rects
+                    .iter()
+                    .any(|&(a0, a1, b0, b1)| hu0 < a1 && hu1 > a0 && hv0 < b1 && hv1 > b0)
+                {
+                    return Err(unsupported(label.clone()));
+                }
+                holes_rects.push((hu0, hu1, hv0, hv1));
             }
             // Mandatory grid lines: loop bbox plus every boundary
             // vertex parameter, then deviation subdivision as usual.
@@ -3343,6 +3443,7 @@ impl Reader {
                     segments: HashMap::new(),
                     trimmed: Some(TrimmedBsplinePrep {
                         polygon_uv,
+                        holes_uv: holes_rects,
                         boundary_edges,
                         boundary_points,
                     }),
@@ -3607,6 +3708,11 @@ impl Reader {
         bound_refs: &[u32],
     ) -> Result<Vec<FaceId>, StepReadError> {
         let what = format!("ADVANCED_FACE #{face_id}");
+        // Trimmed faces (including rectangular holes) route before the
+        // single-bound rectangle checks below.
+        if prep.trimmed.is_some() {
+            return self.bspline_trimmed_faces(face_id, prep, same_sense);
+        }
         if bound_refs.len() != 1 {
             return Err(unsupported(prep.surface_label.clone()));
         }
@@ -3641,10 +3747,6 @@ impl Reader {
                 "{what}: B-spline bound orientation is inconsistent with the face same_sense"
             )));
         }
-        if prep.trimmed.is_some() {
-            return self.bspline_trimmed_faces(face_id, prep, same_sense);
-        }
-
         let nu = prep.u_lines.len().saturating_sub(1);
         let nv = prep.v_lines.len().saturating_sub(1);
         if nu == 0 || nv == 0 {
@@ -3821,6 +3923,16 @@ impl Reader {
             for i in 0..nu {
                 let (cu0, cu1) = (prep.u_lines[i], prep.u_lines[i + 1]);
                 let (cv0, cv1) = (prep.v_lines[j], prep.v_lines[j + 1]);
+                // Hole interiors: grid lines include every hole vertex
+                // parameter, so hole-tiling cells never straddle a hole
+                // edge — skip cells centred inside a rectangular hole.
+                let centre_u = (cu0 + cu1) * 0.5;
+                let centre_v = (cv0 + cv1) * 0.5;
+                if trimmed.holes_uv.iter().any(|&(hu0, hu1, hv0, hv1)| {
+                    centre_u > hu0 && centre_u < hu1 && centre_v > hv0 && centre_v < hv1
+                }) {
+                    continue;
+                }
                 let mut clipped = vec![(cu0, cv0), (cu1, cv0), (cu1, cv1), (cu0, cv1)];
                 for index in 0..polygon.len() {
                     let a = polygon[index];
@@ -5665,5 +5777,216 @@ mod tests {
         let (name, args) = &entity.calls[0];
         assert_eq!(name, "PRODUCT");
         assert_eq!(args[0], Value::Str("a'b\\c".to_string()));
+    }
+    /// Face with an outer bound plus hole bounds (SynthStep::face is
+    /// single-bound; this mirrors its emission with FACE_BOUND holes).
+    fn face_multi(synth: &mut SynthStep, loops: &[&[(u32, bool)]], surface: u32) -> u32 {
+        face_multi_sense(synth, loops, surface, true)
+    }
+
+    fn face_multi_sense(
+        synth: &mut SynthStep,
+        loops: &[&[(u32, bool)]],
+        surface: u32,
+        same_sense: bool,
+    ) -> u32 {
+        let mut bound_refs: Vec<u32> = Vec::new();
+        for (index, uses) in loops.iter().enumerate() {
+            let mut oriented = Vec::with_capacity(uses.len());
+            for &(edge, sense) in *uses {
+                let flag = if sense { ".T." } else { ".F." };
+                oriented.push(synth.add(format!("ORIENTED_EDGE('',*,*,#{edge},{flag})")));
+            }
+            let loop_refs: Vec<String> = oriented.iter().map(|id| format!("#{id}")).collect();
+            let loop_id = synth.add(format!("EDGE_LOOP('',({}))", loop_refs.join(",")));
+            let bound_type = if index == 0 {
+                "FACE_OUTER_BOUND"
+            } else {
+                "FACE_BOUND"
+            };
+            bound_refs.push(synth.add(format!("{bound_type}('',#{loop_id},.T.)")));
+        }
+        let bounds: Vec<String> = bound_refs.iter().map(|b| format!("#{b}")).collect();
+        let sense = if same_sense { ".T." } else { ".F." };
+        synth.add(format!(
+            "ADVANCED_FACE('',({}),#{surface},{sense})",
+            bounds.join(",")
+        ))
+    }
+
+    /// Planar B-spline control grid at height `z` over the 10x10 square.
+    fn bspline_grid_surface(synth: &mut SynthStep, z: f64) -> u32 {
+        let mut grid_rows: Vec<String> = Vec::new();
+        for i in 0..4 {
+            let mut row_refs = Vec::new();
+            for j in 0..4 {
+                let point = synth.point(i as f64 * 10.0 / 3.0, j as f64 * 10.0 / 3.0, z);
+                row_refs.push(format!("#{point}"));
+            }
+            grid_rows.push(format!("({})", row_refs.join(",")));
+        }
+        let grid = grid_rows.join(",");
+        synth.add(format!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',3,3,({grid}),.UNSPECIFIED.,.F.,.F.,.F.,\
+             (4,4),(4,4),(0.0,1.0),(0.0,1.0),.UNSPECIFIED.)"
+        ))
+    }
+
+    /// A 10x10x10 box with a centred 4x4 square through-hole: planar
+    /// B-spline top and bottom rings (outer square + rectangular
+    /// hole each), plane outer and inner walls. Exact volume 840.
+    fn bspline_tube_step() -> String {
+        let outer: [[f64; 3]; 8] = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0, 0.0, 10.0],
+            [10.0, 10.0, 10.0],
+            [0.0, 10.0, 10.0],
+        ];
+        let hole_b: [[f64; 3]; 4] = [
+            [3.0, 3.0, 0.0],
+            [7.0, 3.0, 0.0],
+            [7.0, 7.0, 0.0],
+            [3.0, 7.0, 0.0],
+        ];
+        let hole_t: [[f64; 3]; 4] = [
+            [3.0, 3.0, 10.0],
+            [7.0, 3.0, 10.0],
+            [7.0, 7.0, 10.0],
+            [3.0, 7.0, 10.0],
+        ];
+        let mut synth = SynthStep::new();
+        let ov: Vec<u32> = outer.iter().map(|c| synth.vertex(*c)).collect();
+        let hb: Vec<u32> = hole_b.iter().map(|c| synth.vertex(*c)).collect();
+        let ht: Vec<u32> = hole_t.iter().map(|c| synth.vertex(*c)).collect();
+        let edge = |synth: &mut SynthStep, a_pt: [f64; 3], b_pt: [f64; 3], va: u32, vb: u32| {
+            synth.line_edge(a_pt, b_pt, va, vb)
+        };
+        let ob01 = edge(&mut synth, outer[0], outer[1], ov[0], ov[1]);
+        let ob12 = edge(&mut synth, outer[1], outer[2], ov[1], ov[2]);
+        let ob23 = edge(&mut synth, outer[2], outer[3], ov[2], ov[3]);
+        let ob30 = edge(&mut synth, outer[3], outer[0], ov[3], ov[0]);
+        let ot45 = edge(&mut synth, outer[4], outer[5], ov[4], ov[5]);
+        let ot56 = edge(&mut synth, outer[5], outer[6], ov[5], ov[6]);
+        let ot67 = edge(&mut synth, outer[6], outer[7], ov[6], ov[7]);
+        let ot74 = edge(&mut synth, outer[7], outer[4], ov[7], ov[4]);
+        let ov0 = edge(&mut synth, outer[0], outer[4], ov[0], ov[4]);
+        let ov1 = edge(&mut synth, outer[1], outer[5], ov[1], ov[5]);
+        let ov2 = edge(&mut synth, outer[2], outer[6], ov[2], ov[6]);
+        let ov3 = edge(&mut synth, outer[3], outer[7], ov[3], ov[7]);
+        let hb01 = edge(&mut synth, hole_b[0], hole_b[1], hb[0], hb[1]);
+        let hb12 = edge(&mut synth, hole_b[1], hole_b[2], hb[1], hb[2]);
+        let hb23 = edge(&mut synth, hole_b[2], hole_b[3], hb[2], hb[3]);
+        let hb30 = edge(&mut synth, hole_b[3], hole_b[0], hb[3], hb[0]);
+        let ht01 = edge(&mut synth, hole_t[0], hole_t[1], ht[0], ht[1]);
+        let ht12 = edge(&mut synth, hole_t[1], hole_t[2], ht[1], ht[2]);
+        let ht23 = edge(&mut synth, hole_t[2], hole_t[3], ht[2], ht[3]);
+        let ht30 = edge(&mut synth, hole_t[3], hole_t[0], ht[3], ht[0]);
+        let hv0 = edge(&mut synth, hole_b[0], hole_t[0], hb[0], ht[0]);
+        let hv1 = edge(&mut synth, hole_b[1], hole_t[1], hb[1], ht[1]);
+        let hv2 = edge(&mut synth, hole_b[2], hole_t[2], hb[2], ht[2]);
+        let hv3 = edge(&mut synth, hole_b[3], hole_t[3], hb[3], ht[3]);
+
+        let top_surface = bspline_grid_surface(&mut synth, 10.0);
+        let bottom_surface = bspline_grid_surface(&mut synth, 0.0);
+        let front_surface = synth.plane_surface(outer[0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        let back_surface = synth.plane_surface(outer[3], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        let left_surface = synth.plane_surface(outer[0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let right_surface = synth.plane_surface(outer[1], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let inner_x_hi = synth.plane_surface(hole_b[0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let inner_x_lo = synth.plane_surface(hole_b[1], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let inner_y_lo = synth.plane_surface(hole_b[0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        let inner_y_hi = synth.plane_surface(hole_b[3], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+
+        // Top ring: outer CCW from above, hole CW from above.
+        let top_face = face_multi(
+            &mut synth,
+            &[
+                &[(ot45, true), (ot56, true), (ot67, true), (ot74, true)],
+                &[(ht30, false), (ht23, false), (ht12, false), (ht01, false)],
+            ],
+            top_surface,
+        );
+        // Bottom ring: outer CW from above, hole CCW from above; the
+        // B-spline parametrization normal is +Z, so same_sense is .F.
+        let bottom_face = face_multi_sense(
+            &mut synth,
+            &[
+                &[(ob30, false), (ob23, false), (ob12, false), (ob01, false)],
+                &[(hb01, true), (hb12, true), (hb23, true), (hb30, true)],
+            ],
+            bottom_surface,
+            false,
+        );
+        let front_face = synth.face(
+            &[(ob01, true), (ov1, true), (ot45, false), (ov0, false)],
+            front_surface,
+        );
+        let back_face = synth.face(
+            &[(ob23, true), (ov3, true), (ot67, false), (ov2, false)],
+            back_surface,
+        );
+        let left_face = synth.face(
+            &[(ob30, true), (ov0, true), (ot74, false), (ov3, false)],
+            left_surface,
+        );
+        let right_face = synth.face(
+            &[(ob12, true), (ov2, true), (ot56, false), (ov1, false)],
+            right_surface,
+        );
+        let inner_x_lo_face = synth.face(
+            &[(hb30, false), (hv3, true), (ht30, true), (hv0, false)],
+            inner_x_hi,
+        );
+        let inner_x_hi_face = synth.face(
+            &[(hb12, false), (hv1, true), (ht12, true), (hv2, false)],
+            inner_x_lo,
+        );
+        let inner_y_lo_face = synth.face(
+            &[(hb01, false), (hv0, true), (ht01, true), (hv1, false)],
+            inner_y_lo,
+        );
+        let inner_y_hi_face = synth.face(
+            &[(hb23, false), (hv2, true), (ht23, true), (hv3, false)],
+            inner_y_hi,
+        );
+        let face_refs: Vec<String> = [
+            top_face,
+            bottom_face,
+            front_face,
+            back_face,
+            left_face,
+            right_face,
+            inner_x_lo_face,
+            inner_x_hi_face,
+            inner_y_lo_face,
+            inner_y_hi_face,
+        ]
+        .iter()
+        .map(|id| format!("#{id}"))
+        .collect();
+        let shell = synth.add(format!("CLOSED_SHELL('',({}))", face_refs.join(",")));
+        let _ = synth.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+        format!(
+            "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n{}\nENDSEC;\nEND-ISO-10303-21;\n",
+            synth.entities.join("\n")
+        )
+    }
+
+    #[test]
+    fn bspline_tube_with_rectangular_holes_imports_with_exact_volume() {
+        let text = bspline_tube_step();
+        let imported = read_step(&text, Tol::STANDARD).unwrap();
+        let validation = validate(&imported).unwrap();
+        let expected = 840.0_f64;
+        assert!(
+            (validation.mass.volume - expected).abs() / expected < 1e-9,
+            "volume {} vs {expected}",
+            validation.mass.volume
+        );
+        assert_eq!(imported.shells.len(), 1);
     }
 }
