@@ -116,8 +116,26 @@ their exact surfaces); the chord error is set by the marching step.
   volumes are within 1% at 1e-3/1e-4 including rotated variants. The
   earlier sweep findings (torus ~24% volume, rotated-cylinder explosion,
   sphere degenerates) are closed.
-- **Exact seam curves.** The seam is a chord polyline rather than an exact
-  circle/ellipse edge; accuracy is set by the march step (`MARCH_STEP`).
+- **Exact seam curves (investigated 2026-12-14; the chord representation is
+  not the accuracy limiter).** The seam is still a chord polyline rather
+  than an exact circle/ellipse edge, but refining it along the exact
+  intersection does not move the volume. With a densification knob that
+  inserts the exact-surface midpoint of every seam segment (verified to
+  reach the final B-rep: coedge counts roughly double per level),
+  C1/001691/001091/000226/000274 are unchanged to the last digit
+  (001691 changes by 4e-12 relative between levels 1 and 2), C1/000686 is
+  non-monotone (+2.03e-5, -1.39e-5, -2.25e-5) and only C1/001379 converges
+  like a chord error. Raising line-edge boundary sampling from 1 to 8 Gauss
+  panels changes volumes by <=1e-11 relative, so boundary quadrature is not
+  the limit either. The seam point set is already exact: projecting every
+  unique seam vertex of C1/000226 onto OCC's exact cylinder-cylinder
+  intersection (`GeomAPI_IntSS`) gives median 1.7e-8, p99 5.9e-8 (2
+  outliers at 8.5e-4), and OCC's own seam edges measure the same 6e-8.
+  What remains is junction bookkeeping: welded representatives can still
+  sit off a face surface by up to ~5e-3 (152 vertices on one 001691 loop,
+  the worst at 1.8e-3). A post-weld polish of every representative onto all
+  incident surfaces was prototyped but regressed three cases
+  (001307/000550/001175 became errors, 000686 worsened) and was reverted.
 - **Remaining stitch-junction classes (post-gate tails).** The gate
   failures above are concentrated here. Diagnoses after the gate:
   C1/000790 — per-face chain resolutions along shared arcs diverge by
@@ -290,3 +308,37 @@ the regression watchlist.
 **Gate passed.** `v0.5.0` is tagged at this commit. Phase 5 (§5.1–5.7)
 is complete; the surviving tails above are hardening items, not gate
 blockers.
+
+### Post-gate tail classification against an independent oracle (2026-12-14)
+
+The OCC oracle is itself a numerical kernel, so a mismatch at 1e-6 does not
+say which side is wrong. To decide, an independent ground-truth volume
+oracle was written (eval-side Python): the divergence-theorem boundary
+integral over the exact primitive surfaces, with seam crossings bisected to
+machine precision and composite Gauss between them, combining
+V_a + V_b - V_int so the well-conditioned intersection carries the
+integration. It reproduces the analytic C1/000686 lens volume
+(2.189389142753599) to 7e-9 at 64 u-panels. At 256/1024 panels:
+
+| case | Plumb | OCC reference | ground truth | verdict |
+| --- | --- | --- | --- | --- |
+| C1/000226 | 43514.408 | 43521.33 | ~43514.4 | OCC reference 1.6e-4 high |
+| C1/000274 | 24683.176 | 24683.104 | 24683.173 | OCC reference 2.8e-6 low |
+| C1/000299 | 4250.1798 | 4250.1864 | 4250.1799 | OCC reference 1.5e-6 high |
+| C1/001691 | 22326.938 | 22327.057 | 22326.942 | OCC reference 5.2e-6 high |
+| C1/001091 | 4309.8879 | 4309.8934 | 4309.8841 | Plumb closer (both ~1e-6) |
+| C1/001270 | 36403.61 | 36224.01 | 36222.20 | **Plumb 5.0e-3 high** |
+| C1/000686 | +2.03e-5 rel | 7e-9 rel | analytic | **Plumb wrong** |
+| C1/000622 | 74.36935 | 74.36921 | 74.3648 | both ~6e-5 off |
+| C1/001307, 001379 | | | unconverged | near-tangent slivers, inconclusive |
+
+For C1/000226 the per-face areas were also checked directly: integrating
+the exact cylinder surfaces and keeping the part outside the other solid
+gives 2385.439 and 2334.516 mm2, while OCC's own faces measure 2385.711 and
+2333.301 (off by +0.27 and -1.22 mm2) and Plumb's 2385.428 and 2334.456.
+Several of the recorded 1e-6-level C1 mismatches are therefore OCC
+reference error at the oracle's own accuracy floor, not Plumb defects, and
+must not be "fixed" by tuning Plumb toward OCC. The genuine Plumb defects
+that remain are C1/001270 (5e-3, the largest), C1/000686 (+2e-5, a coaxial
+torus pair whose seam is exactly a circle) and C1/000622, plus the error
+cases.
