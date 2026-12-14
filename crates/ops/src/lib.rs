@@ -22,7 +22,10 @@ pub use chamfer::{
     ChamferError, chamfer_arc_edge, chamfer_edge, chamfer_edges, chamfer_edges_variable,
 };
 pub use features::{FeatureError, extrude_wire, sweep_wire};
-pub use fillet::{FilletError, fillet_arc_edge, fillet_edge, fillet_edges, fillet_edges_variable};
+pub use fillet::{
+    FilletError, fillet_arc_edge, fillet_edge, fillet_edges, fillet_edges_variable,
+    fillet_plane_cylinder_edge,
+};
 pub use revolve::{RevolveError, revolve_wire};
 pub mod sketch_features;
 pub use sketch_features::{

@@ -1034,11 +1034,11 @@ fn ring_uses(
 /// computed by independent face-pair traces lie on the neighbouring face's
 /// chord only up to that chord's sagitta at marching scale (~1e-5 mm), far
 /// above model tolerance but far below the marching error already present
-/// in seam geometry. 100x model tolerance covers the sagitta without
-/// risking insertion of genuinely distinct nearby vertices (loop sample
-/// spacing at model tolerance is larger).
+/// in seam geometry. 12x model tolerance covers the measured sagitta
+/// (~1.1e-5 mm at marching scale) without the false insertions wider
+/// bands caused (C1/001175 regresses at 15x+; C1/001839 needs >10x).
 fn junction_tol(tol: Tol) -> f64 {
-    tol.len * 10.0
+    tol.len * 12.0
 }
 
 /// Spatial hash over the welded points for T-junction candidate gathering,
