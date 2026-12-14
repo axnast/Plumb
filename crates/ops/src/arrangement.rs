@@ -193,6 +193,16 @@ fn prepare(brep: &Brep, solid: usize, tol: Tol) -> Result<Vec<FaceData>, Boolean
             min = min.min(point);
             max = max.max(point);
         }
+        // A periodic face's loop need not cover the surface's extent (the
+        // torus primitive's slit cycle is the parameter rectangle, i.e. two
+        // circles), so the overlap prefilter must also use the surface's own
+        // conservative bounds, or genuinely intersecting faces are rejected
+        // as disjoint (C1/001270: two tori whose loop z-spans missed by
+        // 1.4 mm while the surfaces cross).
+        if let Some(bounds) = surface.bounds() {
+            min = min.min(bounds.min);
+            max = max.max(bounds.max);
+        }
         faces.push(FaceData {
             solid,
             index: faces.len(),
@@ -3831,7 +3841,7 @@ fn extend_to_outside(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plumb_topo::{box_brep, cylinder_brep, mass_properties};
+    use plumb_topo::{box_brep, cylinder_brep, mass_properties, torus_brep};
     use std::f64::consts::PI;
 
     #[test]
@@ -3887,6 +3897,46 @@ mod tests {
         assert!(
             mesh.is_watertight(),
             "union tessellation must be watertight"
+        );
+    }
+
+    #[test]
+    fn rotated_tori_intersect_despite_disjoint_loop_bounds() {
+        // C1/001270: two equal tori, rotated relative to each other. A
+        // periodic face's boundary loop is the parameter-rectangle cross
+        // (two circles), so its bounding box misses most of the surface and
+        // the two loops' z spans are disjoint by ~1.4 mm, while the tori do
+        // intersect. The overlap prefilter must use the surface's own
+        // conservative bounds, or the pair is skipped and the difference
+        // returns the uncut torus.
+        use plumb_math::{Quat, Transform};
+        let torus = || torus_brep(29.257929, 7.939362).expect("torus");
+        let a = torus().transformed(Transform::from_parts(
+            Quat::from_axis_angle(
+                Vec3::new(-0.979017647109, 0.165473689707, 0.118923944871),
+                2.793947301831,
+            ),
+            Vec3::new(-4.484971, -12.379288, 25.481257),
+            1.0,
+        ));
+        let b = torus().transformed(Transform::from_parts(
+            Quat::from_axis_angle(
+                Vec3::new(0.023688000583, 0.112235992473, -0.993399194998),
+                -0.211839164641,
+            ),
+            Vec3::new(0.157689, -2.748014, 0.086695),
+            1.0,
+        ));
+        let result = crate::bsp::boolean_solids(&a, &b, BooleanOp::Difference, Tol::STANDARD)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let mass = mass_properties(&result).expect("mass");
+        // Ground truth from the independent boundary-integral oracle
+        // (eval/ground_truth.py): 36222.2. The uncut torus is 36408.1.
+        let expected = 36_222.2;
+        assert!(
+            (mass.volume - expected).abs() / expected < 1e-4,
+            "{} vs {expected}",
+            mass.volume
         );
     }
 

@@ -327,7 +327,7 @@ integration. It reproduces the analytic C1/000686 lens volume
 | C1/000299 | 4250.1798 | 4250.1864 | 4250.1799 | OCC reference 1.5e-6 high |
 | C1/001691 | 22326.938 | 22327.057 | 22326.942 | OCC reference 5.2e-6 high |
 | C1/001091 | 4309.8879 | 4309.8934 | 4309.8841 | Plumb closer (both ~1e-6) |
-| C1/001270 | 36403.61 | 36224.01 | 36222.20 | **Plumb 5.0e-3 high** |
+| C1/001270 | 36222.216 (fixed) | 36224.01 | 36222.20 | was **Plumb 5.0e-3 high**, now fixed |
 | C1/000686 | +2.03e-5 rel | 7e-9 rel | analytic | **Plumb wrong** |
 | C1/000622 | 74.36935 | 74.36921 | 74.3648 | both ~6e-5 off |
 | C1/001307, 001379 | | | unconverged | near-tangent slivers, inconclusive |
@@ -338,13 +338,16 @@ gives 2385.439 and 2334.516 mm2, while OCC's own faces measure 2385.711 and
 2333.301 (off by +0.27 and -1.22 mm2) and Plumb's 2385.428 and 2334.456.
 Several of the recorded 1e-6-level C1 mismatches are therefore OCC
 reference error at the oracle's own accuracy floor, not Plumb defects, and
-must not be "fixed" by tuning Plumb toward OCC. The genuine Plumb defects
-that remain are C1/001270 (5e-3, the largest), C1/000686 (+2e-5, a coaxial
-torus pair whose seam is exactly a circle) and C1/000622, plus the error
-cases. C1/001270 (torus A minus torus B) was localised to one face: OCC
-keeps A's surface outside B (8981.31 mm2) plus the 190.77 mm2 patch of B
-inside A (reversed), while Plumb emits a single A face (9170.41 mm2) that
-cut only 1.67 mm2 of B's patch, so almost none of the 185.9 mm3 overlap is
-removed. Raising the marching seed grid from 64 to 128 or 256 is
-bit-identical, so the intersection branches are found and the loss is
-downstream (piece classification or filtering), not seeding.
+must not be "fixed" by tuning Plumb toward OCC. C1/001270 (5e-3, the
+largest) is **fixed**: the face-pair overlap prefilter used only the
+boundary loop's bounding box, and a periodic face's loop is the parameter
+rectangle cross (two circles), which misses most of the surface. The two
+tori's loop z spans missed each other by 1.4 mm, so the pair was skipped
+entirely (`seams 0`) and the difference returned the uncut torus. Including
+the surface's own conservative bounds (`Torus::bounds` = centre +-
+(R + r)) in `prepare()` makes the pair intersect; the result is 36222.216
+against the ground truth 36222.20 (OCC 36224.01). A regression test
+(`rotated_tori_intersect_despite_disjoint_loop_bounds`) fails without the
+fix (36403.61) and passes with it. The remaining genuine Plumb defects are
+C1/000686 (+2e-5, a coaxial torus pair whose seam is exactly a circle) and
+C1/000622, plus the error cases.
