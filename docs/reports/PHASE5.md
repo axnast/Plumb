@@ -127,8 +127,22 @@ their exact surfaces); the chord error is set by the marching step.
   orientation-flip site exonerated (no flips fire; builder loops,
   parametrizations and piece windings all check out individually);
   C1/001870 — sphere-pole fan topology: tiny pole segments used four
-  times (`EdgeOverused`, poles repeated in piece rings). C1/000178,
-  000778, 001090, 001162, 001839 are the same welding family.
+  times (`EdgeOverused`). Instrumentation shows the overuse is created
+  after T-junction resolution (the pre-resolution rings match the
+  debug scan; resolved rings contain A-B-A duplicates at the pole), so
+  the duplication is in resolve/insert, not the welder.
+  C1/000178, 000778, 001090, 001162 are the same welding family; 001839
+  was fixed by raising `junction_tol` to 12x (see Corpus gate below).
+  C1/000686 is diagnosed exactly: the analytic lens volume is
+  2.189389142753599 (OCC is 7e-9 from it; Plumb is +2.03e-5), and the
+  error is not monotone in the march step (2e-5 at 2e-4, 1.4e-5 at
+  1e-4, 2.2e-5 at 5e-5), so it is a junction-scale artefact of the
+  chord representation, not a quadrature convergence gap: mass
+  quadrature was exonerated (4x panels identical), snapping exonerated
+  (band 1e-4 identical), and seam boundary points sit on the exact
+  surface to ~1e-16. The five interior-crossing volume deficits
+  (299/1307/1379/1691/1091, -1.3e-6..-6.6e-6) resist the same snap
+  experiment and remain open.
 - **Final full-corpus re-run (done).** Executed and passed; see
   "Final full gate" below.
 - **Performance.** Junction-grid reuse in stitch (Phase 9, bit-identical)

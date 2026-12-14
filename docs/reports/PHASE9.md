@@ -254,11 +254,24 @@ $ cargo test --release -p plumb-topo arrangement_shape_tests
   tolerance geometry. The TypeScript fallback cannot dress up at all and
   approximates booleans as solid A.
 
-## Manual browser check (pending human run)
+## Manual browser check (done via the in-app browser)
 
-The dress-up UI has not been exercised in a real browser (no browser in
-the build environment; `tsc` + native WASM checks pass). Exact click
-path for the manual run:
+Executed end-to-end in a real Chromium browser against `vite preview`
+of the built site with the WASM bundle rebuilt from HEAD:
+
+- Kernel label "Rust · WASM · v0.4.0"; no console errors.
+- Box 60x40x30, Boolean "Primitive A only", **Fillet** r=5: four upright
+  edges rounded, triangles 2756, volume **71328.3 mm³ (mesh)** vs exact
+  71356.19 (rel 3.9e-4, within the documented coarse preview).
+- **Chamfer** d=5: all twelve edges cut, volume **66250.0 mm³** exactly
+  (matches the native probe).
+- **Download STL** with dress-up active produced `plumb-chamfer.stl`.
+- Fallback path (same build served without `wasm/`): kernel label
+  "TypeScript fallback · v0.4.0-ts" and clicking Fillet shows the red
+  error "Edge dress-up needs the Rust/WASM kernel — the TypeScript
+  fallback cannot fillet/chamfer."
+
+Original click path (kept for re-runs):
 
 1. Rebuild WASM (`web/scripts/build-wasm.mjs` or `npm run build:wasm`),
    `npm run build`, serve `web/dist`. Kernel label must read
