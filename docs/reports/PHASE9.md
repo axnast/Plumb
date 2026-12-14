@@ -254,6 +254,26 @@ $ cargo test --release -p plumb-topo arrangement_shape_tests
   tolerance geometry. The TypeScript fallback cannot dress up at all and
   approximates booleans as solid A.
 
+## Manual browser check (pending human run)
+
+The dress-up UI has not been exercised in a real browser (no browser in
+the build environment; `tsc` + native WASM checks pass). Exact click
+path for the manual run:
+
+1. Rebuild WASM (`web/scripts/build-wasm.mjs` or `npm run build:wasm`),
+   `npm run build`, serve `web/dist`. Kernel label must read
+   "Rust · WASM".
+2. Boolean = "Primitive A only", Primitive A = Box 60/40/30. Click
+   **Fillet** in "Edge dress-up": status shows "Working…", then four
+   upright corners rounded, volume ≈ 71356 mm³, triangles ≈ 2756.
+   Click **Chamfer**: all 12 edges cut, ≈ 66250 mm³. Click the active
+   button again to turn dress-up off.
+3. With Fillet active, **Download** yields `plumb-fillet.stl`.
+4. Fallback path: serve without `wasm/plumb_wasm.js` (label becomes
+   "TypeScript fallback"), click **Fillet** → red error "Edge dress-up
+   needs the Rust/WASM kernel — the TypeScript fallback cannot
+   fillet/chamfer." and triangles/volume "—".
+
 ## Phase 9 exit-criteria status
 
 Exit criteria below are this report's synthesis of the Phase 9 work items
@@ -269,7 +289,7 @@ described above, assessed at HEAD `686608c`:
 | Stitch performance speedup, bit-identical output | Done | `e991d63` (`JunctionGrid`, `bsp.rs:811`): volumes byte-identical; 000550 154.5→81.7s in commit message; three further case pairs agent-reported only |
 | WASM viewer primitives/booleans/STL + dress-up | Done, with caveats | `0aec62c`; box fillet = 4 upright edges only, coarse preview, no TS dress-up fallback (see Known limits) |
 | C3 corpus cross-reference current | Done (cross-ref) | `345807f`: C3 now 25/25 imported/valid/mass-correct (`docs/C3.md`); no stale C3 numbers were in this report |
-| v-full-only partial rectangles on structured path | Hardening ongoing | Still zip + refiner fallback (`5d0ce34` explicitly keeps it) |
+| v-full-only partial rectangles on structured path | Done | Sphere pole-to-pole + torus v-full wedges watertight <1e-3 vol err (case D/E tests in `tessellate.rs`) |
 | Non-rectangle / >4M-point faces on structured path | Hardening ongoing | Refused → zip + refiner fallback by design |
 | Viewer box-fillet timing quantified in-repo | Hardening ongoing | 7.7s figure unverified — no tree/git evidence at `686608c` (see above) |
 | Hardening generally (fallback faces, dress-up corners, coarse preview) | Ongoing | Known limits above; Phase 9 status line remains "hardening ongoing" |

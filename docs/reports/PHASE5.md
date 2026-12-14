@@ -105,41 +105,40 @@ their exact surfaces); the chord error is set by the marching step.
   intersection chain are now handled by sequential multi-loop/chord region
   splitting (`83ca421`); what remains open there is junction welding at
   seam crossings, not the splitting (see below).
-- **Sphere tessellation at the poles.** The sphere B-rep (eight octant faces)
-  validates with exact mass, and the cone tessellation is watertight, but
-  sphere tessellation near the poles is not yet watertight: refinement around
-  the duplicated pole point produces overlapping slivers at fine tolerances.
-  Torus tessellation is watertight, but watertight is not the same as
-  correct there — see the refiner bullet below.
-- **Curved-face refiner quality (found by the Phase 8 hardening sweep,
-  `primitive_tessellation_sweep`).** Watertightness alone masks wrong
-  geometry on doubly-periodic faces: the torus mesh is watertight at 1e-3
-  but its signed volume is ~24% of exact; a rotated cylinder explodes to
-  ~1M triangles at 1e-3 (vs ~1k axis-aligned) with volume ~73% of exact;
-  sphere meshes contain degenerate triangles at both 1e-3 and 1e-4
-  (`Mesh::validate` errs). Root cause is the zip-triangulation + edge-bisection
-  refiner on faces whose parameter domain wraps in both directions (and on
-  rotated frames generally). A structured-grid triangulation for periodic
-  parameter rectangles is the known remedy; until then, treat curved-face
-  tessellation volumes with suspicion and prefer the B-rep mass kernels.
-  Still open at the last full measurement.
+- **Sphere tessellation at the poles (done, Phase 9).** Octant faces now
+  tessellate on a structured pole-collapsed grid with exact boundary
+  sample sets: watertight and valid at 1e-3/1e-4, signed volume within
+  0.1% (see `docs/reports/PHASE9.md`).
+- **Curved-face refiner quality (done, Phase 9).** The structured-grid
+  triangulation for periodic parameter rectangles (full-period,
+  partial-period and v-full variants) plus the assembly-level conforming
+  split replaced the zip+refiner path on curved faces; primitive mesh
+  volumes are within 1% at 1e-3/1e-4 including rotated variants. The
+  earlier sweep findings (torus ~24% volume, rotated-cylinder explosion,
+  sphere degenerates) are closed.
 - **Exact seam curves.** The seam is a chord polyline rather than an exact
   circle/ellipse edge; accuracy is set by the march step (`MARCH_STEP`).
-- **Remaining stitch-junction classes.** Long seam-line T-junctions and
-  rotated torus periodic chains. After the rotated-junction fixes
-  (`4e0d9cb`), C1/000178, C1/000226 and C1/000778 still remain, with 3–4 bad
-  edges each in that commit's measurement; rotated torus periodic chains
-  were still open (work in progress at the time of writing). As of the last
-  full measurement — and the commits since it — these junction classes, not
-  multi-chain splitting, are the open arrangement-welding limits.
-- **Final full-corpus re-run.** Pending on the current HEAD; the subset
-  fixes listed under Corpus gate below have not yet been measured together
-  on the full 2,000-case C1 + C2 corpus.
-- **Performance.** The BSP path is O(n log n)-ish per tree but the welding and
-  T-junction passes are quadratic; fine for primitives, not yet for large
-  models.
-- **Tolerant merging.** Coincident-but-not-welded geometry beyond `Tol::len`
-  is rejected rather than merged; the tolerant merge stage is Phase 8 work.
+- **Remaining stitch-junction classes (post-gate tails).** The gate
+  failures above are concentrated here. Diagnoses after the gate:
+  C1/000790 — per-face chain resolutions along shared arcs diverge by
+  ~1e-3 mm (16,140 edges used once in the largest piece; neither face
+  has vertices near the other's within weld tolerance); C1/000253 —
+  sense clash along the cone–cone intersection curve with every
+  orientation-flip site exonerated (no flips fire; builder loops,
+  parametrizations and piece windings all check out individually);
+  C1/001870 — sphere-pole fan topology: tiny pole segments used four
+  times (`EdgeOverused`, poles repeated in piece rings). C1/000178,
+  000778, 001090, 001162, 001839 are the same welding family.
+- **Final full-corpus re-run (done).** Executed and passed; see
+  "Final full gate" below.
+- **Performance.** Junction-grid reuse in stitch (Phase 9, bit-identical)
+  and the lazy `Region::resolve` candidate grid (Phase 9) removed the
+  worst quadratic passes; dense loop sampling at model tolerance remains
+  the dominant cost on sphere–sphere cases.
+- **Tolerant merging (done, Phase 8).** `BrepBuilder::with_merge_tolerance`
+  (opt-in vertex welding) and `boolean_solids_tolerant` (weld radius up
+  to `TOL_LEN_MAX` threaded through both BSP and arrangement stitch;
+  default path bit-identical).
 
 ## Corpus gate (5.7, executed 2026-12-11; full C1 run 2026-12-12)
 
