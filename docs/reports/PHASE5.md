@@ -341,4 +341,10 @@ reference error at the oracle's own accuracy floor, not Plumb defects, and
 must not be "fixed" by tuning Plumb toward OCC. The genuine Plumb defects
 that remain are C1/001270 (5e-3, the largest), C1/000686 (+2e-5, a coaxial
 torus pair whose seam is exactly a circle) and C1/000622, plus the error
-cases.
+cases. C1/001270 (torus A minus torus B) was localised to one face: OCC
+keeps A's surface outside B (8981.31 mm2) plus the 190.77 mm2 patch of B
+inside A (reversed), while Plumb emits a single A face (9170.41 mm2) that
+cut only 1.67 mm2 of B's patch, so almost none of the 185.9 mm3 overlap is
+removed. Raising the marching seed grid from 64 to 128 or 256 is
+bit-identical, so the intersection branches are found and the loss is
+downstream (piece classification or filtering), not seeding.
