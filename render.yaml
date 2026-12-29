@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: plumb-cad
+    runtime: docker
+    plan: free
+    dockerfilePath: ./crates/mcp/Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: 8080
