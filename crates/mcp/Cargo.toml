@@ -1,0 +1,23 @@
+[package]
+name = "plumb-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Minimal MCP server exposing the Plumb B-rep CAD kernel as agent tools."
+
+[[bin]]
+name = "plumb-mcp"
+path = "src/main.rs"
+
+[dependencies]
+plumb-math = { path = "../math" }
+plumb-geom = { path = "../geom" }
+plumb-topo = { path = "../topo" }
+plumb-ops = { path = "../ops" }
+plumb-io = { path = "../io" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+base64 = "0.22"

@@ -8,6 +8,7 @@ members = [
     "crates/sketch",
     "crates/io",
     "crates/wasm",
+    "crates/mcp",
     "crates/test-support",
     "xtask",
 ]
