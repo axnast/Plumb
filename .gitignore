@@ -28,3 +28,8 @@ Thumbs.db
 
 gate.log
 *.log
+
+srv.err
+srv.out
+dbuild*.log
+
