@@ -284,6 +284,19 @@ async fn rpc(State(_s): State<Arc<()>>, body: String) -> Response {
         .into_response()
 }
 
+/// Streamable HTTP allows a client to open an SSE stream with GET /mcp. This
+/// server is stateless and pushes nothing, so it declines explicitly with 405,
+/// which is what the transport spec requires instead of a 404.
+async fn rpc_get() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(header::ALLOW, "POST")],
+        json!({ "error": "This server does not offer an SSE stream. Use POST /mcp." })
+            .to_string(),
+    )
+        .into_response()
+}
+
 async fn health() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "application/json")],
@@ -402,7 +415,7 @@ async fn main() {
         .unwrap_or(8080);
 
     let app = Router::new()
-        .route("/mcp", post(rpc))
+        .route("/mcp", post(rpc).get(rpc_get))
         .route("/health", get(health))
         .route("/privacy", get(privacy))
         .route("/terms", get(terms))
