@@ -1,5 +1,5 @@
 # Build stage
-FROM rust:1.85-slim AS build
+FROM rust:1.99-slim AS build
 WORKDIR /src
 
 # Cache dependencies separately from sources where possible.
