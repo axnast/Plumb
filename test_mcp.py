@@ -1,6 +1,6 @@
-import json, urllib.request, base64, struct, sys
+import json, urllib.request, base64, struct, sys, os
 
-URL = "http://127.0.0.1:8791/mcp"
+URL = os.environ.get("MCP_URL", "http://127.0.0.1:8791/mcp")
 
 def rpc(method, params=None, id=1):
     body = json.dumps({"jsonrpc": "2.0", "id": id, "method": method, "params": params or {}}).encode()
