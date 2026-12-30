@@ -600,7 +600,8 @@ fn boolean_solids_with_weld_radius(
         })
     };
     if !all_planar(a) || !all_planar(b) {
-        return crate::arrangement::boolean_arrangement(a, b, op, tol, weld_radius);
+        let result = crate::arrangement::boolean_arrangement(a, b, op, tol, weld_radius)?;
+        return Ok(crate::exact_seams::refine_exact_seams(result, tol));
     }
     let polygons_a = solid_polygons(a, tol, 0)?;
     let polygons_b = solid_polygons(b, tol, 1)?;

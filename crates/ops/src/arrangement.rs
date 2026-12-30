@@ -3941,6 +3941,26 @@ mod tests {
     }
 
     #[test]
+    fn coaxial_torus_lens_uses_exact_seams() {
+        // C1/000686: the intersection of two coaxial tori is a thin lens whose
+        // boundary is latitude circles on both tori plus meridian cuts. Chords
+        // put the volume 2e-5 off the analytic value; exact circular seams
+        // (and the meridian cuts rebuilt from the snapped corners) put it
+        // within ~1e-8.
+        let a = torus_brep(17.597116, 5.899191).expect("torus a");
+        let b = torus_brep(8.798558, 2.949596).expect("torus b");
+        let result = crate::bsp::boolean_solids(&a, &b, BooleanOp::Intersection, Tol::STANDARD)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let mass = mass_properties(&result).expect("mass");
+        let expected = 2.189_389_142_753_599;
+        assert!(
+            (mass.volume - expected).abs() / expected < 1e-6,
+            "{} vs {expected}",
+            mass.volume
+        );
+    }
+
+    #[test]
     fn cylinder_minus_box_is_the_cap_above_it() {
         let cylinder = cylinder_brep(1.0, 2.0).expect("cylinder");
         let block = box_brep(Vec3::new(10.0, 10.0, 3.0)).expect("box");

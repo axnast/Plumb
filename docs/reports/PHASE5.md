@@ -328,8 +328,9 @@ integration. It reproduces the analytic C1/000686 lens volume
 | C1/001691 | 22326.938 | 22327.057 | 22326.942 | OCC reference 5.2e-6 high |
 | C1/001091 | 4309.8879 | 4309.8934 | 4309.8841 | Plumb closer (both ~1e-6) |
 | C1/001270 | 36222.216 (fixed) | 36224.01 | 36222.20 | was **Plumb 5.0e-3 high**, now fixed |
-| C1/000686 | +2.03e-5 rel | 7e-9 rel | analytic | **Plumb wrong** |
+| C1/000686 | 2.189389115 (was +2.03e-5) | 7e-9 rel | analytic | **fixed**, now 1.3e-8 |
 | C1/000622 | 74.36935 | 74.36921 | 74.3648 | both ~6e-5 off |
+| C1/001954 | 2624.917009 (was 2624.916491) | 2624.9142 | unconverged | gate boundary, no verdict |
 | C1/001307, 001379 | | | unconverged | near-tangent slivers, inconclusive |
 
 For C1/000226 the per-face areas were also checked directly: integrating
@@ -348,6 +349,38 @@ the surface's own conservative bounds (`Torus::bounds` = centre +-
 (R + r)) in `prepare()` makes the pair intersect; the result is 36222.216
 against the ground truth 36222.20 (OCC 36224.01). A regression test
 (`rotated_tori_intersect_despite_disjoint_loop_bounds`) fails without the
-fix (36403.61) and passes with it. The remaining genuine Plumb defects are
-C1/000686 (+2e-5, a coaxial torus pair whose seam is exactly a circle) and
-C1/000622, plus the error cases.
+fix (36403.61) and passes with it.
+
+C1/000686 is **fixed** too, and the fix is structural rather than a tune.
+The lens is the intersection of two coaxial tori: its boundary lies on
+latitude circles (where the two tori meet, radius 11.714620210882) and on
+the meridians that cut the tori's own parameter seams. The arrangement
+carries both families as chord polylines, and for a thin lens (volume
+2.19 mm3 as the difference of two boundary integrals of +-254.22 mm3) the
+chord loss is what the 2e-5 was. A new post-arrangement pass
+(`crates/ops/src/exact_seams.rs`) computes each straight seam edge's exact
+circle from the surface pair (never fitted to the vertices), snaps the
+shared vertices onto the exact curves — at a meridian/latitude corner onto
+*both* by alternating projection — rebuilds the remaining straight junction
+edges from the snapped endpoints so every loop stays closed, and replaces
+each chain with its exact arc. All 22,726 edges of the C1/000686 result are
+now exact circles (no chords); the volume is 2.189389115 against the
+analytic 2.189389143 (1.3e-8 relative, from 2.03e-5). Closure matters as
+much as curvature here: Green's theorem weights a boundary gap by the
+primitive `H(u, v)` (~hundreds of mm2), so leaving a snapped arc beside an
+unsnapped meridian produced a 2e-3 regression in the first prototype.
+
+The pass only accepts a candidate circle that lies on *both* faces'
+surfaces (three points of the arc within the model tolerance), not merely
+one that comes within marching distance of the edge's endpoints; a vertex is
+likewise only moved when it still sits on every incident face's surface
+after snapping.
+Without that check a torus's own latitude beside the true seam could pass
+the endpoint test and pull a corner off the second torus. The 129-case
+subset after the change has no regressions: 111 pass, 11 volume, 7 error,
+with C1/000686 fixed. C1/001954 moves from +8.8e-7 to +1.07e-6 relative to
+its reference, a 2e-7 boundary-level shift on a case the oracle does not
+converge on (2625.48/2624.67/2625.23 at 64/128/256 panels), so it is
+recorded as gate-boundary noise rather than a verdict; its 40,452 exact
+circle edges were checked to sit on both tori within 1.5e-14. The
+remaining genuine Plumb defect is C1/000622, plus the error cases.

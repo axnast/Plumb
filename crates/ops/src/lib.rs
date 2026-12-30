@@ -11,6 +11,7 @@ pub mod boolean;
 pub mod bsp;
 pub mod bvh;
 pub mod chamfer;
+mod exact_seams;
 pub mod features;
 pub mod fillet;
 pub mod revolve;
