@@ -628,10 +628,10 @@ pub fn plane_torus(plane: &Plane, torus: &Torus) -> IntersectionSet {
         let shift = disc.sqrt();
         let mut circles = Vec::new();
         for radius in [torus.major - shift, torus.major + shift] {
-            if radius > 0.0 {
-                if let Some(circle) = Circle::new(center, normal, radius) {
-                    circles.push(circle);
-                }
+            if radius > 0.0
+                && let Some(circle) = Circle::new(center, normal, radius)
+            {
+                circles.push(circle);
             }
         }
         return match circles.len() {

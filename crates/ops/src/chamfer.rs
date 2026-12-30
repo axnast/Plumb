@@ -1559,35 +1559,34 @@ pub fn chamfer_arc_edge(
                 } else {
                     None
                 };
-                if let Some(end_idx) = end_idx {
-                    if face_index == endpoint_at[end_idx] {
-                        let next_id = loop_.coedges[(coedge_pos + 1) % loop_.coedges.len()];
-                        let next_coedge = brep
-                            .coedge(next_id)
-                            .ok_or(ChamferError::DanglingReference)?;
-                        let prev_sub = sub_map
-                            .get(&(coedge.edge.0, trans_vertex.0))
-                            .copied()
-                            .ok_or(ChamferError::DegenerateEdge)?;
-                        let next_sub = sub_map
-                            .get(&(next_coedge.edge.0, trans_vertex.0))
-                            .copied()
-                            .ok_or(ChamferError::DegenerateEdge)?;
-                        let prev_vertex = tangent_vertex_for(trans_vertex, prev_sub)
-                            .ok_or(ChamferError::DegenerateEdge)?;
-                        let next_vertex = tangent_vertex_for(trans_vertex, next_sub)
-                            .ok_or(ChamferError::DegenerateEdge)?;
-                        if prev_vertex == cap_vertices[end_idx]
-                            && next_vertex == lat_vertices[end_idx]
-                        {
-                            uses.push((meridian_edges[end_idx], true));
-                        } else if prev_vertex == lat_vertices[end_idx]
-                            && next_vertex == cap_vertices[end_idx]
-                        {
-                            uses.push((meridian_edges[end_idx], false));
-                        } else {
-                            return Err(ChamferError::DegenerateEdge);
-                        }
+                if let Some(end_idx) = end_idx
+                    && face_index == endpoint_at[end_idx]
+                {
+                    let next_id = loop_.coedges[(coedge_pos + 1) % loop_.coedges.len()];
+                    let next_coedge = brep
+                        .coedge(next_id)
+                        .ok_or(ChamferError::DanglingReference)?;
+                    let prev_sub = sub_map
+                        .get(&(coedge.edge.0, trans_vertex.0))
+                        .copied()
+                        .ok_or(ChamferError::DegenerateEdge)?;
+                    let next_sub = sub_map
+                        .get(&(next_coedge.edge.0, trans_vertex.0))
+                        .copied()
+                        .ok_or(ChamferError::DegenerateEdge)?;
+                    let prev_vertex = tangent_vertex_for(trans_vertex, prev_sub)
+                        .ok_or(ChamferError::DegenerateEdge)?;
+                    let next_vertex = tangent_vertex_for(trans_vertex, next_sub)
+                        .ok_or(ChamferError::DegenerateEdge)?;
+                    if prev_vertex == cap_vertices[end_idx] && next_vertex == lat_vertices[end_idx]
+                    {
+                        uses.push((meridian_edges[end_idx], true));
+                    } else if prev_vertex == lat_vertices[end_idx]
+                        && next_vertex == cap_vertices[end_idx]
+                    {
+                        uses.push((meridian_edges[end_idx], false));
+                    } else {
+                        return Err(ChamferError::DegenerateEdge);
                     }
                 }
             }
@@ -1665,46 +1664,37 @@ pub fn chamfer_edge(
                 }
             }
         }
-        if adjacent_indices.len() == 2 {
-            if let Some(CurveGeom::Circle(circle)) = brep.curve(edge_ref.curve).copied() {
-                let mut planes = 0usize;
-                let mut laterals = 0usize;
-                for &index in &adjacent_indices {
-                    match brep.surface(brep.faces[index].surface) {
-                        Some(SurfaceGeom::Plane(_)) => planes += 1,
-                        Some(SurfaceGeom::Cylinder(_) | SurfaceGeom::Cone(_)) => laterals += 1,
-                        _ => {}
-                    }
+        if adjacent_indices.len() == 2
+            && let Some(CurveGeom::Circle(circle)) = brep.curve(edge_ref.curve).copied()
+        {
+            let mut planes = 0usize;
+            let mut laterals = 0usize;
+            for &index in &adjacent_indices {
+                match brep.surface(brep.faces[index].surface) {
+                    Some(SurfaceGeom::Plane(_)) => planes += 1,
+                    Some(SurfaceGeom::Cylinder(_) | SurfaceGeom::Cone(_)) => laterals += 1,
+                    _ => {}
                 }
-                if planes == 1 && laterals == 1 {
-                    let span = (edge_ref.t1 - edge_ref.t0).abs();
-                    let full_circle_tol = 1e-6; // numeric-const: full-circle span tolerance (rad)
-                    if span < std::f64::consts::TAU - full_circle_tol && edge_ref.v0 != edge_ref.v1
-                    {
-                        return chamfer_arc_edge(brep, edge, dist1, dist2, tol);
-                    }
-                    return chamfer_rim_edge(
-                        brep,
-                        edge,
-                        dist1,
-                        dist2,
-                        tol,
-                        &adjacent_indices,
-                        circle,
-                    );
+            }
+            if planes == 1 && laterals == 1 {
+                let span = (edge_ref.t1 - edge_ref.t0).abs();
+                let full_circle_tol = 1e-6; // numeric-const: full-circle span tolerance (rad)
+                if span < std::f64::consts::TAU - full_circle_tol && edge_ref.v0 != edge_ref.v1 {
+                    return chamfer_arc_edge(brep, edge, dist1, dist2, tol);
                 }
-                // Other full-circle rims keep the curved-face error
-                // (reported before the straight path's closed-edge
-                // degeneracy, as in the fillet).
-                for &index in &adjacent_indices {
-                    let surface = brep
-                        .surface(brep.faces[index].surface)
-                        .ok_or(ChamferError::DanglingReference)?;
-                    if surface.as_plane().is_none() {
-                        return Err(ChamferError::NonPlanarFace {
-                            face: FaceId(index as u32),
-                        });
-                    }
+                return chamfer_rim_edge(brep, edge, dist1, dist2, tol, &adjacent_indices, circle);
+            }
+            // Other full-circle rims keep the curved-face error
+            // (reported before the straight path's closed-edge
+            // degeneracy, as in the fillet).
+            for &index in &adjacent_indices {
+                let surface = brep
+                    .surface(brep.faces[index].surface)
+                    .ok_or(ChamferError::DanglingReference)?;
+                if surface.as_plane().is_none() {
+                    return Err(ChamferError::NonPlanarFace {
+                        face: FaceId(index as u32),
+                    });
                 }
             }
         }

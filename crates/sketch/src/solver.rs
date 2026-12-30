@@ -407,10 +407,8 @@ fn jacobian(
     params: &[f64],
     use_analytic: bool,
 ) -> Result<Vec<Vec<f64>>, SolveError> {
-    if use_analytic {
-        if let Some(analytic) = analytic_jacobian(template, constraints, params) {
-            return Ok(analytic);
-        }
+    if use_analytic && let Some(analytic) = analytic_jacobian(template, constraints, params) {
+        return Ok(analytic);
     }
     numeric_jacobian(template, constraints, params)
 }

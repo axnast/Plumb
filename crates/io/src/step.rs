@@ -766,21 +766,21 @@ fn shifted_seam_copy(samples: &[PcurveSample], surface: &SurfaceGeom) -> Option<
         hi - lo
     };
     let mut shifted: Vec<PcurveSample> = samples.to_vec();
-    if let Some(period) = period_u {
-        if range(|uv| uv.x) <= SEAM_CONSTANT_EPS {
-            for sample in &mut shifted {
-                sample.uv.x += period;
-            }
-            return Some(shifted);
+    if let Some(period) = period_u
+        && range(|uv| uv.x) <= SEAM_CONSTANT_EPS
+    {
+        for sample in &mut shifted {
+            sample.uv.x += period;
         }
+        return Some(shifted);
     }
-    if let Some(period) = period_v {
-        if range(|uv| uv.y) <= SEAM_CONSTANT_EPS {
-            for sample in &mut shifted {
-                sample.uv.y += period;
-            }
-            return Some(shifted);
+    if let Some(period) = period_v
+        && range(|uv| uv.y) <= SEAM_CONSTANT_EPS
+    {
+        for sample in &mut shifted {
+            sample.uv.y += period;
         }
+        return Some(shifted);
     }
     None
 }
@@ -1168,11 +1168,10 @@ fn write_step_inner(
                     .copied()
                     .unwrap_or(0)
                     >= 2
+                    && let Some(shifted) = shifted_seam_copy(&samples, surface)
                 {
-                    if let Some(shifted) = shifted_seam_copy(&samples, surface) {
-                        list.push((surface_index, shifted));
-                        seam = true;
-                    }
+                    list.push((surface_index, shifted));
+                    seam = true;
                 }
                 list.push((surface_index, samples));
             }
@@ -2152,10 +2151,9 @@ mod tests {
                     let edge_index = brep.coedges[coedge_id.index()].edge.index();
                     if let Some(samples) =
                         compute_pcurve_samples(&brep, edge_index, face_index, Tol::STANDARD)
+                        && samples.len() > 100
                     {
-                        if samples.len() > 100 {
-                            found = Some((edge_index, face_index, samples));
-                        }
+                        found = Some((edge_index, face_index, samples));
                     }
                 }
             }

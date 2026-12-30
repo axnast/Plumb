@@ -248,10 +248,11 @@ pub fn trim_polyline(polyline: &[Vec2], polygon: &[Vec2]) -> Vec<Vec<Vec2>> {
         let mut cuts: Vec<(f64, Vec2)> = vec![(0.0, a), (1.0, b)];
         for edge in 0..polygon.len() {
             let (c, d) = (polygon[edge], polygon[(edge + 1) % polygon.len()]);
-            if let Some((t, _, point)) = segment_intersection(a, b, c, d) {
-                if t > 0.0 && t < 1.0 {
-                    cuts.push((t, point));
-                }
+            if let Some((t, _, point)) = segment_intersection(a, b, c, d)
+                && t > 0.0
+                && t < 1.0
+            {
+                cuts.push((t, point));
             }
         }
         cuts.sort_by(|x, y| x.0.total_cmp(&y.0));

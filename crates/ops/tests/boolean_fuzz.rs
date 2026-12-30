@@ -570,32 +570,32 @@ fn boolean_fuzz_panic_freedom_and_volume_identities() {
 
         // Cheap bounds from any single successful op.
         let slack = |scale: f64| REL_TOL * scale.abs() + 1e-9; // numeric-const: absolute slack at zero scale
-        if let Some(Outcome::Ok(vu)) = union {
-            if vu + slack(va + vb) < va.max(vb) {
-                let msg = ctx.describe(
-                    "bounds",
-                    &format!("V(union)={vu:?} < max(V(A),V(B))={:?}", va.max(vb)),
-                );
-                eprintln!("FAIL {msg}");
-                failures.push(msg);
-            }
+        if let Some(Outcome::Ok(vu)) = union
+            && vu + slack(va + vb) < va.max(vb)
+        {
+            let msg = ctx.describe(
+                "bounds",
+                &format!("V(union)={vu:?} < max(V(A),V(B))={:?}", va.max(vb)),
+            );
+            eprintln!("FAIL {msg}");
+            failures.push(msg);
         }
-        if let Some(Outcome::Ok(vi)) = intersect {
-            if vi - slack(va + vb) > va.min(vb) {
-                let msg = ctx.describe(
-                    "bounds",
-                    &format!("V(intersect)={vi:?} > min(V(A),V(B))={:?}", va.min(vb)),
-                );
-                eprintln!("FAIL {msg}");
-                failures.push(msg);
-            }
+        if let Some(Outcome::Ok(vi)) = intersect
+            && vi - slack(va + vb) > va.min(vb)
+        {
+            let msg = ctx.describe(
+                "bounds",
+                &format!("V(intersect)={vi:?} > min(V(A),V(B))={:?}", va.min(vb)),
+            );
+            eprintln!("FAIL {msg}");
+            failures.push(msg);
         }
-        if let Some(Outcome::Ok(vd)) = subtract {
-            if vd - slack(va) > va {
-                let msg = ctx.describe("bounds", &format!("V(subtract)={vd:?} > V(A)={va:?}"));
-                eprintln!("FAIL {msg}");
-                failures.push(msg);
-            }
+        if let Some(Outcome::Ok(vd)) = subtract
+            && vd - slack(va) > va
+        {
+            let msg = ctx.describe("bounds", &format!("V(subtract)={vd:?} > V(A)={va:?}"));
+            eprintln!("FAIL {msg}");
+            failures.push(msg);
         }
 
         if (index + 1) % 50 == 0 {

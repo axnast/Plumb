@@ -836,12 +836,11 @@ fn find_target(brep: &Brep, target: &EdgeTarget) -> Option<EdgeId> {
                 if edge.v0 != edge.v1 {
                     continue;
                 }
-                if let Some(CurveGeom::Circle(circle)) = brep.curve(edge.curve) {
-                    if circle.center.distance(*centre) < EDGE_MATCH_TOL
-                        && (circle.radius - radius).abs() < EDGE_MATCH_TOL
-                    {
-                        return Some(EdgeId(index as u32));
-                    }
+                if let Some(CurveGeom::Circle(circle)) = brep.curve(edge.curve)
+                    && circle.center.distance(*centre) < EDGE_MATCH_TOL
+                    && (circle.radius - radius).abs() < EDGE_MATCH_TOL
+                {
+                    return Some(EdgeId(index as u32));
                 }
             }
         }

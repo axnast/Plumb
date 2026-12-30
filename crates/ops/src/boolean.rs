@@ -194,10 +194,10 @@ fn clip_polygon(polygon: &[Vec3], plane: &ClipPlane, tol: Tol) -> Vec<Vec3> {
         if side_current != Sign::Negative {
             push_distinct(&mut out, current, tol);
         }
-        if (side_current == Sign::Negative) != (side_next == Sign::Negative) {
-            if let Some(point) = plane.crossing(current, next) {
-                push_distinct(&mut out, point, tol);
-            }
+        if (side_current == Sign::Negative) != (side_next == Sign::Negative)
+            && let Some(point) = plane.crossing(current, next)
+        {
+            push_distinct(&mut out, point, tol);
         }
     }
     if out.len() > 1 && out[0].distance(out[out.len() - 1]) <= tol.len {

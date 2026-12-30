@@ -22,11 +22,10 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use plumb_math::tol::{TOL_LEN, Tol};
+use plumb_math::tol::Tol;
 use plumb_ops::{BooleanOp, boolean_solids};
 use plumb_topo::{
-    Brep, box_brep, cone_brep, cylinder_brep, mass_properties, sphere_brep, tessellate,
-    torus_brep,
+    Brep, box_brep, cone_brep, cylinder_brep, mass_properties, sphere_brep, tessellate, torus_brep,
 };
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -38,7 +37,7 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_DIM: f64 = 1.0e6;
 
 fn tol() -> Tol {
-    Tol::new(TOL_LEN, 1e-9)
+    Tol::STANDARD
 }
 
 // ---------------------------------------------------------------------------
@@ -153,9 +152,17 @@ fn build(spec: &Value) -> Result<Brep, String> {
         .ok_or("missing `shape`")?;
 
     let b = match shape {
-        "box" => box_brep(plumb_math::Vec3::new(dim(spec, "x")?, dim(spec, "y")?, dim(spec, "z")?)),
+        "box" => box_brep(plumb_math::Vec3::new(
+            dim(spec, "x")?,
+            dim(spec, "y")?,
+            dim(spec, "z")?,
+        )),
         "cylinder" => cylinder_brep(dim(spec, "radius")?, dim(spec, "height")?),
-        "cone" => cone_brep(dim(spec, "radius")?, dim(spec, "radius2")?, dim(spec, "height")?),
+        "cone" => cone_brep(
+            dim(spec, "radius")?,
+            dim(spec, "radius2")?,
+            dim(spec, "height")?,
+        ),
         "sphere" => sphere_brep(dim(spec, "radius")?),
         "torus" => torus_brep(dim(spec, "radius")?, dim(spec, "radius2")?),
         other => return Err(format!("unknown shape `{other}`")),
@@ -291,8 +298,7 @@ async fn rpc_get() -> Response {
     (
         StatusCode::METHOD_NOT_ALLOWED,
         [(header::ALLOW, "POST")],
-        json!({ "error": "This server does not offer an SSE stream. Use POST /mcp." })
-            .to_string(),
+        json!({ "error": "This server does not offer an SSE stream. Use POST /mcp." }).to_string(),
     )
         .into_response()
 }
@@ -400,7 +406,10 @@ without regard to conflict-of-law rules.</p>
 </body></html>"#;
 
 async fn privacy() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], PRIVACY)
+    (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        PRIVACY,
+    )
 }
 
 async fn terms() -> impl IntoResponse {

@@ -381,7 +381,7 @@ fn main() {
         }
         let index = seen;
         seen += 1;
-        if index < offset || (index - offset) % stride != 0 || done >= limit {
+        if index < offset || !(index - offset).is_multiple_of(stride) || done >= limit {
             continue;
         }
         done += 1;
